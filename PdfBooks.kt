@@ -1,7 +1,13 @@
 package com.powerlock.app
 
+import android.app.AlertDialog
 import android.content.Context
 import android.graphics.Bitmap
+import android.graphics.Canvas
+import android.graphics.Color
+import android.graphics.ColorMatrix
+import android.graphics.ColorMatrixColorFilter
+import android.graphics.Paint
 import android.graphics.pdf.PdfRenderer
 import android.net.Uri
 import android.os.ParcelFileDescriptor
@@ -20,7 +26,9 @@ import java.io.FileOutputStream
 import java.util.UUID
 
 // =====================================================================
-// PDF BOOK LIBRARY — "আমার বই" (build 126)
+// PDF BOOK LIBRARY — "আমার বই" (build 126: library + reader;
+// build 127: bookmarks, night mode, notes — plus the setItems
+// Array<CharSequence> compile fix that failed build 126's run #98)
 // The user adds their own PDF books from the phone BEFORE a lock starts,
 // then reads them DURING the lock, whenever they want — no other app
 // needed, no internet needed. Books are copied into the app's private
@@ -42,6 +50,31 @@ data class PdfBook(
 
 /** A PDF that was just picked and copied, waiting for its category. */
 data class PendingPdf(val title: String, val fileName: String, val pageCount: Int)
+
+/** One saved bookmark: a page in a book. [addedAt] is its unique id. */
+data class PdfMark(val page: Int, val addedAt: Long)
+
+/** One note written while reading, tied to a page. [addedAt] is its unique id. */
+data class PdfNote(val page: Int, val text: String, val addedAt: Long)
+
+/** Inverts a rendered page bitmap (white pages become dark) for night reading. */
+private fun invertBitmap(src: Bitmap): Bitmap {
+    val out = Bitmap.createBitmap(src.width, src.height, Bitmap.Config.ARGB_8888)
+    val canvas = Canvas(out)
+    val paint = Paint()
+    paint.colorFilter = ColorMatrixColorFilter(
+        ColorMatrix(
+            floatArrayOf(
+                -1f, 0f, 0f, 0f, 255f,
+                0f, -1f, 0f, 0f, 255f,
+                0f, 0f, -1f, 0f, 255f,
+                0f, 0f, 0f, 1f, 0f
+            )
+        )
+    )
+    canvas.drawBitmap(src, 0f, 0f, paint)
+    return out
+}
 
 object PdfBooks {
     private const val KEY = "pdf_books_v1"
@@ -132,7 +165,7 @@ object PdfBooks {
         return book
     }
 
-    /** Removes the entry and its file. */
+    /** Removes the entry and its file, plus its bookmarks and notes. */
     fun remove(ctx: Context, id: String) {
         val list = all(ctx)
         val book = list.firstOrNull { it.id == id } ?: return
@@ -140,6 +173,12 @@ object PdfBooks {
             File(booksDir(ctx), book.fileName).delete()
         } catch (_: Exception) {
         }
+        val bm = loadMap(ctx, BM_KEY)
+        bm.remove(id)
+        saveMap(ctx, BM_KEY, bm)
+        val nt = loadMap(ctx, NOTE_KEY)
+        nt.remove(id)
+        saveMap(ctx, NOTE_KEY, nt)
         save(ctx, list.filter { it.id != id })
     }
 
@@ -149,6 +188,113 @@ object PdfBooks {
             if (it.id == id) it.copy(lastPage = page.coerceAtLeast(0)) else it
         }
         save(ctx, list)
+    }
+
+    // ---- Bookmarks & notes (build 127): per book, in SharedPreferences
+    // JSON as {bookId: [{page, addedAt}]} and {bookId: [{page, text, addedAt}]}.
+    // Separate from the last-page resume point above.
+    private const val BM_KEY = "pdf_marks_v1"
+    private const val NOTE_KEY = "pdf_notes_v1"
+    private const val NIGHT_KEY = "pdf_night_mode"
+
+    private fun loadMap(ctx: Context, key: String): JSONObject {
+        return try {
+            JSONObject(Store.settings(ctx).getString(key, "{}") ?: "{}")
+        } catch (_: Exception) {
+            JSONObject()
+        }
+    }
+
+    private fun saveMap(ctx: Context, key: String, obj: JSONObject) {
+        Store.settings(ctx).edit().putString(key, obj.toString()).apply()
+    }
+
+    /** Bookmarks of one book, in page order. */
+    fun bookmarks(ctx: Context, bookId: String): List<PdfMark> {
+        val out = ArrayList<PdfMark>()
+        try {
+            val arr = loadMap(ctx, BM_KEY).optJSONArray(bookId) ?: return out
+            for (i in 0 until arr.length()) {
+                val o = arr.getJSONObject(i)
+                out.add(PdfMark(o.optInt("page", 0), o.optLong("added", 0)))
+            }
+        } catch (e: Exception) {
+            Log.e(TAG, "pdf marks load failed", e)
+        }
+        return out.sortedBy { it.page }
+    }
+
+    private fun saveMarks(ctx: Context, bookId: String, list: List<PdfMark>) {
+        val map = loadMap(ctx, BM_KEY)
+        val arr = JSONArray()
+        for (m in list.sortedBy { it.page }) {
+            val o = JSONObject()
+            o.put("page", m.page)
+            o.put("added", m.addedAt)
+            arr.put(o)
+        }
+        map.put(bookId, arr)
+        saveMap(ctx, BM_KEY, map)
+    }
+
+    /** Saves the page as a bookmark. False when this page is already bookmarked. */
+    fun addBookmark(ctx: Context, bookId: String, page: Int): Boolean {
+        val list = bookmarks(ctx, bookId).toMutableList()
+        if (list.any { it.page == page }) return false
+        list.add(PdfMark(page, System.currentTimeMillis()))
+        saveMarks(ctx, bookId, list)
+        return true
+    }
+
+    fun removeBookmark(ctx: Context, bookId: String, addedAt: Long) {
+        saveMarks(ctx, bookId, bookmarks(ctx, bookId).filter { it.addedAt != addedAt })
+    }
+
+    /** Notes of one book, in page order. */
+    fun notes(ctx: Context, bookId: String): List<PdfNote> {
+        val out = ArrayList<PdfNote>()
+        try {
+            val arr = loadMap(ctx, NOTE_KEY).optJSONArray(bookId) ?: return out
+            for (i in 0 until arr.length()) {
+                val o = arr.getJSONObject(i)
+                out.add(PdfNote(o.optInt("page", 0), o.optString("text"), o.optLong("added", 0)))
+            }
+        } catch (e: Exception) {
+            Log.e(TAG, "pdf notes load failed", e)
+        }
+        return out.sortedBy { it.page }
+    }
+
+    private fun saveNotes(ctx: Context, bookId: String, list: List<PdfNote>) {
+        val map = loadMap(ctx, NOTE_KEY)
+        val arr = JSONArray()
+        for (n in list.sortedBy { it.page }) {
+            val o = JSONObject()
+            o.put("page", n.page)
+            o.put("text", n.text)
+            o.put("added", n.addedAt)
+            arr.put(o)
+        }
+        map.put(bookId, arr)
+        saveMap(ctx, NOTE_KEY, map)
+    }
+
+    fun addNote(ctx: Context, bookId: String, page: Int, text: String) {
+        val list = notes(ctx, bookId).toMutableList()
+        list.add(PdfNote(page, text, System.currentTimeMillis()))
+        saveNotes(ctx, bookId, list)
+    }
+
+    fun removeNote(ctx: Context, bookId: String, addedAt: Long) {
+        saveNotes(ctx, bookId, notes(ctx, bookId).filter { it.addedAt != addedAt })
+    }
+
+    /** Night (dark) reading mode, remembered across books and restarts. */
+    fun nightMode(ctx: Context): Boolean =
+        Store.settings(ctx).getBoolean(NIGHT_KEY, false)
+
+    fun setNightMode(ctx: Context, on: Boolean) {
+        Store.settings(ctx).edit().putBoolean(NIGHT_KEY, on).apply()
     }
 
     /** Page count of a PDF file, or -1 when it cannot be opened. */
@@ -368,7 +514,10 @@ private fun MainActivity.buildPdfLibraryBody(selectedCat: String, onSelectCat: (
 /** After picking a PDF, ask which category it belongs to (or a new one). */
 fun MainActivity.showPdfCategoryDialog(pending: PendingPdf) {
     val cats = PdfBooks.categories(this)
-    val items = (cats + L.t("New category…", "নতুন ক্যাটাগরি…")).toTypedArray()
+    // NB: setItems needs Array<CharSequence> — a plain toTypedArray() gives
+    // Array<String>, which Kotlin will not pass (arrays are invariant).
+    val items: Array<CharSequence> = (cats + L.t("New category…", "নতুন ক্যাটাগরি…"))
+        .map { it as CharSequence }.toTypedArray()
     dlg().setTitle(L.t("Choose a category", "ক্যাটাগরি বাছুন"))
         .setItems(items) { _, which ->
             if (which == cats.size) {
@@ -459,6 +608,7 @@ fun MainActivity.openPdfReader(book: PdfBook) {
     var curBitmap: Bitmap? = null
     var closed = false
     val renderLock = Any()
+    var night = PdfBooks.nightMode(this)
 
     val pageView = ImageView(this)
     pageView.adjustViewBounds = true
@@ -491,6 +641,47 @@ fun MainActivity.openPdfReader(book: PdfBook) {
     zoomRow.addView(zoomLabel, lp(0, WRAP, weight = 1f))
     zoomRow.addView(zoomIn, lp(0, dp(44), l = dp(8), weight = 1f))
     body.addView(zoomRow, lp(MATCH, WRAP, t = dp(8)))
+    // Bookmarks / notes / night mode (build 127).
+    val bmAddBtn = outlineBtn(L.t("Bookmark", "বুকমার্ক"), C.warn)
+    val noteAddBtn = outlineBtn(L.t("Note", "নোট"), C.mint)
+    val nightBtn = outlineBtn("", C.mint)
+    val actRow = LinearLayout(this)
+    actRow.orientation = LinearLayout.HORIZONTAL
+    actRow.addView(bmAddBtn, lp(0, dp(44), r = dp(8), weight = 1f))
+    actRow.addView(noteAddBtn, lp(0, dp(44), r = dp(8), weight = 1f))
+    actRow.addView(nightBtn, lp(0, dp(44), weight = 1f))
+    body.addView(actRow, lp(MATCH, WRAP, t = dp(8)))
+    val bmListBtn = outlineBtn("", C.warn)
+    val noteListBtn = outlineBtn("", C.mint)
+    val listRow = LinearLayout(this)
+    listRow.orientation = LinearLayout.HORIZONTAL
+    listRow.addView(bmListBtn, lp(0, dp(44), r = dp(8), weight = 1f))
+    listRow.addView(noteListBtn, lp(0, dp(44), weight = 1f))
+    body.addView(listRow, lp(MATCH, WRAP, t = dp(8)))
+
+    fun nightLabel(): String = if (night) {
+        L.t("Night mode: on", "রাতের মোড: চালু")
+    } else {
+        L.t("Night mode: off", "রাতের মোড: বন্ধ")
+    }
+
+    /** Refreshes the bookmark/note counts and the night-mode label. */
+    fun refreshActionLabels() {
+        val bmCount = PdfBooks.bookmarks(this, book.id).size
+        val noteCount = PdfBooks.notes(this, book.id).size
+        bmListBtn.text = L.t("Bookmarks", "বুকমার্কগুলো") +
+            " (" + L.num(bmCount.toString()) + ")"
+        noteListBtn.text = L.t("Notes", "নোটগুলো") +
+            " (" + L.num(noteCount.toString()) + ")"
+        nightBtn.text = nightLabel()
+    }
+
+    /** Dark reader chrome for night mode (page itself is inverted at render). */
+    fun applyNightChrome() {
+        body.setBackgroundColor(if (night) Color.BLACK else Color.TRANSPARENT)
+        pageView.setBackgroundColor(if (night) Color.BLACK else Color.TRANSPARENT)
+        status.setTextColor(if (night) C.textSoft else C.muted)
+    }
 
     fun updateStatus() {
         status.text = L.t("Page ", "পৃষ্ঠা ") + L.num((page + 1).toString()) +
@@ -498,10 +689,10 @@ fun MainActivity.openPdfReader(book: PdfBook) {
         zoomLabel.text = L.t("Zoom ", "জুম ") + L.num((zooms[zoomIdx] * 100).toInt().toString()) + "%"
     }
 
-    fun render() {
-        val r = renderer ?: return
+    fun render(r: PdfRenderer) {
         val pg = page
         val zm = zooms[zoomIdx]
+        val nightOn = night
         status.text = L.t("Loading…", "লোড হচ্ছে…")
         Thread {
             var bmp: Bitmap? = null
@@ -513,9 +704,16 @@ fun MainActivity.openPdfReader(book: PdfBook) {
                         .toInt().coerceIn(400, 2800)
                     val h = (w * p.height.toFloat() / p.width.toFloat())
                         .toInt().coerceAtLeast(100)
-                    bmp = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
-                    p.render(bmp, null, null, PdfRenderer.Page.RENDER_MODE_FOR_DISPLAY)
+                    val created = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
+                    p.render(created, null, null, PdfRenderer.Page.RENDER_MODE_FOR_DISPLAY)
                     p.close()
+                    bmp = if (nightOn) {
+                        val inv = invertBitmap(created)
+                        created.recycle()
+                        inv
+                    } else {
+                        created
+                    }
                 } catch (e: Exception) {
                     Log.e(TAG, "pdf render failed", e)
                 }
@@ -543,7 +741,7 @@ fun MainActivity.openPdfReader(book: PdfBook) {
         if (page > 0) {
             page--
             PdfBooks.setLastPage(this, book.id, page)
-            render()
+            renderer?.let { render(it) }
         } else {
             toast(L.t("This is the first page", "এটাই প্রথম পৃষ্ঠা"))
         }
@@ -552,7 +750,7 @@ fun MainActivity.openPdfReader(book: PdfBook) {
         if (page < totalPages - 1) {
             page++
             PdfBooks.setLastPage(this, book.id, page)
-            render()
+            renderer?.let { render(it) }
         } else {
             toast(L.t("This is the last page", "এটাই শেষ পৃষ্ঠা"))
         }
@@ -560,16 +758,196 @@ fun MainActivity.openPdfReader(book: PdfBook) {
     zoomOut.setOnClickListener {
         if (zoomIdx > 0) {
             zoomIdx--
-            render()
+            renderer?.let { render(it) }
         }
     }
     zoomIn.setOnClickListener {
         if (zoomIdx < zooms.size - 1) {
             zoomIdx++
-            render()
+            renderer?.let { render(it) }
         }
     }
 
+    /** Bookmarks list: tap a bookmark to jump to its page, ✕ to delete it. */
+    fun showPdfMarksDialog() {
+        val holder = LinearLayout(this)
+        holder.orientation = LinearLayout.VERTICAL
+        var md: AlertDialog? = null
+        fun rebuild() {
+            holder.removeAllViews()
+            val marks = PdfBooks.bookmarks(this, book.id)
+            val cc = card()
+            cc.addView(section(L.t("Bookmarks", "বুকমার্কগুলো")))
+            if (marks.isEmpty()) {
+                cc.addView(
+                    tv(
+                        L.t(
+                            "No bookmarks yet. Tap \"Bookmark\" on any page to save it here.",
+                            "এখনো কোনো বুকমার্ক নেই। যেকোনো পৃষ্ঠায় \"বুকমার্ক\" চাপলে এখানে জমা হবে।"
+                        ),
+                        13f, C.muted
+                    ),
+                    lp(MATCH, WRAP, t = dp(8))
+                )
+            }
+            for (m in marks) {
+                val r = LinearLayout(this)
+                r.gravity = Gravity.CENTER_VERTICAL
+                r.setPadding(0, dp(10), 0, dp(10))
+                val col = LinearLayout(this)
+                col.orientation = LinearLayout.VERTICAL
+                col.addView(
+                    tv(
+                        L.t("Page ", "পৃষ্ঠা ") + L.num((m.page + 1).toString()),
+                        15f, C.text, 1
+                    )
+                )
+                r.addView(col, lp(0, WRAP, weight = 1f))
+                val del = tv("✕", 16f, C.danger, 1)
+                del.setPadding(dp(8), dp(8), dp(8), dp(8))
+                del.setOnClickListener {
+                    PdfBooks.removeBookmark(this, book.id, m.addedAt)
+                    refreshActionLabels()
+                    rebuild()
+                }
+                r.addView(del)
+                r.addView(tv("›", 18f, C.mint, 1), lp(WRAP, WRAP, l = dp(4)))
+                r.pressFeedback()
+                r.setOnClickListener {
+                    page = m.page
+                    PdfBooks.setLastPage(this, book.id, page)
+                    renderer?.let { render(it) }
+                    md?.dismiss()
+                }
+                cc.addView(r, lp(MATCH, WRAP))
+            }
+            holder.addView(cc, lp(MATCH, WRAP))
+        }
+        rebuild()
+        val mBody = LinearLayout(this)
+        mBody.orientation = LinearLayout.VERTICAL
+        val mSv = ScrollView(this)
+        mSv.addView(holder)
+        mBody.addView(mSv, lp(MATCH, dp(420)))
+        md = dlg().setTitle(L.t("Bookmarks", "বুকমার্কগুলো")).setView(mBody)
+            .setNegativeButton(L.t("Close", "বন্ধ করুন"), null).create()
+        md?.show()
+    }
+
+    /** Notes list: tap a note to jump to its page, ✕ to delete it. */
+    fun showPdfNotesDialog() {
+        val holder = LinearLayout(this)
+        holder.orientation = LinearLayout.VERTICAL
+        var nd: AlertDialog? = null
+        fun rebuild() {
+            holder.removeAllViews()
+            val list = PdfBooks.notes(this, book.id)
+            val cc = card()
+            cc.addView(section(L.t("Notes", "নোটগুলো")))
+            if (list.isEmpty()) {
+                cc.addView(
+                    tv(
+                        L.t(
+                            "No notes yet. Tap \"Note\" on any page to write one.",
+                            "এখনো কোনো নোট নেই। যেকোনো পৃষ্ঠায় \"নোট\" চাপলে লিখতে পারবেন।"
+                        ),
+                        13f, C.muted
+                    ),
+                    lp(MATCH, WRAP, t = dp(8))
+                )
+            }
+            for (n in list) {
+                val r = LinearLayout(this)
+                r.gravity = Gravity.CENTER_VERTICAL
+                r.setPadding(0, dp(10), 0, dp(10))
+                val col = LinearLayout(this)
+                col.orientation = LinearLayout.VERTICAL
+                col.addView(
+                    tv(
+                        L.t("Page ", "পৃষ্ঠা ") + L.num((n.page + 1).toString()),
+                        15f, C.text, 1
+                    )
+                )
+                col.addView(tv(n.text, 13f, C.muted))
+                r.addView(col, lp(0, WRAP, weight = 1f))
+                val del = tv("✕", 16f, C.danger, 1)
+                del.setPadding(dp(8), dp(8), dp(8), dp(8))
+                del.setOnClickListener {
+                    PdfBooks.removeNote(this, book.id, n.addedAt)
+                    refreshActionLabels()
+                    rebuild()
+                }
+                r.addView(del)
+                r.addView(tv("›", 18f, C.mint, 1), lp(WRAP, WRAP, l = dp(4)))
+                r.pressFeedback()
+                r.setOnClickListener {
+                    page = n.page
+                    PdfBooks.setLastPage(this, book.id, page)
+                    renderer?.let { render(it) }
+                    nd?.dismiss()
+                }
+                cc.addView(r, lp(MATCH, WRAP))
+            }
+            holder.addView(cc, lp(MATCH, WRAP))
+        }
+        rebuild()
+        val nBody = LinearLayout(this)
+        nBody.orientation = LinearLayout.VERTICAL
+        val nSv = ScrollView(this)
+        nSv.addView(holder)
+        nBody.addView(nSv, lp(MATCH, dp(420)))
+        nd = dlg().setTitle(L.t("Notes", "নোটগুলো")).setView(nBody)
+            .setNegativeButton(L.t("Close", "বন্ধ করুন"), null).create()
+        nd?.show()
+    }
+
+    /** Writes a short note tied to the current page. */
+    fun showAddNoteDialog() {
+        val et = edit(L.t("Write a note for this page…", "এই পৃষ্ঠার জন্য নোট লিখুন…"), false)
+        et.gravity = Gravity.START or Gravity.TOP
+        et.setMinLines(3)
+        val wrap = LinearLayout(this)
+        wrap.setPadding(dp(20), dp(8), dp(20), dp(8))
+        wrap.addView(et, lp(MATCH, WRAP))
+        dlg().setTitle(
+            L.t("Note — page ", "নোট — পৃষ্ঠা ") + L.num((page + 1).toString())
+        )
+            .setView(wrap)
+            .setPositiveButton(L.t("Save", "সংরক্ষণ করুন")) { _, _ ->
+                val text = et.text.toString().trim()
+                if (text.isEmpty()) {
+                    toast(L.t("Write something first", "আগে কিছু লিখুন"))
+                } else {
+                    PdfBooks.addNote(this, book.id, page, text)
+                    toast(L.t("Note saved", "নোট সংরক্ষণ হয়েছে"))
+                    refreshActionLabels()
+                }
+            }
+            .setNegativeButton(L.t("Cancel", "বাতিল"), null)
+            .show()
+    }
+
+    bmAddBtn.setOnClickListener {
+        if (PdfBooks.addBookmark(this, book.id, page)) {
+            toast(L.t("Bookmark added", "বুকমার্ক যোগ হয়েছে"))
+            refreshActionLabels()
+        } else {
+            toast(L.t("This page is already bookmarked", "এই পৃষ্ঠায় বুকমার্ক আছেই"))
+        }
+    }
+    bmListBtn.setOnClickListener { showPdfMarksDialog() }
+    noteAddBtn.setOnClickListener { showAddNoteDialog() }
+    noteListBtn.setOnClickListener { showPdfNotesDialog() }
+    nightBtn.setOnClickListener {
+        night = !night
+        PdfBooks.setNightMode(this, night)
+        applyNightChrome()
+        refreshActionLabels()
+        renderer?.let { render(it) }
+    }
+
+    applyNightChrome()
+    refreshActionLabels()
     updateStatus()
     val d = dlg().setTitle(book.title).setView(body)
         .setNegativeButton(L.t("Close", "বন্ধ করুন"), null).create()
@@ -591,5 +969,5 @@ fun MainActivity.openPdfReader(book: PdfBook) {
         pdfLibraryRefresh?.invoke()
     }
     d.show()
-    render()
+    renderer?.let { render(it) }
 }
