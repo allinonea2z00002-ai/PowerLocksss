@@ -9,11 +9,15 @@ import android.graphics.ColorMatrix
 import android.graphics.ColorMatrixColorFilter
 import android.graphics.Paint
 import android.graphics.pdf.PdfRenderer
+import android.media.AudioAttributes
+import android.media.AudioFormat
+import android.media.AudioTrack
 import android.net.Uri
 import android.os.CountDownTimer
 import android.os.Handler
 import android.os.Looper
 import android.os.ParcelFileDescriptor
+import android.os.SystemClock
 import android.provider.OpenableColumns
 import android.text.Editable
 import android.text.TextWatcher
@@ -24,6 +28,11 @@ import android.widget.HorizontalScrollView
 import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.ScrollView
+import android.widget.SeekBar
+import java.text.SimpleDateFormat
+import java.util.Calendar
+import java.util.Date
+import java.util.Locale
 import com.tom_roush.pdfbox.pdmodel.PDDocument
 import com.tom_roush.pdfbox.text.PDFTextStripper
 import org.json.JSONArray
@@ -39,7 +48,15 @@ import java.util.UUID
 // build 128: auto-scroll, sepia theme (night becomes a 3-way theme),
 // one-tap resume button on book rows, library title search,
 // focus timer, in-book search via PdfBox-Android (text extraction +
-// per-book cache). The user adds their own PDF books from the phone
+// per-book cache).
+// build 130: page-turn sound (generated noise burst, toggleable),
+// daily reading goal + encouragement when met, in-book search history
+// (last 10, tap to re-search, clear option), font-size slider (render
+// zoom — pages are bitmaps, so zoom IS the text size), page-colour
+// picker (white / soft sepia / dark — the existing 3-way theme, now a
+// picker instead of a cycle button), weekly reading report (last 7 days
+// from the same per-day minutes store as the daily goal).
+// The user adds their own PDF books from the phone
 // BEFORE a lock starts, then reads them DURING the lock, whenever they
 // want — no other app needed, no internet needed. Books are copied into
 // the app's private storage (filesDir/books/) and organised into
@@ -101,6 +118,73 @@ private fun tintBitmap(src: Bitmap, matrix: ColorMatrix): Bitmap {
     paint.colorFilter = ColorMatrixColorFilter(matrix)
     canvas.drawBitmap(src, 0f, 0f, paint)
     return out
+}
+
+/**
+ * Soft page-flip sound (build 130): a short (~180 ms) filtered-noise
+ * burst generated at runtime and played through AudioTrack — no audio
+ * file is bundled (the push tooling only handles text files), and the
+ * volume is kept low on purpose. Played only when the page actually
+ * changes, and only while the reader setting is on.
+ */
+object PageFlipSound {
+    private const val SR = 22050
+    private var pcm: ByteArray? = null
+
+    private fun buffer(): ByteArray {
+        pcm?.let { return it }
+        val n = (SR * 0.18).toInt()
+        val out = ByteArray(n * 2)
+        var prev = 0f
+        for (i in 0 until n) {
+            val t = i.toFloat() / n
+            // White noise, softened by a one-pole low-pass, decaying fast.
+            val white = (Math.random() * 2.0 - 1.0).toFloat()
+            prev += 0.25f * (white - prev)
+            val env = (1f - t) * (1f - t) * 0.35f
+            val s = (prev * env * 32767f).toInt().coerceIn(-32768, 32767)
+            out[i * 2] = (s and 0xFF).toByte()
+            out[i * 2 + 1] = ((s shr 8) and 0xFF).toByte()
+        }
+        pcm = out
+        return out
+    }
+
+    fun play(ctx: Context) {
+        if (!PdfBooks.pageSoundOn(ctx)) return
+        try {
+            val data = buffer()
+            val track = AudioTrack.Builder()
+                .setAudioAttributes(
+                    AudioAttributes.Builder()
+                        .setUsage(AudioAttributes.USAGE_MEDIA)
+                        .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
+                        .build()
+                )
+                .setAudioFormat(
+                    AudioFormat.Builder()
+                        .setSampleRate(SR)
+                        .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
+                        .setChannelMask(AudioFormat.CHANNEL_OUT_MONO)
+                        .build()
+                )
+                .setBufferSizeInBytes(data.size)
+                .setTransferMode(AudioTrack.MODE_STATIC)
+                .build()
+            track.setVolume(0.6f)
+            track.write(data, 0, data.size)
+            track.play()
+            Handler(Looper.getMainLooper()).postDelayed({
+                try {
+                    track.stop()
+                    track.release()
+                } catch (_: Exception) {
+                }
+            }, 300L)
+        } catch (e: Exception) {
+            Log.e(TAG, "page flip sound failed", e)
+        }
+    }
 }
 
 object PdfBooks {
@@ -335,6 +419,144 @@ object PdfBooks {
         Store.settings(ctx).edit().putString(THEME_KEY, t).apply()
     }
 
+    // ---- Page-turn sound (build 130): on by default, toggleable in the
+    // reader settings. The sound itself is generated (see PageFlipSound),
+    // so no audio file is needed.
+    private const val SOUND_KEY = "pdf_page_sound"
+
+    fun pageSoundOn(ctx: Context): Boolean =
+        Store.settings(ctx).getBoolean(SOUND_KEY, true)
+
+    fun setPageSoundOn(ctx: Context, on: Boolean) {
+        Store.settings(ctx).edit().putBoolean(SOUND_KEY, on).apply()
+    }
+
+    // ---- Daily reading goal (build 130): goal in minutes (default 30),
+    // changeable in the reader settings or from the library. Reading time
+    // is stored as seconds per day (yyyy-MM-dd), so a goal reached at
+    // 23:59 still counts and a new day starts fresh. The weekly report
+    // (build 130) reads this same store.
+    private const val GOAL_KEY = "pdf_daily_goal_min"
+    private const val READ_KEY = "pdf_read_secs_v1"
+    private const val GOAL_MET_KEY = "pdf_goal_met_date"
+
+    fun dailyGoal(ctx: Context): Int =
+        Store.settings(ctx).getInt(GOAL_KEY, 30).coerceIn(5, 300)
+
+    fun setDailyGoal(ctx: Context, minutes: Int) {
+        Store.settings(ctx).edit().putInt(GOAL_KEY, minutes.coerceIn(5, 300)).apply()
+    }
+
+    private fun todayKey(): String =
+        SimpleDateFormat("yyyy-MM-dd", Locale.US).format(Date(System.currentTimeMillis()))
+
+    private fun readSecsMap(ctx: Context): JSONObject {
+        return try {
+            JSONObject(Store.settings(ctx).getString(READ_KEY, "{}") ?: "{}")
+        } catch (_: Exception) {
+            JSONObject()
+        }
+    }
+
+    /** Seconds read today (all books combined). */
+    fun todayReadSeconds(ctx: Context): Long =
+        readSecsMap(ctx).optLong(todayKey(), 0L)
+
+    fun todayReadMinutes(ctx: Context): Int = (todayReadSeconds(ctx) / 60).toInt()
+
+    fun goalMetToday(ctx: Context): Boolean =
+        todayReadMinutes(ctx) >= dailyGoal(ctx)
+
+    /** Adds reading seconds to today's total (days older than 30 pruned). */
+    fun addReadSeconds(ctx: Context, seconds: Long) {
+        if (seconds <= 0) return
+        try {
+            val map = readSecsMap(ctx)
+            val key = todayKey()
+            map.put(key, map.optLong(key, 0L) + seconds)
+            val cutoff = SimpleDateFormat("yyyy-MM-dd", Locale.US)
+                .format(Date(System.currentTimeMillis() - 30L * 24 * 3600 * 1000))
+            val keys = map.keys()
+            val drop = ArrayList<String>()
+            while (keys.hasNext()) {
+                val k = keys.next()
+                if (k < cutoff) drop.add(k)
+            }
+            for (k in drop) map.remove(k)
+            Store.settings(ctx).edit().putString(READ_KEY, map.toString()).apply()
+        } catch (e: Exception) {
+            Log.e(TAG, "pdf read secs save failed", e)
+        }
+    }
+
+    /** The goal cheer was already shown today (once per day only). */
+    fun goalCheerShownToday(ctx: Context): Boolean =
+        Store.settings(ctx).getString(GOAL_MET_KEY, "") == todayKey()
+
+    fun markGoalCheerShown(ctx: Context) {
+        Store.settings(ctx).edit().putString(GOAL_MET_KEY, todayKey()).apply()
+    }
+
+    // ---- Weekly reading report (build 130): minutes per day for the
+    // last 7 days (today last), from the same per-day store as the goal.
+    // Day label is the Bengali weekday name; today is marked "(আজ)".
+    data class DayMinutes(val label: String, val minutes: Int, val isToday: Boolean)
+
+    fun last7Days(ctx: Context): List<DayMinutes> {
+        val map = readSecsMap(ctx)
+        val out = ArrayList<DayMinutes>()
+        val cal = Calendar.getInstance()
+        for (back in 6 downTo 0) {
+            cal.timeInMillis = System.currentTimeMillis() - back.toLong() * 24 * 3600 * 1000
+            val key = SimpleDateFormat("yyyy-MM-dd", Locale.US).format(cal.time)
+            val dow = cal.get(Calendar.DAY_OF_WEEK) // 1=Sun .. 7=Sat
+            val idx = (dow + 5) % 7 // L.dayLong: 0=Mon .. 6=Sun
+            val name = L.dayLong(idx)
+            val isToday = back == 0
+            val label = if (isToday) "$name (আজ)" else name
+            out.add(DayMinutes(label, (map.optLong(key, 0L) / 60).toInt(), isToday))
+        }
+        return out
+    }
+
+    // ---- In-book search history (build 130): last 10 search terms,
+    // most recent first. Tapping one searches it again.
+    private const val HIST_KEY = "pdf_search_history_v1"
+    private const val HIST_MAX = 10
+
+    fun searchHistory(ctx: Context): List<String> {
+        val out = ArrayList<String>()
+        try {
+            val arr = JSONArray(Store.settings(ctx).getString(HIST_KEY, "[]") ?: "[]")
+            for (i in 0 until arr.length()) {
+                val s = arr.optString(i)
+                if (s.isNotBlank()) out.add(s)
+            }
+        } catch (e: Exception) {
+            Log.e(TAG, "pdf search history load failed", e)
+        }
+        return out
+    }
+
+    fun addSearchHistory(ctx: Context, query: String) {
+        val q = query.trim()
+        if (q.isEmpty()) return
+        try {
+            val list = searchHistory(ctx).toMutableList()
+            list.remove(q)
+            list.add(0, q)
+            val arr = JSONArray()
+            for (s in list.take(HIST_MAX)) arr.put(s)
+            Store.settings(ctx).edit().putString(HIST_KEY, arr.toString()).apply()
+        } catch (e: Exception) {
+            Log.e(TAG, "pdf search history save failed", e)
+        }
+    }
+
+    fun clearSearchHistory(ctx: Context) {
+        Store.settings(ctx).edit().remove(HIST_KEY).apply()
+    }
+
     // ---- In-book search (build 128): PdfBox-Android extracts the text
     // per page (lazily, on first search) and caches it in a .txt file
     // next to the PDF, so later searches are instant. Scanned/image-only
@@ -558,6 +780,28 @@ private fun MainActivity.buildPdfLibraryBody(
         lp(MATCH, WRAP, t = dp(4))
     )
     val locked = Store.isActive(this) || Store.isLocProtecting(this)
+    // Daily reading goal progress (build 130) + weekly report.
+    val goalRow = LinearLayout(this)
+    goalRow.orientation = LinearLayout.HORIZONTAL
+    goalRow.gravity = Gravity.CENTER_VERTICAL
+    val goalLine = tv(
+        L.t("Today's reading: ", "আজ পড়া হয়েছে: ") +
+            L.num(PdfBooks.todayReadMinutes(this).toString()) + "/" +
+            L.num(PdfBooks.dailyGoal(this).toString()) +
+            L.t(" min", " মিনিট"),
+        12f, C.muted
+    )
+    goalRow.addView(goalLine, lp(0, WRAP, weight = 1f))
+    val goalChange = tv(L.t("Change goal", "লক্ষ্য বদলান"), 12f, C.mint, 1)
+    goalChange.setPadding(dp(8), dp(8), dp(8), dp(8))
+    goalChange.setOnClickListener {
+        showPdfGoalPicker { pdfLibraryRefresh?.invoke() }
+    }
+    goalRow.addView(goalChange)
+    c.addView(goalRow, lp(MATCH, WRAP, t = dp(8)))
+    val reportBtn = outlineBtn(L.t("Weekly report", "সাপ্তাহিক রিপোর্ট"), C.mint)
+    reportBtn.setOnClickListener { showPdfWeeklyReport() }
+    c.addView(reportBtn, lp(MATCH, dp(44), t = dp(8)))
     val addBtn = primaryBtn(L.t("Add book", "বই যোগ করো"))
     addBtn.setOnClickListener {
         if (locked) {
@@ -693,6 +937,119 @@ private fun MainActivity.buildPdfLibraryBody(
     return c
 }
 
+/** Daily reading goal picker (build 130): presets + custom minutes. */
+fun MainActivity.showPdfGoalPicker(onPicked: (() -> Unit)? = null) {
+    val presets = listOf(10, 20, 30, 45, 60)
+    val labels = presets.map { L.num(it.toString()) + " " + L.t("min", "মিনিট") } +
+        L.t("Custom minutes…", "নিজের সময়…")
+    val items: Array<CharSequence> = labels.map { it as CharSequence }.toTypedArray()
+    dlg().setTitle(L.t("Daily reading goal", "দৈনিক পড়ার লক্ষ্য"))
+        .setItems(items) { _, which ->
+            if (which < presets.size) {
+                PdfBooks.setDailyGoal(this, presets[which])
+                toast(
+                    L.t("Daily goal: ", "দৈনিক লক্ষ্য: ") +
+                        L.num(presets[which].toString()) + L.t(" min", " মিনিট")
+                )
+                onPicked?.invoke()
+            } else {
+                val et = edit(L.t("Minutes (5–300)", "মিনিট (৫–৩০০)"), true)
+                dlg().setTitle(L.t("Custom minutes", "নিজের সময়"))
+                    .setView(et)
+                    .setPositiveButton(L.t("Save", "সংরক্ষণ করুন")) { _, _ ->
+                        val m = et.text.toString().trim().toIntOrNull() ?: 0
+                        if (m in 5..300) {
+                            PdfBooks.setDailyGoal(this, m)
+                            onPicked?.invoke()
+                        } else {
+                            toast(
+                                L.t(
+                                    "Enter 5 to 300 minutes.",
+                                    "৫ থেকে ৩০০ মিনিটের মধ্যে লেখো।"
+                                )
+                            )
+                        }
+                    }
+                    .setNegativeButton(L.t("Cancel", "বাতিল"), null)
+                    .show()
+            }
+        }
+        .setNegativeButton(L.t("Cancel", "বাতিল"), null)
+        .show()
+}
+
+/** Weekly reading report (build 130): last 7 days as simple bars. */
+fun MainActivity.showPdfWeeklyReport() {
+    val days = PdfBooks.last7Days(this)
+    val total = days.sumOf { it.minutes }
+    val best = days.maxByOrNull { it.minutes }
+    val holder = LinearLayout(this)
+    holder.orientation = LinearLayout.VERTICAL
+    val cc = card()
+    cc.addView(section(L.t("This week's reading", "এই সপ্তাহের পড়া")))
+    val maxMin = (days.maxOfOrNull { it.minutes } ?: 0).coerceAtLeast(1)
+    for (d in days) {
+        val r = LinearLayout(this)
+        r.gravity = Gravity.CENTER_VERTICAL
+        r.setPadding(0, dp(6), 0, dp(6))
+        val name = tv(d.label, 13f, if (d.isToday) C.text else C.muted, if (d.isToday) 1 else 0)
+        name.gravity = Gravity.START
+        r.addView(name, lp(dp(86), WRAP))
+        val bar = View(this)
+        bar.background = rounded(C.mint, dp(4).toFloat())
+        val barW = (d.minutes * 100 / maxMin).coerceAtLeast(if (d.minutes > 0) 4 else 0)
+        r.addView(bar, lp(0, dp(14), l = dp(4), r = dp(8), weight = barW.toFloat()))
+        r.addView(
+            tv(
+                L.num(d.minutes.toString()) + L.t(" min", " মিনিট"),
+                12f, C.muted
+            ),
+            lp(WRAP, WRAP)
+        )
+        cc.addView(r, lp(MATCH, WRAP))
+    }
+    cc.addView(
+        tv(
+            L.t("Total this week: ", "এই সপ্তাহে মোট: ") +
+                L.num(total.toString()) + L.t(" min", " মিনিট"),
+            14f, C.text, 1
+        ),
+        lp(MATCH, WRAP, t = dp(12))
+    )
+    if (best != null && best.minutes > 0) {
+        cc.addView(
+            tv(
+                L.t("Best day: ", "সবচেয়ে বেশি পড়া: ") + best.label + " — " +
+                    L.num(best.minutes.toString()) + L.t(" min", " মিনিট"),
+                13f, C.mint, 1
+            ),
+            lp(MATCH, WRAP, t = dp(4))
+        )
+    }
+    if (total == 0) {
+        cc.addView(
+            tv(
+                L.t(
+                    "No reading recorded this week yet.",
+                    "এই সপ্তাহে এখনো পড়ার হিসাব নেই।"
+                ),
+                13f, C.muted
+            ),
+            lp(MATCH, WRAP, t = dp(8))
+        )
+    }
+    holder.addView(cc, lp(MATCH, WRAP))
+    val rBody = LinearLayout(this)
+    rBody.orientation = LinearLayout.VERTICAL
+    val rSv = ScrollView(this)
+    rSv.addView(holder)
+    rBody.addView(rSv, lp(MATCH, dp(420)))
+    dlg().setTitle(L.t("Weekly report", "সাপ্তাহিক রিপোর্ট"))
+        .setView(rBody)
+        .setNegativeButton(L.t("Close", "বন্ধ করুন"), null)
+        .show()
+}
+
 /** After picking a PDF, ask which category it belongs to (or a new one). */
 fun MainActivity.showPdfCategoryDialog(pending: PendingPdf) {
     val cats = PdfBooks.categories(this)
@@ -786,24 +1143,32 @@ fun MainActivity.openPdfReader(book: PdfBook) {
     val totalPages = total
     var page = book.lastPage.coerceIn(0, totalPages - 1)
     var zoomIdx = 0
-    val zooms = floatArrayOf(1f, 1.5f, 2f, 2.5f, 3f)
+    val zooms = floatArrayOf(1f, 1.25f, 1.5f, 1.75f, 2f, 2.5f, 3f)
     var curBitmap: Bitmap? = null
     var closed = false
     val renderLock = Any()
     var theme = PdfBooks.theme(this)
+
+    /** Plays the soft page-flip sound when the page actually changes. */
+    fun playFlip() {
+        PageFlipSound.play(this)
+    }
 
     val pageView = ImageView(this)
     pageView.adjustViewBounds = true
     pageView.scaleType = ImageView.ScaleType.FIT_CENTER
     val status = tv("", 13f, C.muted)
     status.gravity = Gravity.CENTER
+    val goalLabel = tv("", 12f, C.muted)
+    goalLabel.gravity = Gravity.CENTER
     val sv = ScrollView(this)
     sv.addView(pageView)
 
     val body = LinearLayout(this)
     body.orientation = LinearLayout.VERTICAL
     body.setPadding(dp(16), dp(8), dp(16), dp(8))
-    body.addView(status, lp(MATCH, WRAP, b = dp(8)))
+    body.addView(status, lp(MATCH, WRAP, b = dp(4)))
+    body.addView(goalLabel, lp(MATCH, WRAP, b = dp(8)))
     body.addView(sv, lp(MATCH, dp(340)))
     val prevBtn = outlineBtn("‹ " + L.t("Previous", "আগের"), C.mint)
     val nextBtn = primaryBtn(L.t("Next", "পরের") + " ›")
@@ -823,6 +1188,19 @@ fun MainActivity.openPdfReader(book: PdfBook) {
     zoomRow.addView(zoomLabel, lp(0, WRAP, weight = 1f))
     zoomRow.addView(zoomIn, lp(0, dp(44), l = dp(8), weight = 1f))
     body.addView(zoomRow, lp(MATCH, WRAP, t = dp(8)))
+    // Font size slider (build 130): pages are rendered bitmaps, so the
+    // render zoom IS the text size — the slider drives the same zoom the
+    // +/- buttons use, and re-renders when released.
+    val fontLabel = tv(L.t("Font size", "অক্ষরের আকার"), 13f, C.text)
+    val fontSlider = SeekBar(this)
+    fontSlider.max = zooms.size - 1
+    fontSlider.progress = zoomIdx
+    val fontRow = LinearLayout(this)
+    fontRow.orientation = LinearLayout.HORIZONTAL
+    fontRow.gravity = Gravity.CENTER_VERTICAL
+    fontRow.addView(fontLabel, lp(WRAP, WRAP, r = dp(8)))
+    fontRow.addView(fontSlider, lp(0, WRAP, weight = 1f))
+    body.addView(fontRow, lp(MATCH, WRAP, t = dp(8)))
     // Bookmarks / notes / theme (build 127 night mode became a 3-way theme in 128).
     val bmAddBtn = outlineBtn(L.t("Bookmark", "বুকমার্ক"), C.warn)
     val noteAddBtn = outlineBtn(L.t("Note", "নোট"), C.mint)
@@ -852,6 +1230,14 @@ fun MainActivity.openPdfReader(book: PdfBook) {
     toolRow.addView(searchBtn, lp(0, dp(44), r = dp(8), weight = 1f))
     toolRow.addView(focusBtn, lp(0, dp(44), weight = 1f))
     body.addView(toolRow, lp(MATCH, WRAP, t = dp(8)))
+    // Reader settings (build 130): page-turn sound toggle + daily goal.
+    val soundBtn = outlineBtn("", C.mint)
+    val goalBtn = outlineBtn("", C.warn)
+    val setRow = LinearLayout(this)
+    setRow.orientation = LinearLayout.HORIZONTAL
+    setRow.addView(soundBtn, lp(0, dp(44), r = dp(8), weight = 1f))
+    setRow.addView(goalBtn, lp(0, dp(44), weight = 1f))
+    body.addView(setRow, lp(MATCH, WRAP, t = dp(8)))
     // Focus countdown (hidden unless a focus timer is running).
     val focusLabel = tv("", 14f, C.warn, 1)
     focusLabel.gravity = Gravity.CENTER
@@ -883,6 +1269,23 @@ fun MainActivity.openPdfReader(book: PdfBook) {
         themeBtn.text = themeLabel()
     }
 
+    /** Reader settings labels: sound toggle + current daily goal. */
+    fun refreshSettingsLabels() {
+        soundBtn.text = if (PdfBooks.pageSoundOn(this)) L.t("Page sound: on", "পাতার শব্দ: চালু")
+        else L.t("Page sound: off", "পাতার শব্দ: বন্ধ")
+        goalBtn.text = L.t("Daily goal: ", "দৈনিক লক্ষ্য: ") +
+            L.num(PdfBooks.dailyGoal(this).toString()) + L.t(" min", " মিনিট")
+    }
+
+    /** Today's reading progress line under the page status. */
+    fun refreshGoalLabel() {
+        val mins = PdfBooks.todayReadMinutes(this)
+        val goal = PdfBooks.dailyGoal(this)
+        goalLabel.text = L.t("Today: ", "আজ ") + L.num("$mins/$goal") +
+            L.t(" min", " মিনিট") +
+            if (mins >= goal) " ✓ " + L.t("Goal reached!", "লক্ষ্য পূরণ হয়েছে!") else ""
+    }
+
     /** Reader chrome for the current theme (the page itself is tinted at render). */
     fun applyThemeChrome() {
         when (theme) {
@@ -908,6 +1311,7 @@ fun MainActivity.openPdfReader(book: PdfBook) {
         status.text = L.t("Page ", "পৃষ্ঠা ") + L.num((page + 1).toString()) +
             " / " + L.num(totalPages.toString())
         zoomLabel.text = L.t("Zoom ", "জুম ") + L.num((zooms[zoomIdx] * 100).toInt().toString()) + "%"
+        fontSlider.progress = zoomIdx
     }
 
     fun render(r: PdfRenderer) {
@@ -984,6 +1388,7 @@ fun MainActivity.openPdfReader(book: PdfBook) {
             page++
             PdfBooks.setLastPage(this@openPdfReader, book.id, page)
             renderer?.let { render(it) }
+            playFlip()
             refreshAutoLabels()
             autoHandler.postDelayed(this, if (speedSlow) 30_000L else 15_000L)
         }
@@ -995,6 +1400,33 @@ fun MainActivity.openPdfReader(book: PdfBook) {
         refreshAutoLabels()
     }
     refreshAutoLabels()
+
+    // ---- Daily reading goal tracking (build 130): while the reader is
+    // open, time accrues to today's total every 30 s; the goal line
+    // updates live and the cheer shows once per day when the goal is met.
+    var lastSavedMs = SystemClock.elapsedRealtime()
+    val goalHandler = Handler(Looper.getMainLooper())
+    var goalRunnable: Runnable? = null
+    goalRunnable = Runnable {
+        val now = SystemClock.elapsedRealtime()
+        val secs = (now - lastSavedMs) / 1000
+        if (secs > 0) {
+            PdfBooks.addReadSeconds(this, secs)
+            lastSavedMs = now
+        }
+        refreshGoalLabel()
+        if (PdfBooks.goalMetToday(this) && !PdfBooks.goalCheerShownToday(this)) {
+            PdfBooks.markGoalCheerShown(this)
+            toast(
+                L.t(
+                    "Today's reading goal is reached! Great!",
+                    "আজকের পড়ার লক্ষ্য পূরণ হয়েছে! দারুণ!"
+                )
+            )
+        }
+        goalHandler.postDelayed(goalRunnable!!, 30_000L)
+    }
+    goalHandler.postDelayed(goalRunnable, 30_000L)
 
     // ---- Focus timer (build 128): counts down only while the reader is
     // open; at the end, a gentle break dialog; the page is already saved.
@@ -1068,81 +1500,124 @@ fun MainActivity.openPdfReader(book: PdfBook) {
             .show()
     }
 
-    // ---- In-book search (build 128): extracts the book's text once
-    // (background thread, cached next to the PDF) and searches it.
+    // ---- In-book search (build 128) + search history (build 130):
+    // extracts the book's text once (background thread, cached next to
+    // the PDF) and searches it. The last 10 search terms are shown under
+    // the search box; tapping one searches it again.
+    fun runPdfSearch(query: String) {
+        val q = query.trim()
+        if (q.isEmpty()) return
+        PdfBooks.addSearchHistory(this, q)
+        val prog = dlg()
+            .setTitle(L.t("Searching…", "খুঁজছি…"))
+            .setMessage(
+                L.t("Reading page", "পড়ছি পৃষ্ঠা") + " " +
+                    L.num("1") + " / " + L.num(book.pageCount.toString())
+            )
+            .setCancelable(false)
+            .show()
+        Thread {
+            val outcome = PdfBooks.searchBook(this, book, q) { done, total ->
+                runOnUiThread {
+                    prog.setMessage(
+                        L.t("Reading page", "পড়ছি পৃষ্ঠা") + " " +
+                            L.num(done.toString()) + " / " +
+                            L.num(total.toString())
+                    )
+                }
+            }
+            runOnUiThread {
+                prog.dismiss()
+                if (outcome == null) {
+                    toast(
+                        L.t(
+                            "Could not search this book.",
+                            "এই বইয়ে খোঁজা যায়নি।"
+                        )
+                    )
+                    return@runOnUiThread
+                }
+                if (!outcome.hasText) {
+                    toast(
+                        L.t(
+                            "No searchable text in this book.",
+                            "এই বইয়ে খোঁজার মতো লেখা পাওয়া যায়নি"
+                        )
+                    )
+                    return@runOnUiThread
+                }
+                if (outcome.hits.isEmpty()) {
+                    toast(
+                        L.t(
+                            "No matches found.",
+                            "এই শব্দটি এই বইয়ে পাওয়া যায়নি।"
+                        )
+                    )
+                    return@runOnUiThread
+                }
+                val labels = outcome.hits.map { hit ->
+                    L.t("Page", "পৃষ্ঠা") + " " +
+                        L.num((hit.page + 1).toString()) + " — " + hit.snippet
+                }.toTypedArray()
+                dlg().setTitle(
+                    L.t("Results", "ফলাফল") + " (" +
+                        L.num(outcome.hits.size.toString()) + ")"
+                )
+                    .setItems(labels) { _, which ->
+                        page = outcome.hits[which].page
+                        PdfBooks.setLastPage(this, book.id, page)
+                        renderer?.let { render(it) }
+                        playFlip()
+                    }
+                    .show()
+            }
+        }.start()
+    }
+
     fun showPdfSearchDialog() {
         val et = edit(L.t("Search this book…", "এই বইয়ে খুঁজুন…"), false)
-        dlg().setTitle(L.t("Search in book", "বইয়ে খুঁজুন"))
-            .setView(et)
+        val wrap = LinearLayout(this)
+        wrap.orientation = LinearLayout.VERTICAL
+        wrap.setPadding(dp(20), dp(8), dp(20), dp(8))
+        wrap.addView(et, lp(MATCH, WRAP))
+        var sd: AlertDialog? = null
+        val hist = PdfBooks.searchHistory(this)
+        if (hist.isNotEmpty()) {
+            val histCard = card()
+            histCard.addView(section(L.t("Recent searches", "সাম্প্রতিক খোঁজ")))
+            for (term in hist) {
+                val r = LinearLayout(this)
+                r.gravity = Gravity.CENTER_VERTICAL
+                r.setPadding(0, dp(8), 0, dp(8))
+                r.addView(tv(term, 14f, C.text), lp(0, WRAP, weight = 1f))
+                r.addView(tv("›", 18f, C.mint, 1), lp(WRAP, WRAP, l = dp(4)))
+                r.pressFeedback()
+                r.setOnClickListener {
+                    sd?.dismiss()
+                    runPdfSearch(term)
+                }
+                histCard.addView(r, lp(MATCH, WRAP))
+            }
+            val clearHist = tv(L.t("Clear history", "ইতিহাস মুছুন"), 12f, C.danger, 1)
+            clearHist.setPadding(dp(8), dp(8), dp(8), dp(8))
+            clearHist.setOnClickListener {
+                PdfBooks.clearSearchHistory(this)
+                sd?.dismiss()
+                toast(L.t("Search history cleared", "খোঁজের ইতিহাস মোছা হয়েছে"))
+            }
+            histCard.addView(clearHist, lp(MATCH, WRAP, t = dp(4)))
+            wrap.addView(histCard, lp(MATCH, WRAP, t = dp(12)))
+        }
+        sd = dlg().setTitle(L.t("Search in book", "বইয়ে খুঁজুন"))
+            .setView(wrap)
             .setPositiveButton(L.t("Search", "খুঁজুন")) { _, _ ->
                 val query = et.text.toString().trim()
                 if (query.isEmpty()) return@setPositiveButton
-                val prog = dlg()
-                    .setTitle(L.t("Searching…", "খুঁজছি…"))
-                    .setMessage(
-                        L.t("Reading page", "পড়ছি পৃষ্ঠা") + " " +
-                            L.num("1") + " / " + L.num(book.pageCount.toString())
-                    )
-                    .setCancelable(false)
-                    .show()
-                Thread {
-                    val outcome = PdfBooks.searchBook(this, book, query) { done, total ->
-                        runOnUiThread {
-                            prog.setMessage(
-                                L.t("Reading page", "পড়ছি পৃষ্ঠা") + " " +
-                                    L.num(done.toString()) + " / " +
-                                    L.num(total.toString())
-                            )
-                        }
-                    }
-                    runOnUiThread {
-                        prog.dismiss()
-                        if (outcome == null) {
-                            toast(
-                                L.t(
-                                    "Could not search this book.",
-                                    "এই বইয়ে খোঁজা যায়নি।"
-                                )
-                            )
-                            return@runOnUiThread
-                        }
-                        if (!outcome.hasText) {
-                            toast(
-                                L.t(
-                                    "No searchable text in this book.",
-                                    "এই বইয়ে খোঁজার মতো লেখা পাওয়া যায়নি"
-                                )
-                            )
-                            return@runOnUiThread
-                        }
-                        if (outcome.hits.isEmpty()) {
-                            toast(
-                                L.t(
-                                    "No matches found.",
-                                    "এই শব্দটি এই বইয়ে পাওয়া যায়নি।"
-                                )
-                            )
-                            return@runOnUiThread
-                        }
-                        val labels = outcome.hits.map { hit ->
-                            L.t("Page", "পৃষ্ঠা") + " " +
-                                L.num((hit.page + 1).toString()) + " — " + hit.snippet
-                        }.toTypedArray()
-                        dlg().setTitle(
-                            L.t("Results", "ফলাফল") + " (" +
-                                L.num(outcome.hits.size.toString()) + ")"
-                        )
-                            .setItems(labels) { _, which ->
-                                page = outcome.hits[which].page
-                                PdfBooks.setLastPage(this, book.id, page)
-                                renderer?.let { render(it) }
-                            }
-                            .show()
-                    }
-                }.start()
+                runPdfSearch(query)
             }
             .setNegativeButton(L.t("Cancel", "বাতিল"), null)
-            .show()
+            .create()
+        sd?.show()
     }
 
     prevBtn.setOnClickListener {
@@ -1150,6 +1625,7 @@ fun MainActivity.openPdfReader(book: PdfBook) {
             page--
             PdfBooks.setLastPage(this, book.id, page)
             renderer?.let { render(it) }
+            playFlip()
         } else {
             toast(L.t("This is the first page", "এটাই প্রথম পৃষ্ঠা"))
         }
@@ -1159,6 +1635,7 @@ fun MainActivity.openPdfReader(book: PdfBook) {
             page++
             PdfBooks.setLastPage(this, book.id, page)
             renderer?.let { render(it) }
+            playFlip()
         } else {
             toast(L.t("This is the last page", "এটাই শেষ পৃষ্ঠা"))
         }
@@ -1225,6 +1702,7 @@ fun MainActivity.openPdfReader(book: PdfBook) {
                     page = m.page
                     PdfBooks.setLastPage(this, book.id, page)
                     renderer?.let { render(it) }
+                    playFlip()
                     md?.dismiss()
                 }
                 cc.addView(r, lp(MATCH, WRAP))
@@ -1292,6 +1770,7 @@ fun MainActivity.openPdfReader(book: PdfBook) {
                     page = n.page
                     PdfBooks.setLastPage(this, book.id, page)
                     renderer?.let { render(it) }
+                    playFlip()
                     nd?.dismiss()
                 }
                 cc.addView(r, lp(MATCH, WRAP))
@@ -1346,17 +1825,27 @@ fun MainActivity.openPdfReader(book: PdfBook) {
     bmListBtn.setOnClickListener { showPdfMarksDialog() }
     noteAddBtn.setOnClickListener { showAddNoteDialog() }
     noteListBtn.setOnClickListener { showPdfNotesDialog() }
-    themeBtn.setOnClickListener {
-        theme = when (theme) {
-            "normal" -> "sepia"
-            "sepia" -> "night"
-            else -> "normal"
-        }
-        PdfBooks.setTheme(this, theme)
-        applyThemeChrome()
-        refreshActionLabels()
-        renderer?.let { render(it) }
+    // Page colour picker (build 130): white / soft sepia / dark — the
+    // existing 3-way theme, now chosen from a list instead of cycling.
+    // The choice is saved (pdf_theme) and tints the page itself.
+    fun showPdfThemePicker() {
+        val labels: Array<CharSequence> = arrayOf<CharSequence>(
+            L.t("White", "সাদা"),
+            L.t("Soft sepia", "নরম সেপিয়া"),
+            L.t("Dark (night)", "অন্ধকার (রাত)")
+        )
+        val values = arrayOf("normal", "sepia", "night")
+        dlg().setTitle(L.t("Page colour", "পৃষ্ঠার রং"))
+            .setItems(labels) { _, which ->
+                theme = values[which]
+                PdfBooks.setTheme(this, theme)
+                applyThemeChrome()
+                refreshActionLabels()
+                renderer?.let { render(it) }
+            }
+            .show()
     }
+    themeBtn.setOnClickListener { showPdfThemePicker() }
     autoBtn.setOnClickListener {
         if (autoOn) stopAutoScroll() else startAutoScroll()
     }
@@ -1367,16 +1856,47 @@ fun MainActivity.openPdfReader(book: PdfBook) {
     searchBtn.setOnClickListener { showPdfSearchDialog() }
     focusBtn.setOnClickListener { showFocusPicker() }
     focusCancel.setOnClickListener { stopFocusTimer() }
+    soundBtn.setOnClickListener {
+        val on = !PdfBooks.pageSoundOn(this)
+        PdfBooks.setPageSoundOn(this, on)
+        refreshSettingsLabels()
+        if (on) PageFlipSound.play(this)
+    }
+    goalBtn.setOnClickListener {
+        showPdfGoalPicker {
+            refreshSettingsLabels()
+            refreshGoalLabel()
+        }
+    }
+    fontSlider.setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
+        override fun onProgressChanged(sb: SeekBar?, p: Int, fromUser: Boolean) {
+            if (fromUser) {
+                zoomIdx = p
+                zoomLabel.text = L.t("Zoom ", "জুম ") +
+                    L.num((zooms[zoomIdx] * 100).toInt().toString()) + "%"
+            }
+        }
+
+        override fun onStartTrackingTouch(sb: SeekBar?) {}
+        override fun onStopTrackingTouch(sb: SeekBar?) {
+            renderer?.let { render(it) }
+        }
+    })
     pageView.setOnClickListener { if (autoOn) stopAutoScroll() }
 
     applyThemeChrome()
     refreshActionLabels()
+    refreshSettingsLabels()
+    refreshGoalLabel()
     updateStatus()
     val d = dlg().setTitle(book.title).setView(body)
         .setNegativeButton(L.t("Close", "বন্ধ করুন"), null).create()
     d.setOnDismissListener {
         stopAutoScroll()
         stopFocusTimer()
+        goalRunnable?.let { goalHandler.removeCallbacks(it) }
+        val remSecs = (SystemClock.elapsedRealtime() - lastSavedMs) / 1000
+        if (remSecs > 0) PdfBooks.addReadSeconds(this, remSecs)
         synchronized(renderLock) {
             closed = true
             try {
