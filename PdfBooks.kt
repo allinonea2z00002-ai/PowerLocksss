@@ -10,8 +10,13 @@ import android.graphics.ColorMatrixColorFilter
 import android.graphics.Paint
 import android.graphics.pdf.PdfRenderer
 import android.net.Uri
+import android.os.CountDownTimer
+import android.os.Handler
+import android.os.Looper
 import android.os.ParcelFileDescriptor
 import android.provider.OpenableColumns
+import android.text.Editable
+import android.text.TextWatcher
 import android.util.Log
 import android.view.Gravity
 import android.view.View
@@ -19,6 +24,8 @@ import android.widget.HorizontalScrollView
 import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.ScrollView
+import com.tom_roush.pdfbox.pdmodel.PDDocument
+import com.tom_roush.pdfbox.text.PDFTextStripper
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
@@ -29,12 +36,15 @@ import java.util.UUID
 // PDF BOOK LIBRARY — "আমার বই" (build 126: library + reader;
 // build 127: bookmarks, night mode, notes — plus the setItems
 // Array<CharSequence> compile fix that failed build 126's run #98)
-// The user adds their own PDF books from the phone BEFORE a lock starts,
-// then reads them DURING the lock, whenever they want — no other app
-// needed, no internet needed. Books are copied into the app's private
-// storage (filesDir/books/) and organised into categories.
-// Adding is disabled during a lock: the system file picker would be
-// blocked then anyway, so the button says so instead of failing.
+// build 128: auto-scroll, sepia theme (night becomes a 3-way theme),
+// one-tap resume button on book rows, library title search,
+// focus timer, in-book search via PdfBox-Android (text extraction +
+// per-book cache). The user adds their own PDF books from the phone
+// BEFORE a lock starts, then reads them DURING the lock, whenever they
+// want — no other app needed, no internet needed. Books are copied into
+// the app's private storage (filesDir/books/) and organised into
+// categories. Adding is disabled during a lock: the system file picker
+// would be blocked then anyway, so the button says so instead of failing.
 // =====================================================================
 
 /** One PDF book in the library. [lastPage] is 0-based (the resume point). */
@@ -57,21 +67,38 @@ data class PdfMark(val page: Int, val addedAt: Long)
 /** One note written while reading, tied to a page. [addedAt] is its unique id. */
 data class PdfNote(val page: Int, val text: String, val addedAt: Long)
 
-/** Inverts a rendered page bitmap (white pages become dark) for night reading. */
-private fun invertBitmap(src: Bitmap): Bitmap {
+/** One search hit: the page and a short snippet of the matching line. */
+data class PdfSearchResult(val page: Int, val snippet: String)
+
+/** A finished search: hits, plus whether the book has any text at all. */
+data class PdfSearchOutcome(val hits: List<PdfSearchResult>, val hasText: Boolean)
+
+/** Colour matrix that inverts a page (white pages become dark) for night reading. */
+private val INVERT_MATRIX = ColorMatrix(
+    floatArrayOf(
+        -1f, 0f, 0f, 0f, 255f,
+        0f, -1f, 0f, 0f, 255f,
+        0f, 0f, -1f, 0f, 255f,
+        0f, 0f, 0f, 1f, 0f
+    )
+)
+
+/** Warm sepia matrix: white pages become old-paper cream, black text stays black. */
+private val SEPIA_MATRIX = ColorMatrix(
+    floatArrayOf(
+        0.393f, 0.769f, 0.189f, 0f, 0f,
+        0.349f, 0.686f, 0.168f, 0f, 0f,
+        0.272f, 0.534f, 0.131f, 0f, 0f,
+        0f, 0f, 0f, 1f, 0f
+    )
+)
+
+/** Renders a copy of a page bitmap through a colour matrix (night / sepia). */
+private fun tintBitmap(src: Bitmap, matrix: ColorMatrix): Bitmap {
     val out = Bitmap.createBitmap(src.width, src.height, Bitmap.Config.ARGB_8888)
     val canvas = Canvas(out)
     val paint = Paint()
-    paint.colorFilter = ColorMatrixColorFilter(
-        ColorMatrix(
-            floatArrayOf(
-                -1f, 0f, 0f, 0f, 255f,
-                0f, -1f, 0f, 0f, 255f,
-                0f, 0f, -1f, 0f, 255f,
-                0f, 0f, 0f, 1f, 0f
-            )
-        )
-    )
+    paint.colorFilter = ColorMatrixColorFilter(matrix)
     canvas.drawBitmap(src, 0f, 0f, paint)
     return out
 }
@@ -179,6 +206,10 @@ object PdfBooks {
         val nt = loadMap(ctx, NOTE_KEY)
         nt.remove(id)
         saveMap(ctx, NOTE_KEY, nt)
+        try {
+            File(booksDir(ctx), id + ".txt").delete()
+        } catch (_: Exception) {
+        }
         save(ctx, list.filter { it.id != id })
     }
 
@@ -289,12 +320,124 @@ object PdfBooks {
         saveNotes(ctx, bookId, notes(ctx, bookId).filter { it.addedAt != addedAt })
     }
 
-    /** Night (dark) reading mode, remembered across books and restarts. */
-    fun nightMode(ctx: Context): Boolean =
-        Store.settings(ctx).getBoolean(NIGHT_KEY, false)
+    // ---- Reading theme (build 128): "normal" | "sepia" | "night".
+    // Replaces the build-127 night on/off switch; a stored night=true
+    // from build 127 migrates to "night". Remembered across books/restarts.
+    private const val THEME_KEY = "pdf_theme"
 
-    fun setNightMode(ctx: Context, on: Boolean) {
-        Store.settings(ctx).edit().putBoolean(NIGHT_KEY, on).apply()
+    fun theme(ctx: Context): String {
+        val p = Store.settings(ctx)
+        p.getString(THEME_KEY, null)?.let { return it }
+        return if (p.getBoolean(NIGHT_KEY, false)) "night" else "normal"
+    }
+
+    fun setTheme(ctx: Context, t: String) {
+        Store.settings(ctx).edit().putString(THEME_KEY, t).apply()
+    }
+
+    // ---- In-book search (build 128): PdfBox-Android extracts the text
+    // per page (lazily, on first search) and caches it in a .txt file
+    // next to the PDF, so later searches are instant. Scanned/image-only
+    // books have no text layer — the UI says so honestly.
+    private const val SEARCH_MARK = "\u0001PAGE\u0001"
+
+    fun searchCacheFile(ctx: Context, book: PdfBook): File =
+        File(booksDir(ctx), book.id + ".txt")
+
+    /** Parses a cached text file back into per-page text, or null when corrupt. */
+    private fun parseSearchCache(text: String): List<String>? {
+        val chunks = text.split(SEARCH_MARK).drop(1)
+        if (chunks.isEmpty()) return null
+        val pages = ArrayList<String>()
+        for (c in chunks) {
+            val nl = c.indexOf('\n')
+            if (nl < 0) return null
+            val pg = c.substring(0, nl).toIntOrNull() ?: return null
+            while (pages.size <= pg) pages.add("")
+            pages[pg] = c.substring(nl + 1)
+        }
+        return pages
+    }
+
+    /**
+     * All page texts of a book: from the cache when valid, else extracted
+     * with PdfBox on this (background) thread. [onProgress] gets
+     * (donePages, totalPages) during extraction. Null when the PDF cannot
+     * be opened at all.
+     */
+    fun extractAllPages(
+        ctx: Context,
+        book: PdfBook,
+        onProgress: ((Int, Int) -> Unit)?
+    ): List<String>? {
+        val cache = searchCacheFile(ctx, book)
+        if (cache.exists()) {
+            try {
+                val parsed = parseSearchCache(cache.readText())
+                if (parsed != null && parsed.size == book.pageCount) return parsed
+            } catch (_: Exception) {
+            }
+        }
+        return try {
+            val doc = PDDocument.load(fileFor(ctx, book))
+            try {
+                val total = doc.numberOfPages
+                val out = ArrayList<String>()
+                val stripper = PDFTextStripper()
+                val sb = StringBuilder()
+                for (i in 0 until total) {
+                    stripper.setStartPage(i + 1)
+                    stripper.setEndPage(i + 1)
+                    val t = try {
+                        stripper.getText(doc) ?: ""
+                    } catch (_: Exception) {
+                        ""
+                    }
+                    out.add(t)
+                    sb.append(SEARCH_MARK).append(i).append("\n").append(t).append("\n")
+                    onProgress?.invoke(i + 1, total)
+                }
+                try {
+                    cache.writeText(sb.toString())
+                } catch (_: Exception) {
+                }
+                out
+            } finally {
+                try {
+                    doc.close()
+                } catch (_: Exception) {
+                }
+            }
+        } catch (e: Exception) {
+            Log.e(TAG, "pdf search extract failed", e)
+            null
+        }
+    }
+
+    /** Case-insensitive substring search over all pages. Null when extraction failed. */
+    fun searchBook(
+        ctx: Context,
+        book: PdfBook,
+        query: String,
+        onProgress: ((Int, Int) -> Unit)?
+    ): PdfSearchOutcome? {
+        val pages = extractAllPages(ctx, book, onProgress) ?: return null
+        val q = query.lowercase()
+        val hits = ArrayList<PdfSearchResult>()
+        var hasText = false
+        for ((i, text) in pages.withIndex()) {
+            if (text.isNotBlank()) hasText = true
+            val low = text.lowercase()
+            val idx = low.indexOf(q)
+            if (idx < 0) continue
+            val start = (idx - 40).coerceAtLeast(0)
+            val end = (idx + q.length + 40).coerceAtMost(text.length)
+            var snip = text.substring(start, end).replace(Regex("\\s+"), " ").trim()
+            if (start > 0) snip = "…$snip"
+            if (end < text.length) snip = "$snip…"
+            hits.add(PdfSearchResult(i, snip))
+        }
+        return PdfSearchOutcome(hits, hasText)
     }
 
     /** Page count of a PDF file, or -1 when it cannot be opened. */
@@ -355,12 +498,13 @@ object PdfBooks {
 /** The PDF library window: category chips on top, book rows below. */
 fun MainActivity.openPdfLibrary() {
     var selectedCat = "সব"
+    var titleQuery = ""
     val holder = LinearLayout(this)
     holder.orientation = LinearLayout.VERTICAL
     fun rebuild() {
         holder.removeAllViews()
         holder.addView(
-            buildPdfLibraryBody(selectedCat) { c ->
+            buildPdfLibraryBody(selectedCat, titleQuery) { c ->
                 selectedCat = c
                 rebuild()
             },
@@ -371,9 +515,20 @@ fun MainActivity.openPdfLibrary() {
     pdfLibraryRefresh = { rebuild() }
     val body = LinearLayout(this)
     body.orientation = LinearLayout.VERTICAL
+    val searchEt = edit(L.t("Search books…", "বই খুঁজুন…"), false)
+    searchEt.gravity = Gravity.START or Gravity.CENTER_VERTICAL
+    searchEt.addTextChangedListener(object : TextWatcher {
+        override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) {}
+        override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) {}
+        override fun afterTextChanged(s: Editable?) {
+            titleQuery = s?.toString()?.trim() ?: ""
+            rebuild()
+        }
+    })
+    body.addView(searchEt, lp(MATCH, WRAP, b = dp(8)))
     val sv = ScrollView(this)
     sv.addView(holder)
-    body.addView(sv, lp(MATCH, dp(520)))
+    body.addView(sv, lp(MATCH, dp(480)))
     val d = dlg()
         .setTitle(L.t("My books", "আমার বই"))
         .setView(body)
@@ -384,7 +539,11 @@ fun MainActivity.openPdfLibrary() {
 }
 
 /** Library content, built fresh on every refresh (dialog bodies must not be reused). */
-private fun MainActivity.buildPdfLibraryBody(selectedCat: String, onSelectCat: (String) -> Unit): View {
+private fun MainActivity.buildPdfLibraryBody(
+    selectedCat: String,
+    titleQuery: String,
+    onSelectCat: (String) -> Unit
+): View {
     val c = card()
     c.addView(section(L.t("My books", "আমার বই")))
     val books = PdfBooks.all(this)
@@ -462,8 +621,23 @@ private fun MainActivity.buildPdfLibraryBody(selectedCat: String, onSelectCat: (
     hsv.isHorizontalScrollBarEnabled = false
     hsv.addView(chipRow)
     c.addView(hsv, lp(MATCH, WRAP, t = dp(12)))
-    // Book rows.
-    val shown = if (selectedCat == "সব") books else books.filter { it.category == selectedCat }
+    // Book rows (category filter + title search combined).
+    val byCat = if (selectedCat == "সব") books else books.filter { it.category == selectedCat }
+    val q = titleQuery.lowercase()
+    val shown = if (q.isEmpty()) byCat else byCat.filter { it.title.lowercase().contains(q) }
+    if (shown.isEmpty()) {
+        c.addView(
+            tv(
+                L.t(
+                    "No books match this search.",
+                    "এই নামে কোনো বই পাওয়া যায়নি।"
+                ),
+                13f, C.muted
+            ),
+            lp(MATCH, WRAP, t = dp(12))
+        )
+        return c
+    }
     for (book in shown) {
         val r = LinearLayout(this)
         r.gravity = Gravity.CENTER_VERTICAL
@@ -502,8 +676,16 @@ private fun MainActivity.buildPdfLibraryBody(selectedCat: String, onSelectCat: (
                 .setNegativeButton(L.t("Cancel", "বাতিল"), null)
                 .show()
         }
+        val resumeBtn = outlineBtn(
+            if (book.lastPage > 0) L.t("Continue reading", "এখান থেকে পড়ো")
+            else L.t("Start reading", "পড়া শুরু করো"),
+            C.primary
+        )
+        resumeBtn.textSize = 13f
+        resumeBtn.setPadding(dp(10), dp(6), dp(10), dp(6))
+        resumeBtn.setOnClickListener { openPdfReader(book) }
+        r.addView(resumeBtn, lp(WRAP, WRAP, l = dp(4), r = dp(4)))
         r.addView(del)
-        r.addView(tv("›", 18f, C.mint, 1), lp(WRAP, WRAP, l = dp(4)))
         r.pressFeedback()
         r.setOnClickListener { openPdfReader(book) }
         c.addView(r, lp(MATCH, WRAP))
@@ -608,7 +790,7 @@ fun MainActivity.openPdfReader(book: PdfBook) {
     var curBitmap: Bitmap? = null
     var closed = false
     val renderLock = Any()
-    var night = PdfBooks.nightMode(this)
+    var theme = PdfBooks.theme(this)
 
     val pageView = ImageView(this)
     pageView.adjustViewBounds = true
@@ -622,7 +804,7 @@ fun MainActivity.openPdfReader(book: PdfBook) {
     body.orientation = LinearLayout.VERTICAL
     body.setPadding(dp(16), dp(8), dp(16), dp(8))
     body.addView(status, lp(MATCH, WRAP, b = dp(8)))
-    body.addView(sv, lp(MATCH, dp(400)))
+    body.addView(sv, lp(MATCH, dp(340)))
     val prevBtn = outlineBtn("‹ " + L.t("Previous", "আগের"), C.mint)
     val nextBtn = primaryBtn(L.t("Next", "পরের") + " ›")
     val navRow = LinearLayout(this)
@@ -641,15 +823,15 @@ fun MainActivity.openPdfReader(book: PdfBook) {
     zoomRow.addView(zoomLabel, lp(0, WRAP, weight = 1f))
     zoomRow.addView(zoomIn, lp(0, dp(44), l = dp(8), weight = 1f))
     body.addView(zoomRow, lp(MATCH, WRAP, t = dp(8)))
-    // Bookmarks / notes / night mode (build 127).
+    // Bookmarks / notes / theme (build 127 night mode became a 3-way theme in 128).
     val bmAddBtn = outlineBtn(L.t("Bookmark", "বুকমার্ক"), C.warn)
     val noteAddBtn = outlineBtn(L.t("Note", "নোট"), C.mint)
-    val nightBtn = outlineBtn("", C.mint)
+    val themeBtn = outlineBtn("", C.mint)
     val actRow = LinearLayout(this)
     actRow.orientation = LinearLayout.HORIZONTAL
     actRow.addView(bmAddBtn, lp(0, dp(44), r = dp(8), weight = 1f))
     actRow.addView(noteAddBtn, lp(0, dp(44), r = dp(8), weight = 1f))
-    actRow.addView(nightBtn, lp(0, dp(44), weight = 1f))
+    actRow.addView(themeBtn, lp(0, dp(44), weight = 1f))
     body.addView(actRow, lp(MATCH, WRAP, t = dp(8)))
     val bmListBtn = outlineBtn("", C.warn)
     val noteListBtn = outlineBtn("", C.mint)
@@ -658,14 +840,39 @@ fun MainActivity.openPdfReader(book: PdfBook) {
     listRow.addView(bmListBtn, lp(0, dp(44), r = dp(8), weight = 1f))
     listRow.addView(noteListBtn, lp(0, dp(44), weight = 1f))
     body.addView(listRow, lp(MATCH, WRAP, t = dp(8)))
+    // Auto-scroll, search, focus timer (build 128).
+    val autoBtn = outlineBtn("", C.mint)
+    val speedBtn = outlineBtn("", C.mint)
+    val searchBtn = outlineBtn(L.t("Search", "খুঁজুন"), C.mint)
+    val focusBtn = outlineBtn(L.t("Focus", "ফোকাস"), C.warn)
+    val toolRow = LinearLayout(this)
+    toolRow.orientation = LinearLayout.HORIZONTAL
+    toolRow.addView(autoBtn, lp(0, dp(44), r = dp(8), weight = 1f))
+    toolRow.addView(speedBtn, lp(0, dp(44), r = dp(8), weight = 1f))
+    toolRow.addView(searchBtn, lp(0, dp(44), r = dp(8), weight = 1f))
+    toolRow.addView(focusBtn, lp(0, dp(44), weight = 1f))
+    body.addView(toolRow, lp(MATCH, WRAP, t = dp(8)))
+    // Focus countdown (hidden unless a focus timer is running).
+    val focusLabel = tv("", 14f, C.warn, 1)
+    focusLabel.gravity = Gravity.CENTER
+    val focusCancel = tv("✕", 16f, C.danger, 1)
+    focusCancel.setPadding(dp(8), dp(8), dp(8), dp(8))
+    val focusRow = LinearLayout(this)
+    focusRow.orientation = LinearLayout.HORIZONTAL
+    focusRow.gravity = Gravity.CENTER_VERTICAL
+    focusRow.addView(focusLabel, lp(0, WRAP, weight = 1f))
+    focusRow.addView(focusCancel)
+    focusRow.visibility = View.GONE
+    body.addView(focusRow, lp(MATCH, WRAP, t = dp(8)))
 
-    fun nightLabel(): String = if (night) {
-        L.t("Night mode: on", "রাতের মোড: চালু")
-    } else {
-        L.t("Night mode: off", "রাতের মোড: বন্ধ")
+    /** Theme label: সাধারণ (normal) / সেপিয়া / রাত (dark). */
+    fun themeLabel(): String = when (theme) {
+        "sepia" -> L.t("Theme: sepia", "থিম: সেপিয়া")
+        "night" -> L.t("Theme: night", "থিম: রাত")
+        else -> L.t("Theme: normal", "থিম: সাধারণ")
     }
 
-    /** Refreshes the bookmark/note counts and the night-mode label. */
+    /** Refreshes the bookmark/note counts and the theme label. */
     fun refreshActionLabels() {
         val bmCount = PdfBooks.bookmarks(this, book.id).size
         val noteCount = PdfBooks.notes(this, book.id).size
@@ -673,14 +880,28 @@ fun MainActivity.openPdfReader(book: PdfBook) {
             " (" + L.num(bmCount.toString()) + ")"
         noteListBtn.text = L.t("Notes", "নোটগুলো") +
             " (" + L.num(noteCount.toString()) + ")"
-        nightBtn.text = nightLabel()
+        themeBtn.text = themeLabel()
     }
 
-    /** Dark reader chrome for night mode (page itself is inverted at render). */
-    fun applyNightChrome() {
-        body.setBackgroundColor(if (night) Color.BLACK else Color.TRANSPARENT)
-        pageView.setBackgroundColor(if (night) Color.BLACK else Color.TRANSPARENT)
-        status.setTextColor(if (night) C.textSoft else C.muted)
+    /** Reader chrome for the current theme (the page itself is tinted at render). */
+    fun applyThemeChrome() {
+        when (theme) {
+            "night" -> {
+                body.setBackgroundColor(Color.BLACK)
+                pageView.setBackgroundColor(Color.BLACK)
+                status.setTextColor(C.textSoft)
+            }
+            "sepia" -> {
+                body.setBackgroundColor(Color.parseColor("#2E2413"))
+                pageView.setBackgroundColor(Color.parseColor("#F5E9C8"))
+                status.setTextColor(C.textSoft)
+            }
+            else -> {
+                body.setBackgroundColor(Color.TRANSPARENT)
+                pageView.setBackgroundColor(Color.TRANSPARENT)
+                status.setTextColor(C.muted)
+            }
+        }
     }
 
     fun updateStatus() {
@@ -692,7 +913,7 @@ fun MainActivity.openPdfReader(book: PdfBook) {
     fun render(r: PdfRenderer) {
         val pg = page
         val zm = zooms[zoomIdx]
-        val nightOn = night
+        val themeNow = theme
         status.text = L.t("Loading…", "লোড হচ্ছে…")
         Thread {
             var bmp: Bitmap? = null
@@ -707,12 +928,10 @@ fun MainActivity.openPdfReader(book: PdfBook) {
                     val created = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
                     p.render(created, null, null, PdfRenderer.Page.RENDER_MODE_FOR_DISPLAY)
                     p.close()
-                    bmp = if (nightOn) {
-                        val inv = invertBitmap(created)
-                        created.recycle()
-                        inv
-                    } else {
-                        created
+                    bmp = when (themeNow) {
+                        "night" -> tintBitmap(created, INVERT_MATRIX).also { created.recycle() }
+                        "sepia" -> tintBitmap(created, SEPIA_MATRIX).also { created.recycle() }
+                        else -> created
                     }
                 } catch (e: Exception) {
                     Log.e(TAG, "pdf render failed", e)
@@ -735,6 +954,195 @@ fun MainActivity.openPdfReader(book: PdfBook) {
                 }
             }
         }.start()
+    }
+
+    // ---- Auto-scroll (build 128): the page advances on a timer until
+    // paused, the page is tapped, the last page is reached, or the
+    // reader closes. Speed: ধীরে = 30 s/page, মাঝারি = 15 s/page.
+    var autoOn = false
+    var speedSlow = true
+    val autoHandler = Handler(Looper.getMainLooper())
+    var autoRunnable: Runnable? = null
+    fun refreshAutoLabels() {
+        autoBtn.text = if (autoOn) L.t("Auto-scroll: on", "অটো স্ক্রল: চালু")
+        else L.t("Auto-scroll: off", "অটো স্ক্রল: বন্ধ")
+        speedBtn.text = if (speedSlow) L.t("Speed: slow", "গতি: ধীরে")
+        else L.t("Speed: medium", "গতি: মাঝারি")
+    }
+    fun stopAutoScroll() {
+        autoOn = false
+        autoRunnable?.let { autoHandler.removeCallbacks(it) }
+        refreshAutoLabels()
+    }
+    autoRunnable = object : Runnable {
+        override fun run() {
+            if (!autoOn) return
+            if (page + 1 >= totalPages) {
+                stopAutoScroll()
+                return
+            }
+            page++
+            PdfBooks.setLastPage(this@openPdfReader, book.id, page)
+            renderer?.let { render(it) }
+            refreshAutoLabels()
+            autoHandler.postDelayed(this, if (speedSlow) 30_000L else 15_000L)
+        }
+    }
+    fun startAutoScroll() {
+        if (page + 1 >= totalPages) return
+        autoOn = true
+        autoRunnable?.let { autoHandler.postDelayed(it, if (speedSlow) 30_000L else 15_000L) }
+        refreshAutoLabels()
+    }
+    refreshAutoLabels()
+
+    // ---- Focus timer (build 128): counts down only while the reader is
+    // open; at the end, a gentle break dialog; the page is already saved.
+    var focusTimer: CountDownTimer? = null
+    fun updateFocusLabel(msLeft: Long) {
+        val totalSec = msLeft / 1000
+        val mm = totalSec / 60
+        val ss = totalSec % 60
+        focusLabel.text = L.num(mm.toString()) + ":" +
+            L.num(if (ss < 10) "0$ss" else ss.toString()) +
+            " " + L.t("left", "বাকি")
+    }
+    fun stopFocusTimer() {
+        focusTimer?.cancel()
+        focusTimer = null
+        focusRow.visibility = View.GONE
+    }
+    fun startFocusTimer(minutes: Int) {
+        stopFocusTimer()
+        focusRow.visibility = View.VISIBLE
+        updateFocusLabel(minutes * 60_000L)
+        focusTimer = object : CountDownTimer(minutes * 60_000L, 1_000L) {
+            override fun onTick(millisUntilFinished: Long) {
+                updateFocusLabel(millisUntilFinished)
+            }
+            override fun onFinish() {
+                stopFocusTimer()
+                dlg().setTitle(L.t("Time's up!", "সময় শেষ!"))
+                    .setMessage(
+                        L.t(
+                            "Take a short break — your page is saved.",
+                            "একটু বিরতি নাও — তোমার পৃষ্ঠা সংরক্ষণ করা আছে।"
+                        )
+                    )
+                    .setPositiveButton(L.t("Keep reading", "আবার পড়ো"), null)
+                    .show()
+            }
+        }.start()
+    }
+    fun showFocusPicker() {
+        val labels = arrayOf(
+            "15 " + L.t("min", "মিনিট"),
+            "25 " + L.t("min", "মিনিট"),
+            "45 " + L.t("min", "মিনিট"),
+            L.t("Custom minutes…", "নিজের সময়…")
+        )
+        dlg().setTitle(L.t("Focus timer", "ফোকাস টাইমার"))
+            .setItems(labels) { _, which ->
+                when (which) {
+                    0 -> startFocusTimer(15)
+                    1 -> startFocusTimer(25)
+                    2 -> startFocusTimer(45)
+                    else -> {
+                        val et = edit(L.t("Minutes (1–600)", "মিনিট (১–৬০০)"), true)
+                        dlg().setTitle(L.t("Custom minutes", "নিজের সময়"))
+                            .setView(et)
+                            .setPositiveButton(L.t("Start", "শুরু করো")) { _, _ ->
+                                val m = et.text.toString().trim().toIntOrNull() ?: 0
+                                if (m in 1..600) startFocusTimer(m) else toast(
+                                    L.t(
+                                        "Enter 1 to 600 minutes.",
+                                        "১ থেকে ৬০০ মিনিটের মধ্যে লেখো।"
+                                    )
+                                )
+                            }
+                            .setNegativeButton(L.t("Cancel", "বাতিল"), null)
+                            .show()
+                    }
+                }
+            }
+            .show()
+    }
+
+    // ---- In-book search (build 128): extracts the book's text once
+    // (background thread, cached next to the PDF) and searches it.
+    fun showPdfSearchDialog() {
+        val et = edit(L.t("Search this book…", "এই বইয়ে খুঁজুন…"), false)
+        dlg().setTitle(L.t("Search in book", "বইয়ে খুঁজুন"))
+            .setView(et)
+            .setPositiveButton(L.t("Search", "খুঁজুন")) { _, _ ->
+                val query = et.text.toString().trim()
+                if (query.isEmpty()) return@setPositiveButton
+                val prog = dlg()
+                prog.setTitle(L.t("Searching…", "খুঁজছি…"))
+                prog.setMessage(
+                    L.t("Reading page", "পড়ছি পৃষ্ঠা") + " " +
+                        L.num("1") + " / " + L.num(book.pageCount.toString())
+                )
+                prog.setCancelable(false)
+                prog.show()
+                Thread {
+                    val outcome = PdfBooks.searchBook(this, book, query) { done, total ->
+                        runOnUiThread {
+                            prog.setMessage(
+                                L.t("Reading page", "পড়ছি পৃষ্ঠা") + " " +
+                                    L.num(done.toString()) + " / " +
+                                    L.num(total.toString())
+                            )
+                        }
+                    }
+                    runOnUiThread {
+                        prog.dismiss()
+                        if (outcome == null) {
+                            toast(
+                                L.t(
+                                    "Could not search this book.",
+                                    "এই বইয়ে খোঁজা যায়নি।"
+                                )
+                            )
+                            return@runOnUiThread
+                        }
+                        if (!outcome.hasText) {
+                            toast(
+                                L.t(
+                                    "No searchable text in this book.",
+                                    "এই বইয়ে খোঁজার মতো লেখা পাওয়া যায়নি"
+                                )
+                            )
+                            return@runOnUiThread
+                        }
+                        if (outcome.hits.isEmpty()) {
+                            toast(
+                                L.t(
+                                    "No matches found.",
+                                    "এই শব্দটি এই বইয়ে পাওয়া যায়নি।"
+                                )
+                            )
+                            return@runOnUiThread
+                        }
+                        val labels = outcome.hits.map { hit ->
+                            L.t("Page", "পৃষ্ঠা") + " " +
+                                L.num((hit.page + 1).toString()) + " — " + hit.snippet
+                        }.toTypedArray()
+                        dlg().setTitle(
+                            L.t("Results", "ফলাফল") + " (" +
+                                L.num(outcome.hits.size.toString()) + ")"
+                        )
+                            .setItems(labels) { _, which ->
+                                page = outcome.hits[which].page
+                                PdfBooks.setLastPage(this, book.id, page)
+                                renderer?.let { render(it) }
+                            }
+                            .show()
+                    }
+                }.start()
+            }
+            .setNegativeButton(L.t("Cancel", "বাতিল"), null)
+            .show()
     }
 
     prevBtn.setOnClickListener {
@@ -938,20 +1346,37 @@ fun MainActivity.openPdfReader(book: PdfBook) {
     bmListBtn.setOnClickListener { showPdfMarksDialog() }
     noteAddBtn.setOnClickListener { showAddNoteDialog() }
     noteListBtn.setOnClickListener { showPdfNotesDialog() }
-    nightBtn.setOnClickListener {
-        night = !night
-        PdfBooks.setNightMode(this, night)
-        applyNightChrome()
+    themeBtn.setOnClickListener {
+        theme = when (theme) {
+            "normal" -> "sepia"
+            "sepia" -> "night"
+            else -> "normal"
+        }
+        PdfBooks.setTheme(this, theme)
+        applyThemeChrome()
         refreshActionLabels()
         renderer?.let { render(it) }
     }
+    autoBtn.setOnClickListener {
+        if (autoOn) stopAutoScroll() else startAutoScroll()
+    }
+    speedBtn.setOnClickListener {
+        speedSlow = !speedSlow
+        refreshAutoLabels()
+    }
+    searchBtn.setOnClickListener { showPdfSearchDialog() }
+    focusBtn.setOnClickListener { showFocusPicker() }
+    focusCancel.setOnClickListener { stopFocusTimer() }
+    pageView.setOnClickListener { if (autoOn) stopAutoScroll() }
 
-    applyNightChrome()
+    applyThemeChrome()
     refreshActionLabels()
     updateStatus()
     val d = dlg().setTitle(book.title).setView(body)
         .setNegativeButton(L.t("Close", "বন্ধ করুন"), null).create()
     d.setOnDismissListener {
+        stopAutoScroll()
+        stopFocusTimer()
         synchronized(renderLock) {
             closed = true
             try {
