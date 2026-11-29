@@ -621,6 +621,47 @@ object Store {
     fun isLocProtecting(ctx: Context): Boolean = lock(ctx).getBoolean("loc_protecting", false)
 
     /**
+     * Build 142: "Hide icon" is OPT-IN. Default OFF = normal app with an
+     * icon. Switch ON in Settings = the .LauncherAlias is disabled and the
+     * app has no launcher icon (open it with the dialer code *#*#1#*#* or
+     * the notification). Cheap to call often: it only touches the
+     * PackageManager when the alias is not already in the wanted state.
+     */
+    fun syncLauncherIcon(ctx: Context) {
+        try {
+            val pm = ctx.packageManager
+            val alias = ComponentName(ctx, "com.powerlock.app.LauncherAlias")
+            val hide = settings(ctx).getBoolean("hide_icon", false)
+            val want = if (hide) PackageManager.COMPONENT_ENABLED_STATE_DISABLED else PackageManager.COMPONENT_ENABLED_STATE_ENABLED
+            val cur = try { pm.getComponentEnabledSetting(alias) } catch (_: Exception) { PackageManager.COMPONENT_ENABLED_STATE_DEFAULT }
+            // The manifest declares the alias enabled, so DEFAULT = shown.
+            val curIsHidden = cur == PackageManager.COMPONENT_ENABLED_STATE_DISABLED
+            val curIsShown = cur == PackageManager.COMPONENT_ENABLED_STATE_ENABLED || cur == PackageManager.COMPONENT_ENABLED_STATE_DEFAULT
+            if ((hide && !curIsHidden) || (!hide && !curIsShown)) {
+                pm.setComponentEnabledSetting(alias, want, PackageManager.DONT_KILL_APP)
+            }
+        } catch (_: Exception) { }
+    }
+
+    /** How many launcher entries Android currently lists for this app (0 = hidden). */
+    fun launcherEntryCount(ctx: Context): Int = try {
+        val i = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER).setPackage(ctx.packageName)
+        ctx.packageManager.queryIntentActivities(i, 0).size
+    } catch (_: Exception) { -1 }
+
+    fun launcherIconStatus(ctx: Context): String {
+        val n = launcherEntryCount(ctx)
+        val hide = settings(ctx).getBoolean("hide_icon", false)
+        return when {
+            n < 0 -> "unknown"
+            hide && n == 0 -> "hidden by Android (0 launcher entries)"
+            hide -> "STILL LISTED by Android ($n launcher entries)"
+            n > 0 -> "shown ($n launcher entries)"
+            else -> "shown setting, but 0 launcher entries"
+        }
+    }
+
+    /**
      * [force] is only for the location lock: leaving/arriving ends the session even in strict
      * mode, because the lock follows presence. The manual Stop button never passes force.
      */

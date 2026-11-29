@@ -158,6 +158,7 @@ class MainActivity : Activity() {
 
     override fun onResume() {
         super.onResume()
+        Store.syncLauncherIcon(this)
         handler.post(ticker)
         if (tab == 3) go(3, false) // refresh permission status after returning from system settings
     }
