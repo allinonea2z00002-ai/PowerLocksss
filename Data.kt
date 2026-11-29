@@ -651,23 +651,46 @@ object Store {
     fun syncLauncherIcon(ctx: Context) {
         try {
             val pm = ctx.packageManager
-            val alias = ComponentName(ctx, ctx.packageName + ".LauncherAlias")
+            val alias = ComponentName(ctx, "com.powerlock.app.LauncherAlias")
             val hide = settings(ctx).getBoolean("hide_icon", true)
             val want = if (hide) PackageManager.COMPONENT_ENABLED_STATE_DISABLED else PackageManager.COMPONENT_ENABLED_STATE_ENABLED
             val cur = try { pm.getComponentEnabledSetting(alias) } catch (_: Exception) { PackageManager.COMPONENT_ENABLED_STATE_DEFAULT }
-            // DEFAULT follows the manifest (enabled since build 139), so
-            // DEFAULT counts as shown when hide_icon is off.
-            val curIsHidden = cur == PackageManager.COMPONENT_ENABLED_STATE_DISABLED
-            val curIsShown = cur == PackageManager.COMPONENT_ENABLED_STATE_ENABLED || cur == PackageManager.COMPONENT_ENABLED_STATE_DEFAULT
-            if ((hide && !curIsHidden) || (!hide && !curIsShown)) {
+            // Build 140: the manifest now declares the alias DISABLED, so
+            // DEFAULT means "hidden". Only an explicit ENABLED is shown.
+            // (Before, a fresh install kept the icon until a sync ran.)
+            if (cur != want) {
                 try {
                     pm.setComponentEnabledSetting(alias, want, PackageManager.DONT_KILL_APP)
-                    Extra.logAttempt(ctx, "diag", ctx.packageName, if (hide) "icon: hidden (hide_icon on)" else "icon: shown (hide_icon off)")
                 } catch (e: Exception) {
                     Extra.logAttempt(ctx, "diag", ctx.packageName, "icon: FAILED " + (e.message ?: e.toString()))
                 }
             }
+            // Build 140: log what the SYSTEM now reports, not just what we
+            // asked for. 0 launcher entries = Android has hidden the app; if
+            // the drawer still shows an icon then it is the launcher's own
+            // cache (reboot or restart the launcher).
+            if (cur != want) {
+                Extra.logAttempt(ctx, "diag", ctx.packageName, "icon: " + launcherIconStatus(ctx))
+            }
         } catch (_: Exception) { }
+    }
+
+    /** Build 140: how many launcher entries Android currently lists for this app (0 = hidden). */
+    fun launcherEntryCount(ctx: Context): Int = try {
+        val i = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER).setPackage(ctx.packageName)
+        ctx.packageManager.queryIntentActivities(i, 0).size
+    } catch (_: Exception) { -1 }
+
+    fun launcherIconStatus(ctx: Context): String {
+        val n = launcherEntryCount(ctx)
+        val hide = settings(ctx).getBoolean("hide_icon", true)
+        return when {
+            n < 0 -> "unknown"
+            hide && n == 0 -> "hidden by Android (0 launcher entries)"
+            hide -> "STILL LISTED by Android ($n launcher entries)"
+            n > 0 -> "shown ($n launcher entries)"
+            else -> "shown setting, but 0 launcher entries"
+        }
     }
 
     /**

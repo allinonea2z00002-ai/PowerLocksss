@@ -2328,6 +2328,11 @@ class SettingsScreen(private val a: MainActivity) {
             ) { v -> prefs.edit().putBoolean("hide_icon", v).apply(); Store.syncLauncherIcon(a) },
             lp(MATCH, WRAP, t = a.dp(2))
         )
+        // Build 140: what Android itself reports for the launcher icon.
+        strictCard.addView(
+            a.tv(L.t("Icon status: ", "আইকনের অবস্থা: ") + Store.launcherIconStatus(a), 12f, C.muted),
+            lp(MATCH, WRAP, t = a.dp(4))
+        )
         col.addView(strictCard, lp(MATCH, WRAP, b = a.dp(12)))
 
         // location lock first, then focus mode (defined in Features.kt)
