@@ -1078,13 +1078,13 @@ fun MainActivity.openPdfReader(book: PdfBook) {
                 val query = et.text.toString().trim()
                 if (query.isEmpty()) return@setPositiveButton
                 val prog = dlg()
-                prog.setTitle(L.t("Searching…", "খুঁজছি…"))
-                prog.setMessage(
-                    L.t("Reading page", "পড়ছি পৃষ্ঠা") + " " +
-                        L.num("1") + " / " + L.num(book.pageCount.toString())
-                )
-                prog.setCancelable(false)
-                prog.show()
+                    .setTitle(L.t("Searching…", "খুঁজছি…"))
+                    .setMessage(
+                        L.t("Reading page", "পড়ছি পৃষ্ঠা") + " " +
+                            L.num("1") + " / " + L.num(book.pageCount.toString())
+                    )
+                    .setCancelable(false)
+                    .show()
                 Thread {
                     val outcome = PdfBooks.searchBook(this, book, query) { done, total ->
                         runOnUiThread {
