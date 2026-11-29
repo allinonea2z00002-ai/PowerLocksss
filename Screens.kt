@@ -2297,21 +2297,6 @@ class SettingsScreen(private val a: MainActivity) {
         val note = if (locked) L.t("Locked while a session is active.", "সেশন চলাকালীন বদলানো যাবে না।")
         else L.t("Changes apply from the next session.", "পরিবর্তন পরের সেশন থেকে কার্যকর হবে।")
         strictCard.addView(a.tv(note, 12f, if (locked) C.warn else C.muted), lp(MATCH, WRAP, t = a.dp(8)))
-        // Build 142: Hide icon switch (opt-in, default OFF). Not locked during a session.
-        val hidePrefs = Store.settings(a)
-        strictCard.addView(
-            glowOption(
-                L.t("Hide icon", "আইকন লুকান"),
-                L.t("ON: no launcher icon. Open the app with the dialer code *#*#1#*#*. OFF: normal icon.", "অন: লঞ্চারে আইকন থাকবে না। অ্যাপ খুলতে ডায়ালারে *#*#1#*#* দিন। অফ: সাধারণ আইকন।"),
-                hidePrefs.getBoolean("hide_icon", false),
-                false
-            ) { v -> hidePrefs.edit().putBoolean("hide_icon", v).apply(); Store.syncLauncherIcon(a) },
-            lp(MATCH, WRAP, t = a.dp(10))
-        )
-        strictCard.addView(
-            a.tv(L.t("Icon status: ", "আইকনের অবস্থা: ") + Store.launcherIconStatus(a), 12f, C.muted),
-            lp(MATCH, WRAP, t = a.dp(4))
-        )
         col.addView(strictCard, lp(MATCH, WRAP, b = a.dp(12)))
 
         // location lock first, then focus mode (defined in Features.kt)
