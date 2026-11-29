@@ -2323,7 +2323,7 @@ class SettingsScreen(private val a: MainActivity) {
             glowOption(
                 L.t("Hide icon", "আইকন লুকান"),
                 L.t("No launcher icon — open the app with the dialer code *#*#1#*#*. Changeable anytime.", "লঞ্চারে আইকন থাকবে না — অ্যাপ খুলতে ডায়ালার কোড *#*#1#*#* লাগবে। যেকোনো সময় বদলানো যাবে।"),
-                prefs.getBoolean("hide_icon", true),
+                prefs.getBoolean("hide_icon", false),
                 false
             ) { v -> prefs.edit().putBoolean("hide_icon", v).apply(); Store.syncLauncherIcon(a) },
             lp(MATCH, WRAP, t = a.dp(2))
