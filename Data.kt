@@ -5,7 +5,6 @@ import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
-import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
 import android.content.SharedPreferences
@@ -498,7 +497,6 @@ object Store {
         SiteBlockService.stopIfRunning(ctx) // lock over: the site-block VPN stops
         LockWidget.refresh(ctx)
         PlaceWatcher.sync(ctx) // no session left: stop watching unless the location lock needs it
-        syncLauncherIcon(ctx) // build 139: enforce the hide_icon toggle
     }
 
     /** The running session's unlock destination, or null for a time-only session. */
@@ -602,7 +600,6 @@ object Store {
         SiteBlockService.sync(ctx) // lock started: start the site-block VPN, if enabled
         LockWidget.refresh(ctx)
         kickService(ctx)
-        syncLauncherIcon(ctx) // build 139: enforce the hide_icon toggle
         return true
     }
 
@@ -619,75 +616,9 @@ object Store {
      */
     fun setLocProtecting(ctx: Context, on: Boolean) {
         lock(ctx).edit().putBoolean("loc_protecting", on).apply()
-        syncLauncherIcon(ctx)
     }
 
     fun isLocProtecting(ctx: Context): Boolean = lock(ctx).getBoolean("loc_protecting", false)
-
-    /**
-     * Build 139 (user 2026-11-28 19:19): the icon hide is now a toggle
-     * ("hide_icon" in settings, default true, so a fresh install
-     * behaves like build 138). ON: the .LauncherAlias stays disabled,
-     * the app has no launcher icon at all — entry only via the dialer
-     * secret code (*#*#1#*#*), the KeepAlive notification, or the
-     * secret-shape window (build 137). OFF: the alias is enabled and
-     * the app is a normal app with an icon again. The toggle is
-     * changeable anytime, even during a session — the always-on
-     * uninstall block (build 138) is the real protection, so showing
-     * the icon mid-lock is safe. The manifest enables the alias by
-     * default since 139, so the toggle (not the manifest) decides.
-     * Only touches the PackageManager when the alias is not already
-     * in the wanted state, so it stays cheap to call from the lock
-     * lifecycle (start / expire / stop / location change / boot /
-     * heartbeat) — those calls enforce the toggle state, which also
-     * covers an update from build 138 (a component state set by
-     * setComponentEnabledSetting survives an app update, so the alias
-     * must be forced to the toggle state again).
-     *
-     * (Old behaviour, build 138: icon always hidden, no toggle.
-     * Builds 132–137: hide while a lock protected, show again when
-     * no lock was left.)
-     */
-    fun syncLauncherIcon(ctx: Context) {
-        try {
-            val pm = ctx.packageManager
-            val alias = ComponentName(ctx, "com.powerlock.app.LauncherAlias")
-            // Build 141: hiding is OPT-IN. Default OFF = normal app with an
-            // icon; the user turns "Hide icon" ON in Settings to hide it.
-            val hide = settings(ctx).getBoolean("hide_icon", false)
-            val want = if (hide) PackageManager.COMPONENT_ENABLED_STATE_DISABLED else PackageManager.COMPONENT_ENABLED_STATE_ENABLED
-            val cur = try { pm.getComponentEnabledSetting(alias) } catch (_: Exception) { PackageManager.COMPONENT_ENABLED_STATE_DEFAULT }
-            // The manifest declares the alias enabled, so DEFAULT = shown.
-            val curIsHidden = cur == PackageManager.COMPONENT_ENABLED_STATE_DISABLED
-            val curIsShown = cur == PackageManager.COMPONENT_ENABLED_STATE_ENABLED || cur == PackageManager.COMPONENT_ENABLED_STATE_DEFAULT
-            if ((hide && !curIsHidden) || (!hide && !curIsShown)) {
-                try {
-                    pm.setComponentEnabledSetting(alias, want, PackageManager.DONT_KILL_APP)
-                    Extra.logAttempt(ctx, "diag", ctx.packageName, "icon: " + launcherIconStatus(ctx))
-                } catch (e: Exception) {
-                    Extra.logAttempt(ctx, "diag", ctx.packageName, "icon: FAILED " + (e.message ?: e.toString()))
-                }
-            }
-        } catch (_: Exception) { }
-    }
-
-    /** Build 140: how many launcher entries Android currently lists for this app (0 = hidden). */
-    fun launcherEntryCount(ctx: Context): Int = try {
-        val i = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER).setPackage(ctx.packageName)
-        ctx.packageManager.queryIntentActivities(i, 0).size
-    } catch (_: Exception) { -1 }
-
-    fun launcherIconStatus(ctx: Context): String {
-        val n = launcherEntryCount(ctx)
-        val hide = settings(ctx).getBoolean("hide_icon", false)
-        return when {
-            n < 0 -> "unknown"
-            hide && n == 0 -> "hidden by Android (0 launcher entries)"
-            hide -> "STILL LISTED by Android ($n launcher entries)"
-            n > 0 -> "shown ($n launcher entries)"
-            else -> "shown setting, but 0 launcher entries"
-        }
-    }
 
     /**
      * [force] is only for the location lock: leaving/arriving ends the session even in strict
@@ -712,7 +643,6 @@ object Store {
         LockWidget.refresh(ctx)
         PlaceWatcher.sync(ctx) // no session left: stop watching unless the location lock needs it
         kickService(ctx)
-        syncLauncherIcon(ctx) // build 139: enforce the hide_icon toggle
     }
 
     fun kickService(ctx: Context) {

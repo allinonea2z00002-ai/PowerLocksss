@@ -218,24 +218,6 @@ class PowerBlockService : AccessibilityService() {
     private var installGuardOn = true
     private var lastInstallScan = 0L
     private var lastInstallBlock = 0L
-    // Whole-Settings block (build 136): during a lock, the Settings app
-    // cannot be opened at all — so Accessibility / Device Admin cannot be
-    // turned off and the app cannot be uninstalled from Settings. The user
-    // asked for a way with no loophole: the old guards only blocked
-    // specific Settings pages, but the protection itself could be switched
-    // off in seconds from Settings. Lock-gated (only fires while
-    // protecting()). Toggle: "settings_block".
-    private var settingsBlockOn = true
-    private var lastSettingsScan = 0L
-    private var lastSettingsBlock = 0L
-    // Always-on uninstall shield (build 138): even with no lock running,
-    // the PowerLock App info page in Settings must not be usable to
-    // uninstall it — the user asked for a shield that works without a
-    // lock. No toggle: it is part of uninstall protection. When a lock
-    // IS running, the whole-Settings block (build 136) already blocks
-    // all of Settings, so this check only runs while !protecting().
-    private var lastShieldScan = 0L
-    private var lastShieldBlock = 0L
     @Volatile
     private var urlCheckRunning = false
     private var siteReceiverOn = false
@@ -389,7 +371,6 @@ class PowerBlockService : AccessibilityService() {
     private val uninstallBack = Runnable { try { performGlobalAction(GLOBAL_ACTION_BACK) } catch (_: Exception) { } }
     private val dnsBack = Runnable { try { performGlobalAction(GLOBAL_ACTION_BACK) } catch (_: Exception) { } }
     private val userBack = Runnable { try { performGlobalAction(GLOBAL_ACTION_BACK) } catch (_: Exception) { } }
-    private val settingsBack = Runnable { try { performGlobalAction(GLOBAL_ACTION_BACK) } catch (_: Exception) { } }
     private val installBack = Runnable { try { performGlobalAction(GLOBAL_ACTION_BACK) } catch (_: Exception) { } }
     // Build 107 "not working" fix (1 of 3): the uninstall block screen
     // auto-hides after 3 s. The screen is a WindowManager overlay, and
@@ -451,7 +432,6 @@ class PowerBlockService : AccessibilityService() {
             registerCloseDialogs()
             registerSiteBlocked()
             Store.kickService(this)
-            Store.syncLauncherIcon(this) // build 138: keep the icon hidden when the service (re)connects
             Scheduler.onAlarm(this)
         } catch (e: Exception) {
             Log.e(TAG, "onServiceConnected failed", e)
@@ -506,7 +486,6 @@ class PowerBlockService : AccessibilityService() {
         dnsGuardOn = st.getBoolean("dns_guard", true) // DNS change block (build 108): always-on
         userGuardOn = st.getBoolean("user_guard", true) // Guest user block (build 111): always-on
         installGuardOn = st.getBoolean("install_guard", true) // Install block (build 120): lock-gated
-        settingsBlockOn = st.getBoolean("settings_block", true) // Whole-Settings block (build 136): lock-gated
         focusApps = (st.getString("focus_apps", "") ?: "").split(",").filter { it.isNotEmpty() }.toSet()
         abOn = st.getBoolean("ab_on", true)
         abFull = Extra.appBlockFull(this)
@@ -601,17 +580,6 @@ class PowerBlockService : AccessibilityService() {
             // Store installs are always allowed (they never show the system
             // installer screen), and updates to other apps are allowed.
             onInstallGuard(e)
-            // Whole-Settings block (build 136): lock-gated — during a lock
-            // the Settings app cannot be opened at all, so the protection
-            // cannot be switched off and the app cannot be uninstalled
-            // from Settings. The user asked for a way with no loophole.
-            onSettingsBlock(e)
-            // Always-on uninstall shield (build 138): even with no lock
-            // running, the PowerLock App info page in Settings cannot be
-            // used to uninstall it. Gated on !protecting() inside — during
-            // a lock the whole-Settings block above already blocks all of
-            // Settings.
-            onAlwaysOnUninstallShield(e)
             // URL detection (site block, second option) and keyword block
             // (third option): the browser address bar changed, a browser
             // window just opened, or a page loaded in an already-open tab.
@@ -872,38 +840,6 @@ class PowerBlockService : AccessibilityService() {
             }
             if (buttonFound && hitPkg != null) return hitPkg
         }
-        // Build 138 (user 2026-11-28 18:20): the Vivo drawer uninstall
-        // dialog was NOT blocked on video (2026-11-28 15:34). Its title
-        // may not be a single "Uninstall <name>?" node (title "Uninstall"
-        // alone, name in the body), so the title gate above misses it.
-        // Fallback: a real clickable Uninstall button + a Cancel button +
-        // a protected label anywhere in the window text is the uninstall
-        // confirmation dialog — block it. The App info page has no Cancel
-        // button, so it is not caught here (it is covered by the
-        // always-on Settings shield instead); the Play Store page has no
-        // Cancel button either.
-        if (buttonFound && hitPkg == null) {
-            var cancelFound = false
-            for (word in listOf("Cancel", "বাতিল")) {
-                val nodes = try { root.findAccessibilityNodeInfosByText(word) } catch (_: Exception) { continue }
-                for (n in nodes) {
-                    val text = n.text?.toString()?.trim() ?: ""
-                    if (text.equals("Cancel", ignoreCase = true) || text == "বাতিল") cancelFound = true
-                    try { n.recycle() } catch (_: Exception) { }
-                }
-                if (cancelFound) break
-            }
-            if (cancelFound) {
-                val sb = StringBuilder()
-                collectVisibleText(root, sb)
-                if (sb.isNotEmpty()) {
-                    val pageText = normaliseName(sb.toString())
-                    hitPkg = labels.entries.firstOrNull { (_, label) ->
-                        normaliseName(label).length >= 3 && pageText.contains(normaliseName(label))
-                    }?.key
-                }
-            }
-        }
         return if (buttonFound && hitPkg != null) hitPkg else null
     }
 
@@ -920,99 +856,6 @@ class PowerBlockService : AccessibilityService() {
      * uninstall sheet comes from the launcher itself, not the installer, so a
      * guarded-package check never sees it.
      */
-    // Build 126: the Vivo long-press popup is NOT a separate accessibility
-    // window — it is drawn inside the launcher window — so build 125's
-    // "find the popup window" never found one and the block never fired
-    // (user screenshot 2026-11-27 23:39: the popup sits there, no block).
-    // Work inside the launcher window instead: find the "Uninstall" menu
-    // item node and the PowerLock icon node in the same tree, and block
-    // only when the menu item sits just under (or above) that icon.
-    private fun longPressPopupHit(root: AccessibilityNodeInfo, labels: Map<String, String>): String? {
-        val ownLabel = labels[packageName] ?: ""
-        if (ownLabel.isBlank()) return null
-        val allUninstall = ArrayList<AccessibilityNodeInfo>()
-        try { root.findAccessibilityNodeInfosByText("Uninstall")?.let { allUninstall.addAll(it) } } catch (_: Exception) { }
-        try { root.findAccessibilityNodeInfosByText("আনইনস্টল")?.let { allUninstall.addAll(it) } } catch (_: Exception) { }
-        if (allUninstall.isEmpty()) return null
-        val iconNodes = try { root.findAccessibilityNodeInfosByText(ownLabel) } catch (_: Exception) { null } ?: return null
-        if (iconNodes.isEmpty()) return null
-        for (u in allUninstall) {
-            val ur = android.graphics.Rect()
-            try { u.getBoundsInScreen(ur) } catch (_: Exception) { continue }
-            if (ur.isEmpty) continue
-            for (icon in iconNodes) {
-                val ir = android.graphics.Rect()
-                try { icon.getBoundsInScreen(ir) } catch (_: Exception) { continue }
-                if (ir.isEmpty) continue
-                // Build 128 (user 2026-11-28 05:09): the neighbour STILL
-                // triggered. Same-column neighbours were the hole: the
-                // popup of the app one row ABOVE PowerLock lands in the
-                // same x-range, so the old "above" branch matched it.
-                // A popup opens BELOW its icon (unless the icon is near
-                // the bottom, when it opens above). So match the direction
-                // the popup opens for THIS icon only: below when the icon
-                // sits in the upper two-thirds of the screen, above when
-                // it sits in the lower third. A neighbour's popup is in
-                // the other direction, so it can no longer match.
-                val screenH = try { resources.displayMetrics.heightPixels } catch (_: Exception) { 0 }
-                val iconCenterY = (ir.top + ir.bottom) / 2
-                val popupBelow = screenH <= 0 || iconCenterY < screenH * 2 / 3
-                val uCenterX = (ur.left + ur.right) / 2
-                val below = ur.top >= ir.bottom - 50 && ur.top - ir.bottom <= 200
-                val above = ur.bottom <= ir.top + 50 && ir.top - ur.bottom <= 200
-                val hClose = uCenterX >= ir.left - 60 && uCenterX <= ir.right + 60
-                if (hClose && ((popupBelow && below) || (!popupBelow && above))) return packageName
-            }
-        }
-        return null
-    }
-
-    // Build 130 (diagnostic, user approved 2026-11-28 06:57): when the
-    // long-press popup is open, record which home-screen icon (if any)
-    // the launcher marks as selected / focused / checked, so we can see
-    // whether the pressed icon can be identified without position math.
-    // (AccessibilityNodeInfo has no isPressed — that was the build 130
-    // compile error; sel/foc/chk are the states it does expose.)
-    // Logged to Diagnostics (kind "diag"), throttled to once per 5 s.
-    // Read-only: it never blocks anything. The build 129 position-based
-    // long-press block stays in place as the fallback.
-    private var lastPopupDiagAt = 0L
-    private fun logPopupIconStates(root: AccessibilityNodeInfo, labels: Map<String, String>) {
-        val now = SystemClock.uptimeMillis()
-        if (now - lastPopupDiagAt < 5000) return
-        val ownLabel = labels[packageName] ?: ""
-        // Is the popup open? (an "Uninstall" menu item is present)
-        val uninstallNodes = try { root.findAccessibilityNodeInfosByText("Uninstall") } catch (_: Exception) { null }
-        if (uninstallNodes.isNullOrEmpty()) return
-        lastPopupDiagAt = now
-        val marked = StringBuilder()
-        val own = StringBuilder()
-        fun walk(n: AccessibilityNodeInfo, depth: Int) {
-            if (depth > 12) return
-            val t = try { n.text?.toString()?.trim() ?: "" } catch (_: Exception) { "" }
-            if (t.isNotEmpty() && t.length <= 40) {
-                val sel = try { n.isSelected } catch (_: Exception) { false }
-                val foc = try { n.isFocused } catch (_: Exception) { false }
-                val chk = try { n.isChecked } catch (_: Exception) { false }
-                if (sel || foc || chk) {
-                    if (marked.isNotEmpty()) marked.append(" | ")
-                    marked.append(t).append(": sel=").append(sel).append(" foc=").append(foc).append(" chk=").append(chk)
-                }
-                if (t == ownLabel) {
-                    own.append(t).append(": sel=").append(sel).append(" foc=").append(foc).append(" chk=").append(chk)
-                }
-            }
-            val cc = try { n.childCount } catch (_: Exception) { 0 }
-            for (i in 0 until cc) {
-                val c = try { n.getChild(i) } catch (_: Exception) { null } ?: continue
-                walk(c, depth + 1)
-            }
-        }
-        try { walk(root, 0) } catch (_: Exception) { }
-        val detail = "popup open; marked=[" + marked.toString() + "]; PowerLock=[" + own.toString() + "]"
-        Extra.logAttempt(this, "diag", packageName, detail)
-    }
-
     private fun onUninstallAttempt(e: AccessibilityEvent) {
         val type = e.eventType
         if (type != AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED &&
@@ -1038,7 +881,6 @@ class PowerBlockService : AccessibilityService() {
             lastPlayStoreProtectedPkg = null
         }
         var hitPkg: String? = null
-        var isLongPressBlock = false // build 127: the hit came from the long-press popup, not a dialog/Store page
         if (pkg == "com.android.vending") {
             // User's trick (build 92): on a protected app's Store page the
             // screen reads "Uninstall" + "Open"; on the confirm dialog it
@@ -1095,48 +937,12 @@ class PowerBlockService : AccessibilityService() {
             if (hitPkg == null) {
                 hitPkg = findUninstallTarget(root, labels)
             }
-            // Build 130 diagnostic: log which icon (if any) the launcher
-            // marks when the popup is open. Runs in the launcher even
-            // without a lock, so the user can test with the lock off.
-            // Read-only — it never blocks anything.
-            val isLauncherDiag = resolveHomePkgs().contains(pkg) ||
-                pkg.contains("launcher") || pkg.contains("hiboard")
-            if (isLauncherDiag) {
-                logPopupIconStates(root, labels)
-            }
-            // Build 126 (user screenshot 2026-11-27 23:39): the long-press
-            // block must fire ONLY for PowerLock's own popup, and ONLY
-            // while a lock is on. Build 125 looked for a separate popup
-            // window, but the Vivo popup lives inside the launcher window,
-            // so it never found one. Now the "Uninstall" menu item node
-            // and the PowerLock icon node are matched by position inside
-            // the same launcher tree (longPressPopupHit). Launcher-only.
-            if (hitPkg == null && protecting()) {
-                val isLauncher = resolveHomePkgs().contains(pkg) ||
-                    pkg.contains("launcher") || pkg.contains("hiboard")
-                if (isLauncher) {
-                    hitPkg = longPressPopupHit(root, labels)
-                    if (hitPkg != null) isLongPressBlock = true
-                }
-            }
         }
         val target = hitPkg ?: return
         // 200 ms dedup (was 1000 ms): a fast re-tap must be blocked too.
         if (now - lastUninstallBlock < 200) return
         lastUninstallBlock = now
         Extra.logAttempt(this, "uninstall", target, labels[target] ?: target)
-        // Build 127 (user 2026-11-27 23:54): the long-press block must
-        // auto-back after 2 s. The Back at 300 ms went to the overlay
-        // itself, so the popup stayed open behind it and the screen did
-        // not go back on its own. For a long-press block, press Back
-        // FIRST (no overlay on top yet, so it reaches the popup and
-        // closes it), then show the screen, and hide it after 2 s —
-        // the user lands back on the home screen with nothing to tap.
-        // The dialog / Play Store blocks keep the old order (screen
-        // first, Back at 300 ms, hide at 3 s).
-        if (isLongPressBlock) {
-            try { performGlobalAction(GLOBAL_ACTION_BACK) } catch (_: Exception) { }
-        }
         // Instant block screen, like the power-menu shield: the screen covers
         // the uninstall UI at once, with the protected app's name and a
         // "হোমে ফিরুন" button. Back is pressed 300 ms AFTER the screen
@@ -1162,10 +968,8 @@ class PowerBlockService : AccessibilityService() {
         // Auto-hide the screen after 3 s: the user has seen it and the page
         // has gone back behind it, so the overlay must not stay attached
         // indefinitely (see the note above uninstallOverlayHide).
-        // Long-press blocks hide after 2 s (user 2026-11-27 23:54).
         handler.removeCallbacks(uninstallOverlayHide)
-        handler.postDelayed(uninstallOverlayHide, if (isLongPressBlock) 2000 else 3000)
-        isLongPressBlock = false
+        handler.postDelayed(uninstallOverlayHide, 3000)
     }
 
     /**
@@ -1269,152 +1073,6 @@ class PowerBlockService : AccessibilityService() {
         }
         handler.removeCallbacks(userBack)
         handler.postDelayed(userBack, 100)
-        handler.removeCallbacks(uninstallOverlayHide)
-        handler.postDelayed(uninstallOverlayHide, 3000)
-    }
-
-    /**
-     * Whole-Settings block (build 136): during a lock, the Settings app
-     * cannot be opened at all. The old guards only blocked specific
-     * Settings pages (Private DNS, Multiple users) — but the protection
-     * itself could be switched off in seconds from Settings (Accessibility
-     * OFF, Device Admin OFF, then uninstall from Apps). Blocking the whole
-     * Settings app during a lock closes that hole. Lock-gated: only fires
-     * while protecting(). Toggle: "settings_block" in Settings.
-     * NOTE: a regular app cannot hide from Settings, and this block is
-     * Accessibility-based — Safe Mode and ADB uninstall from a PC remain
-     * open. Only Device Owner (factory reset + PC) closes those too.
-     */
-    private fun onSettingsBlock(e: AccessibilityEvent) {
-        if (!settingsBlockOn) return
-        if (!protecting()) return
-        val pkg = e.packageName?.toString() ?: return
-        if (!pkg.contains("settings")) return
-        if (pkg == packageName) return
-        val type = e.eventType
-        if (type != AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED &&
-            type != AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED
-        ) return
-        val now = SystemClock.uptimeMillis()
-        // content-changed fires constantly while scrolling the Settings
-        // tree — throttle it to 10 ms, like DNS/User. State-changed runs
-        // at once, so Settings never stays visible.
-        if (type == AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED && now - lastSettingsScan < 10) return
-        lastSettingsScan = now
-        // 200 ms dedup (same as DNS/User/uninstall): a fast re-tap must be blocked too
-        if (now - lastSettingsBlock < 200) return
-        lastSettingsBlock = now
-        Extra.logAttempt(this, "settings", pkg, "Settings")
-        limitBlockActive = true
-        try {
-            showBlockOverlay(pkg, L.t("Settings is blocked", "সেটিংস ব্লক করা আছে"), L.t("Settings", "Settings"))
-        } catch (ex: Exception) {
-            Log.e(TAG, "settings block overlay failed", ex)
-            try { performGlobalAction(GLOBAL_ACTION_BACK) } catch (_: Exception) { }
-            return
-        }
-        handler.removeCallbacks(settingsBack)
-        handler.postDelayed(settingsBack, 100)
-        handler.removeCallbacks(uninstallOverlayHide)
-        handler.postDelayed(uninstallOverlayHide, 3000)
-    }
-
-    // Exact-text "Uninstall" button gate, shared by the uninstall dialog
-    // matcher and the always-on Settings shield: a Button, a clickable
-    // node, or a TextView inside a clickable row/container (how Vivo
-    // draws its dialog buttons). Plain words on the screen never match —
-    // the text must be exactly "Uninstall" (or the Bengali forms).
-    private fun hasClickableUninstallButton(root: AccessibilityNodeInfo): Boolean {
-        for (word in listOf("Uninstall", "আনইনস্টল")) {
-            val nodes = try { root.findAccessibilityNodeInfosByText(word) } catch (_: Exception) { continue }
-            for (n in nodes) {
-                var found = false
-                try {
-                    val text = n.text?.toString()?.trim() ?: ""
-                    val exact = text.equals("Uninstall", ignoreCase = true) ||
-                        text == "আনইনস্টল" || text == "আনইনস্টল করুন" || text == "আনইনস্টল করো"
-                    if (exact) {
-                        if (n.isClickable) found = true
-                        val cn = n.className?.toString()
-                        if (cn == "android.widget.Button" || cn == "android.widget.ImageButton") found = true
-                        if (!found) {
-                            val p = n.parent
-                            if (p != null) {
-                                if (p.isClickable) found = true
-                                try { p.recycle() } catch (_: Exception) { }
-                            }
-                        }
-                    }
-                } catch (_: Exception) { }
-                try { n.recycle() } catch (_: Exception) { }
-                if (found) return true
-            }
-        }
-        return false
-    }
-
-    /**
-     * Always-on uninstall shield (build 138): even with NO lock running,
-     * the PowerLock App info page in Settings must not be usable to
-     * uninstall the app — the user asked for a shield that works without
-     * a lock ("যাতে আনইনস্টল ... লক ছাড়া কালীন সময়ে কিছু করতে না পারি").
-     * Fires only while !protecting(): during a lock the whole-Settings
-     * block (build 136) already blocks all of Settings, so this check
-     * would only double-block. Match: Settings package + the own label
-     * or package name in the visible text + a clickable Uninstall
-     * button. The App info page is exactly that screen (label +
-     * Uninstall button); the Settings app list has the label but no
-     * Uninstall button, and the Accessibility / permission pages have
-     * neither, so they are not blocked. Escape hatch (deliberate, not
-     * accidental): turn Accessibility OFF first, then uninstall from
-     * Settings — the shield is Accessibility-based, like every other
-     * block here. NOTE: Safe Mode and ADB uninstall remain open — only
-     * Device Owner (factory reset + PC, which the user declined)
-     * closes those too.
-     */
-    private fun onAlwaysOnUninstallShield(e: AccessibilityEvent) {
-        if (protecting()) return
-        val pkg = e.packageName?.toString() ?: return
-        if (!pkg.contains("settings")) return
-        if (pkg == packageName) return
-        val type = e.eventType
-        if (type != AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED &&
-            type != AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED
-        ) return
-        val now = SystemClock.uptimeMillis()
-        // content-changed fires constantly while scrolling the Settings
-        // tree — throttle it to 10 ms, like DNS/User/Settings.
-        // State-changed runs at once, so the page never stays visible.
-        if (type == AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED && now - lastShieldScan < 10) return
-        lastShieldScan = now
-        val root = rootInActiveWindow ?: return
-        val sb = StringBuilder()
-        collectVisibleText(root, sb)
-        if (sb.isEmpty()) return
-        val pageText = normaliseName(sb.toString())
-        val ownLabel = try {
-            uninstallProtectLabels()[packageName] ?: ""
-        } catch (_: Exception) { "" }
-        val labelHit = (ownLabel.isNotBlank() && normaliseName(ownLabel).length >= 3 &&
-            pageText.contains(normaliseName(ownLabel))) ||
-            pageText.contains(normaliseName(packageName))
-        if (!labelHit) return
-        if (!hasClickableUninstallButton(root)) return
-        // 200 ms dedup (same as DNS/User/Settings/uninstall): a fast
-        // re-tap must be blocked too
-        if (now - lastShieldBlock < 200) return
-        lastShieldBlock = now
-        Extra.logAttempt(this, "uninstall", packageName, ownLabel.ifBlank { packageName })
-        limitBlockActive = true
-        try {
-            showBlockOverlay(pkg, L.t("Uninstall is blocked", "আনইনস্টল ব্লক করা আছে"), ownLabel.ifBlank { packageName })
-        } catch (ex: Exception) {
-            Log.e(TAG, "uninstall shield overlay failed", ex)
-            try { performGlobalAction(GLOBAL_ACTION_BACK) } catch (_: Exception) { }
-            return
-        }
-        handler.removeCallbacks(settingsBack)
-        handler.postDelayed(settingsBack, 100)
         handler.removeCallbacks(uninstallOverlayHide)
         handler.postDelayed(uninstallOverlayHide, 3000)
     }
