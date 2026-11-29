@@ -22,6 +22,7 @@ import android.widget.TextView
 import android.widget.Toast
 
 const val REQ_WALLPAPER = 1002
+const val REQ_PDF_ADD = 1003
 
 class MainActivity : Activity() {
 
@@ -67,6 +68,9 @@ class MainActivity : Activity() {
     }
 
     private var lastWidgetRefresh = 0L
+
+    /** Refreshes the open PDF library window, if any (set by PdfBooks.openPdfLibrary). */
+    var pdfLibraryRefresh: (() -> Unit)? = null
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -118,6 +122,19 @@ class MainActivity : Activity() {
             }
             if (tab == 3) go(3, false)
         }
+        if (requestCode == REQ_PDF_ADD) {
+            if (resultCode == RESULT_OK) {
+                val uri = data?.data
+                if (uri != null) {
+                    val copied = PdfBooks.copyFromUri(this, uri)
+                    if (copied != null) {
+                        showPdfCategoryDialog(copied)
+                    } else {
+                        toast(L.t("Could not add this PDF", "এই পিডিএফটি যোগ করা যায়নি"))
+                    }
+                }
+            }
+        }
         if (requestCode == REQ_WALLPAPER) {
             if (resultCode == RESULT_OK) {
                 val uri = data?.data
@@ -133,6 +150,21 @@ class MainActivity : Activity() {
                 }
             }
             if (tab == 3) go(3, false)
+        }
+    }
+
+    /** Opens the system document picker for a PDF book (Storage Access Framework — no storage permission needed). */
+    fun pickPdf() {
+        try {
+            val intent = Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
+                addCategory(Intent.CATEGORY_OPENABLE)
+                type = "application/pdf"
+                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            }
+            startActivityForResult(intent, REQ_PDF_ADD)
+        } catch (e: Exception) {
+            Log.e(TAG, "pdf picker failed", e)
+            toast(L.t("Could not open the file picker", "ফাইল বাছাই খোলা যায়নি"))
         }
     }
 
