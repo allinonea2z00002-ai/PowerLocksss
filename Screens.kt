@@ -1112,6 +1112,7 @@ class StatsScreen(private val a: MainActivity) {
         qSummaries["week"] = L.t("This week: ", "এই সপ্তাহ: ") + fmtDur(thisWeekFocus)
         qSummaries["journey"] = L.num(String.format(Locale.US, "%.1f", journeyKm)) + " / " + L.num(Journey.TOTAL_KM.toString()) + L.t(" km", " কিমি")
         qSummaries["games"] = L.num("3") + L.t(" games", "টি গেম")
+        qSummaries["stories"] = L.num(Stories.ALL.size.toString()) + L.t(" stories", "টি গল্প")
         cardOrder = loadCardOrder()
         gridWrap = LinearLayout(a)
         gridWrap.orientation = LinearLayout.VERTICAL
@@ -1209,6 +1210,9 @@ class StatsScreen(private val a: MainActivity) {
             "games" -> iconCard(key, Ic.GAME, C.mint, L.t("Mini-games", "মিনি গেম"), s) {
                 a.showSectionDialog(L.t("Mini-games", "মিনি গেম"), a.gamesCard())
             }
+            "stories" -> iconCard(key, Ic.BOOK, C.primary, L.t("Read stories", "গল্প পড়ো"), s) {
+                a.showSectionDialog(L.t("Read stories", "গল্প পড়ো"), a.storiesLibraryCard())
+            }
             else -> View(a)
         }
     }
@@ -1216,7 +1220,7 @@ class StatsScreen(private val a: MainActivity) {
     /** Default quick-card order (top to bottom, left to right). */
     private fun defaultCardOrder(): ArrayList<String> = arrayListOf(
         "session", "story", "tree", "usageLog", "appUsage", "badges", "lockCal",
-        "focus7", "record", "diag", "score", "chart", "week", "journey", "games"
+        "focus7", "record", "diag", "score", "chart", "week", "journey", "games", "stories"
     )
 
     /** Saved quick-card order, merged with the default (new cards append at the end). */
