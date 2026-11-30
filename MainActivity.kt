@@ -37,7 +37,7 @@ class MainActivity : Activity() {
     private var tab = 0
     private var lastNavTab = -1
     /** Saved vertical scroll position per tab, so a screen rebuild keeps the user's place instead of jumping to the top. */
-    private val tabScroll = IntArray(5)
+    private val tabScroll = IntArray(6)
     private var home: HomeScreen? = null
     private var stats: StatsScreen? = null
 
@@ -69,8 +69,37 @@ class MainActivity : Activity() {
 
     private var lastWidgetRefresh = 0L
 
-    /** Refreshes the open PDF library window, if any (set by PdfBooks.openPdfLibrary). */
+    /** Refreshes the open PDF library tab, if any (set by PdfBooks.buildPdfLibraryScreen). */
     var pdfLibraryRefresh: (() -> Unit)? = null
+
+    /** Full-screen overlay (PDF reader) shown above the tab + bottom nav. */
+    var overlayView: View? = null
+
+    /** Back action for the full-screen overlay, if one is showing. */
+    var overlayBack: (() -> Unit)? = null
+
+    /** Back closes the full-screen overlay first, if one is showing. */
+    override fun onBackPressed() {
+        val back = overlayBack
+        if (overlayView != null && back != null) {
+            back()
+            return
+        }
+        super.onBackPressed()
+    }
+
+    /** Shows a view full-screen over the whole app (tab + bottom nav). */
+    fun showOverlay(v: View) {
+        overlayView = v
+        frame.addView(v, FrameLayout.LayoutParams(MATCH, MATCH))
+    }
+
+    /** Removes a full-screen overlay shown by [showOverlay]. */
+    fun hideOverlay(v: View) {
+        frame.removeView(v)
+        if (overlayView === v) overlayView = null
+        overlayBack = null
+    }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -296,6 +325,7 @@ class MainActivity : Activity() {
                 s.build()
             }
             3 -> SettingsScreen(this).build()
+            5 -> BooksScreen(this).build()
             else -> ProtectionScreen(this).build()
         }
         content.addView(v, FrameLayout.LayoutParams(MATCH, MATCH))
@@ -334,10 +364,11 @@ class MainActivity : Activity() {
             L.t("Schedule", "সময়সূচি"),
             L.t("Statistics", "পরিসংখ্যান"),
             L.t("Settings", "সেটিংস"),
-            L.t("Protection", "সুরক্ষা")
+            L.t("Protection", "সুরক্ষা"),
+            L.t("Books", "বই")
         )
-        val kinds = listOf(Ic.HOME, Ic.CAL, Ic.BARS, Ic.GEAR, Ic.SHIELD)
-        for (i in 0..4) {
+        val kinds = listOf(Ic.HOME, Ic.CAL, Ic.BARS, Ic.GEAR, Ic.SHIELD, Ic.BOOK)
+        for (i in 0..5) {
             val item = LinearLayout(this)
             item.orientation = LinearLayout.VERTICAL
             item.gravity = Gravity.CENTER

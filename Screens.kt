@@ -1113,7 +1113,6 @@ class StatsScreen(private val a: MainActivity) {
         qSummaries["journey"] = L.num(String.format(Locale.US, "%.1f", journeyKm)) + " / " + L.num(Journey.TOTAL_KM.toString()) + L.t(" km", " কিমি")
         qSummaries["games"] = L.num("3") + L.t(" games", "টি গেম")
         qSummaries["stories"] = L.num(Stories.ALL.size.toString()) + L.t(" stories", "টি গল্প")
-        qSummaries["pdfbooks"] = L.num(PdfBooks.all(a).size.toString()) + L.t(" books", "টি বই")
         cardOrder = loadCardOrder()
         gridWrap = LinearLayout(a)
         gridWrap.orientation = LinearLayout.VERTICAL
@@ -1214,9 +1213,6 @@ class StatsScreen(private val a: MainActivity) {
             "stories" -> iconCard(key, Ic.BOOK, C.primary, L.t("Read stories", "গল্প পড়ো"), s) {
                 a.showSectionDialog(L.t("Read stories", "গল্প পড়ো"), a.storiesLibraryCard())
             }
-            "pdfbooks" -> iconCard(key, Ic.BOOK, C.mint, L.t("My books", "আমার বই"), s) {
-                a.openPdfLibrary()
-            }
             else -> View(a)
         }
     }
@@ -1224,7 +1220,7 @@ class StatsScreen(private val a: MainActivity) {
     /** Default quick-card order (top to bottom, left to right). */
     private fun defaultCardOrder(): ArrayList<String> = arrayListOf(
         "session", "story", "tree", "usageLog", "appUsage", "badges", "lockCal",
-        "focus7", "record", "diag", "score", "chart", "week", "journey", "games", "stories", "pdfbooks"
+        "focus7", "record", "diag", "score", "chart", "week", "journey", "games", "stories"
     )
 
     /** Saved quick-card order, merged with the default (new cards append at the end). */
@@ -2484,4 +2480,13 @@ class ProtectionScreen(private val a: MainActivity) {
         col.addView(a.diagnosticCard(), lp(MATCH, WRAP, b = a.dp(12)))
         return sv
     }
+}
+
+// =====================================================================
+// BOOKS — "আমার বই" as its own full-screen tab (build 131). The library
+// used to be one small card in the Stats grid opening a small dialog
+// window; now it has its own bottom-nav tab and opens full-screen.
+// =====================================================================
+class BooksScreen(private val a: MainActivity) {
+    fun build(): View = a.buildPdfLibraryScreen()
 }

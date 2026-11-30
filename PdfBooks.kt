@@ -56,6 +56,10 @@ import java.util.UUID
 // picker (white / soft sepia / dark — the existing 3-way theme, now a
 // picker instead of a cycle button), weekly reading report (last 7 days
 // from the same per-day minutes store as the daily goal).
+// build 131: "আমার বই" becomes its own full-screen bottom-nav tab
+// ("বই") instead of a small card in the Stats grid opening a small
+// dialog; the library and the reader are both full-screen now, with a
+// prominent "শেষ পড়া বই" resume card at the top of the library.
 // The user adds their own PDF books from the phone
 // BEFORE a lock starts, then reads them DURING the lock, whenever they
 // want — no other app needed, no internet needed. Books are copied into
@@ -297,12 +301,31 @@ object PdfBooks {
         save(ctx, list.filter { it.id != id })
     }
 
-    /** Remembers the resume page for a book. */
+    /** Remembers the resume page for a book (+ when it was last read,
+     * so the library can show the "শেষ পড়া বই" resume card). */
     fun setLastPage(ctx: Context, id: String, page: Int) {
         val list = all(ctx).map {
             if (it.id == id) it.copy(lastPage = page.coerceAtLeast(0)) else it
         }
         save(ctx, list)
+        val m = loadMap(ctx, LASTREAD_KEY)
+        m.put(id, System.currentTimeMillis())
+        saveMap(ctx, LASTREAD_KEY, m)
+    }
+
+    /** The book read most recently (by resume time), if any. */
+    fun lastReadBook(ctx: Context): PdfBook? {
+        val times = loadMap(ctx, LASTREAD_KEY)
+        var best: PdfBook? = null
+        var bestAt = -1L
+        for (b in all(ctx)) {
+            val at = times.optLong(b.id, -1)
+            if (at > bestAt) {
+                bestAt = at
+                best = b
+            }
+        }
+        return best
     }
 
     // ---- Bookmarks & notes (build 127): per book, in SharedPreferences
@@ -311,6 +334,7 @@ object PdfBooks {
     private const val BM_KEY = "pdf_marks_v1"
     private const val NOTE_KEY = "pdf_notes_v1"
     private const val NIGHT_KEY = "pdf_night_mode"
+    private const val LASTREAD_KEY = "pdf_lastread_v1"
 
     private fun loadMap(ctx: Context, key: String): JSONObject {
         return try {
@@ -717,15 +741,40 @@ object PdfBooks {
     }
 }
 
-/** The PDF library window: category chips on top, book rows below. */
-fun MainActivity.openPdfLibrary() {
+/** The "আমার বই" tab (build 131): the library as a full-screen tab
+ * page — header, search, a "শেষ পড়া বই" resume card, then category
+ * chips and book rows below. Replaces the old small dialog window. */
+fun MainActivity.buildPdfLibraryScreen(): View {
     var selectedCat = "সব"
     var titleQuery = ""
-    val holder = LinearLayout(this)
-    holder.orientation = LinearLayout.VERTICAL
+    val root = LinearLayout(this)
+    root.orientation = LinearLayout.VERTICAL
+    root.setPadding(dp(20), dp(16), dp(20), dp(24))
+    // Header, like the Home tab: green book tile + title.
+    val header = LinearLayout(this)
+    header.gravity = Gravity.CENTER_VERTICAL
+    val tile = LinearLayout(this)
+    tile.gravity = Gravity.CENTER
+    tile.background = rounded(Color.parseColor("#14392A"), dp(16).toFloat())
+    tile.addView(IconView(this, Ic.BOOK, C.primary), lp(dp(30), dp(30)))
+    header.addView(tile, lp(dp(52), dp(52)))
+    val names = LinearLayout(this)
+    names.orientation = LinearLayout.VERTICAL
+    names.addView(tv(L.t("My books", "আমার বই"), 24f, C.text, 1))
+    names.addView(tv(L.t("PDF books", "পিডিএফ বই"), 12f, C.muted, 1))
+    header.addView(names, lp(0, WRAP, l = dp(14), weight = 1f))
+    root.addView(header, lp(MATCH, WRAP, b = dp(12)))
+    val sv = ScrollView(this)
+    sv.isVerticalScrollBarEnabled = false
+    val col = LinearLayout(this)
+    col.orientation = LinearLayout.VERTICAL
+    sv.addView(col, lp(MATCH, WRAP))
     fun rebuild() {
-        holder.removeAllViews()
-        holder.addView(
+        col.removeAllViews()
+        PdfBooks.lastReadBook(this)?.let {
+            col.addView(buildPdfResumeCard(it), lp(MATCH, WRAP, b = dp(12)))
+        }
+        col.addView(
             buildPdfLibraryBody(selectedCat, titleQuery) { c ->
                 selectedCat = c
                 rebuild()
@@ -733,10 +782,6 @@ fun MainActivity.openPdfLibrary() {
             lp(MATCH, WRAP)
         )
     }
-    rebuild()
-    pdfLibraryRefresh = { rebuild() }
-    val body = LinearLayout(this)
-    body.orientation = LinearLayout.VERTICAL
     val searchEt = edit(L.t("Search books…", "বই খুঁজুন…"), false)
     searchEt.gravity = Gravity.START or Gravity.CENTER_VERTICAL
     searchEt.addTextChangedListener(object : TextWatcher {
@@ -747,17 +792,54 @@ fun MainActivity.openPdfLibrary() {
             rebuild()
         }
     })
-    body.addView(searchEt, lp(MATCH, WRAP, b = dp(8)))
-    val sv = ScrollView(this)
-    sv.addView(holder)
-    body.addView(sv, lp(MATCH, dp(480)))
-    val d = dlg()
-        .setTitle(L.t("My books", "আমার বই"))
-        .setView(body)
-        .setNegativeButton(L.t("Close", "বন্ধ করুন"), null)
-        .create()
-    d.setOnDismissListener { pdfLibraryRefresh = null }
-    d.show()
+    root.addView(searchEt, lp(MATCH, WRAP, b = dp(12)))
+    root.addView(sv, lp(MATCH, 0, weight = 1f))
+    rebuild()
+    pdfLibraryRefresh = { rebuild() }
+    return root
+}
+
+/** Prominent "শেষ পড়া বই" card at the top of the library tab (build 131):
+ * title, progress bar, and a one-tap "এখান থেকে পড়ো" button reusing
+ * the existing last-page resume store. */
+private fun MainActivity.buildPdfResumeCard(book: PdfBook): View {
+    val c = card(20)
+    c.addView(section(L.t("Last read book", "শেষ পড়া বই")))
+    c.addView(tv(book.title, 17f, C.text, 1), lp(MATCH, WRAP, t = dp(6)))
+    val pct = if (book.pageCount > 0) {
+        ((book.lastPage + 1) * 100 / book.pageCount).coerceIn(0, 100)
+    } else {
+        0
+    }
+    c.addView(
+        tv(
+            book.category + " · " + L.t("Page ", "পৃষ্ঠা ") +
+                L.num((book.lastPage + 1).toString()) + " / " +
+                L.num(book.pageCount.toString()) +
+                " (" + L.num(pct.toString()) + "%)",
+            13f, C.muted
+        ),
+        lp(MATCH, WRAP, t = dp(4))
+    )
+    // Progress bar: green fill over the card background.
+    val barRow = LinearLayout(this)
+    barRow.orientation = LinearLayout.HORIZONTAL
+    val fill = View(this)
+    fill.background = rounded(C.mint, dp(4).toFloat())
+    barRow.addView(fill, lp(0, dp(8), weight = pct.coerceAtLeast(1).toFloat()))
+    if (pct < 100) {
+        val rest = View(this)
+        rest.background = rounded(C.card2, dp(4).toFloat())
+        barRow.addView(rest, lp(0, dp(8), weight = (100 - pct).toFloat()))
+    }
+    c.addView(barRow, lp(MATCH, WRAP, t = dp(10)))
+    val btn = primaryBtn(
+        if (book.lastPage > 0) L.t("Continue reading", "এখান থেকে পড়ো")
+        else L.t("Start reading", "পড়া শুরু করো")
+    )
+    btn.setOnClickListener { openPdfReader(book) }
+    c.addView(btn, lp(MATCH, dp(48), t = dp(12)))
+    return c
 }
 
 /** Library content, built fresh on every refresh (dialog bodies must not be reused). */
@@ -1167,9 +1249,21 @@ fun MainActivity.openPdfReader(book: PdfBook) {
     val body = LinearLayout(this)
     body.orientation = LinearLayout.VERTICAL
     body.setPadding(dp(16), dp(8), dp(16), dp(8))
+    // Top bar (build 131): back + title — the reader is full-screen now,
+    // so it carries its own chrome instead of a dialog title.
+    val topBar = LinearLayout(this)
+    topBar.orientation = LinearLayout.HORIZONTAL
+    topBar.gravity = Gravity.CENTER_VERTICAL
+    val backBtn = tv("‹", 28f, C.text, 1)
+    backBtn.setPadding(dp(4), dp(2), dp(12), dp(2))
+    val titleTv = tv(book.title, 16f, C.text, 1)
+    titleTv.setSingleLine(true)
+    topBar.addView(backBtn, lp(WRAP, WRAP))
+    topBar.addView(titleTv, lp(0, WRAP, weight = 1f))
+    body.addView(topBar, lp(MATCH, WRAP, b = dp(4)))
     body.addView(status, lp(MATCH, WRAP, b = dp(4)))
     body.addView(goalLabel, lp(MATCH, WRAP, b = dp(8)))
-    body.addView(sv, lp(MATCH, dp(340)))
+    body.addView(sv, lp(MATCH, 0, weight = 1f))
     val prevBtn = outlineBtn("‹ " + L.t("Previous", "আগের"), C.mint)
     val nextBtn = primaryBtn(L.t("Next", "পরের") + " ›")
     val navRow = LinearLayout(this)
@@ -1300,7 +1394,9 @@ fun MainActivity.openPdfReader(book: PdfBook) {
                 status.setTextColor(C.textSoft)
             }
             else -> {
-                body.setBackgroundColor(Color.TRANSPARENT)
+                // Full-screen reader (build 131): the body must be opaque —
+                // a transparent body would show the library tab behind it.
+                body.setBackgroundColor(C.bg)
                 pageView.setBackgroundColor(Color.TRANSPARENT)
                 status.setTextColor(C.muted)
             }
@@ -1884,14 +1980,10 @@ fun MainActivity.openPdfReader(book: PdfBook) {
     })
     pageView.setOnClickListener { if (autoOn) stopAutoScroll() }
 
-    applyThemeChrome()
-    refreshActionLabels()
-    refreshSettingsLabels()
-    refreshGoalLabel()
-    updateStatus()
-    val d = dlg().setTitle(book.title).setView(body)
-        .setNegativeButton(L.t("Close", "বন্ধ করুন"), null).create()
-    d.setOnDismissListener {
+    /** Closes the reader: stops timers, banks the reading minutes, saves
+     * the page, frees the renderer, and drops the full-screen overlay. */
+    fun closeReader() {
+        if (closed) return
         stopAutoScroll()
         stopFocusTimer()
         goalRunnable?.let { goalHandler.removeCallbacks(it) }
@@ -1911,8 +2003,18 @@ fun MainActivity.openPdfReader(book: PdfBook) {
         curBitmap?.recycle()
         curBitmap = null
         PdfBooks.setLastPage(this, book.id, page)
+        hideOverlay(body)
         pdfLibraryRefresh?.invoke()
     }
-    d.show()
+    backBtn.setOnClickListener { closeReader() }
+
+    applyThemeChrome()
+    refreshActionLabels()
+    refreshSettingsLabels()
+    refreshGoalLabel()
+    updateStatus()
+    // Full-screen overlay (build 131) instead of a dialog: back closes it.
+    showOverlay(body)
+    overlayBack = { closeReader() }
     renderer?.let { render(it) }
 }
