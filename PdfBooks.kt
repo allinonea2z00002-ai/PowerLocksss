@@ -1,54 +1,49 @@
 package com.powerlock.app
 
 import android.content.Context
-import android.graphics.Bitmap
+import android.content.Intent
+import android.content.pm.PackageManager
 import android.graphics.Color
-import android.graphics.pdf.PdfRenderer
 import android.net.Uri
-import android.os.ParcelFileDescriptor
 import android.provider.OpenableColumns
 import android.util.Log
-import android.view.GestureDetector
 import android.view.Gravity
-import android.view.MotionEvent
 import android.view.View
-import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.ScrollView
+import androidx.core.content.FileProvider
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
+import java.io.FileInputStream
 import java.io.FileOutputStream
 import java.util.UUID
 
 // =====================================================================
-// PDF BOOK LIBRARY — "আমার বই" (build 132: SIMPLIFIED, exactly like
-// the approved demo — one screen, one "PDF যোগ করো" option, folders,
-// and a full-screen reader. Everything the user dropped is gone:
-// The heavy extra library is gone (rendering already used Android's
-// built-in PdfRenderer; only one dropped feature needed that library),
-// and with it all the extra reader features from builds 127-130 and
-// the whole old grouping system. The "শেষ পড়া বই" resume card from
-// build 131 is gone too — reopening a book simply continues at its
-// last page, silently, with no extra UI. Folders replace the old
-// grouping: the user creates named folders and chooses where each PDF goes.
-// The user adds their own PDF books from the phone BEFORE a lock
-// starts, then reads them DURING the lock, whenever they want — no
-// other app needed, no internet needed. Books are copied into the
-// app's private storage (filesDir/books/). Adding is disabled during
-// a lock: the system file picker would be blocked then anyway, so the
-// button says so instead of failing.
+// PDF BOOK LIBRARY — "আমার বই" (build 133: the reader is the phone's
+// own default PDF viewer — the in-app reader was hard to read, so a tap
+// now opens the book in the system PDF app, exactly like opening any PDF
+// on the phone. The user adds their own PDF books from the phone BEFORE
+// a lock starts, then reads them DURING the lock, whenever they want — no
+// other app needed, no internet needed. Books are copied into the app's
+// private storage (filesDir/books/) and shared with the viewer through a
+// FileProvider. Adding is disabled during a lock: the system file picker
+// would be blocked then anyway, so the button says so instead of failing.
+// The viewer package is remembered, so the lock never blocks it while
+// reading (same always-allowed treatment as the dialer). Folders replace
+// the old grouping: the user creates named folders and chooses where each
+// PDF goes. Build 132's simplified design is kept: one screen, one
+// "PDF যোগ করো" option, folders, and nothing else.
 // =====================================================================
 
-/** One PDF book in the library. [lastPage] is 0-based (the silent resume point). */
+/** One PDF book in the library. */
 data class PdfBook(
     val id: String,
     val title: String,
     val fileName: String,
     val folder: String,
     val addedAt: Long,
-    val pageCount: Int,
-    val lastPage: Int
+    val pageCount: Int
 )
 
 /** A PDF that was just picked and copied, waiting for its folder. */
@@ -84,8 +79,7 @@ object PdfBooks {
                         fileName = o.optString("file"),
                         folder = o.optString("folder").ifBlank { ALL_FOLDER },
                         addedAt = o.optLong("added", 0),
-                        pageCount = o.optInt("pages", 0),
-                        lastPage = o.optInt("last", 0)
+                        pageCount = o.optInt("pages", 0)
                     )
                 )
             }
@@ -107,7 +101,6 @@ object PdfBooks {
                 o.put("folder", b.folder)
                 o.put("added", b.addedAt)
                 o.put("pages", b.pageCount)
-                o.put("last", b.lastPage)
                 arr.put(o)
             }
             Store.settings(ctx).edit().putString(KEY, arr.toString()).apply()
@@ -154,7 +147,7 @@ object PdfBooks {
         val book = PdfBook(
             UUID.randomUUID().toString(), title, fileName,
             folder.ifBlank { ALL_FOLDER },
-            System.currentTimeMillis(), pageCount, 0
+            System.currentTimeMillis(), pageCount
         )
         val list = all(ctx).toMutableList()
         list.add(book)
@@ -162,7 +155,7 @@ object PdfBooks {
         return book
     }
 
-    /** Removes the entry and its file (plus any leftover search cache file). */
+    /** Removes the entry and its file. */
     fun remove(ctx: Context, id: String) {
         val list = all(ctx)
         val book = list.firstOrNull { it.id == id } ?: return
@@ -170,41 +163,43 @@ object PdfBooks {
             File(booksDir(ctx), book.fileName).delete()
         } catch (_: Exception) {
         }
-        try {
-            File(booksDir(ctx), id + ".txt").delete()
-        } catch (_: Exception) {
-        }
         save(ctx, list.filter { it.id != id })
     }
 
-    /** Remembers the resume page for a book (silent — no card, no UI). */
-    fun setLastPage(ctx: Context, id: String, page: Int) {
-        val list = all(ctx).map {
-            if (it.id == id) it.copy(lastPage = page.coerceAtLeast(0)) else it
-        }
-        save(ctx, list)
-    }
-
-    /** Page count of a PDF file, or -1 when it cannot be opened. */
+    /**
+     * Page count of a PDF file, or 0 when it cannot be told. No renderer
+     * is used: the page-tree root's /Count is the largest /Count value in
+     * the file (every nested node's count is part of its parent's), so the
+     * maximum over all "/Count N" occurrences is the total page count.
+     * Only the first 256 KB are scanned — the page tree sits near the top.
+     */
     fun pageCountOf(file: File): Int {
-        var pfd: ParcelFileDescriptor? = null
-        var renderer: PdfRenderer? = null
         return try {
-            pfd = ParcelFileDescriptor.open(file, ParcelFileDescriptor.MODE_READ_ONLY)
-            renderer = PdfRenderer(pfd)
-            renderer.pageCount
+            val buf = ByteArray(262_144)
+            val n = FileInputStream(file).use { it.read(buf) }
+            if (n <= 0) return 0
+            val text = String(buf, 0, n, Charsets.ISO_8859_1)
+            var best = 0
+            var i = 0
+            while (true) {
+                val at = text.indexOf("/Count", i)
+                if (at < 0) break
+                var j = at + 6
+                while (j < n && (text[j] == ' ' || text[j] == '\t' || text[j] == '\r' || text[j] == '\n')) j++
+                var v = 0
+                var digits = 0
+                while (j < n && text[j] in '0'..'9') {
+                    v = v * 10 + (text[j] - '0')
+                    j++
+                    digits++
+                }
+                if (digits > 0 && v > best) best = v
+                i = at + 6
+            }
+            best
         } catch (e: Exception) {
             Log.e(TAG, "pdf count failed", e)
-            -1
-        } finally {
-            try {
-                renderer?.close()
-            } catch (_: Exception) {
-            }
-            try {
-                pfd?.close()
-            } catch (_: Exception) {
-            }
+            0
         }
     }
 
@@ -227,12 +222,16 @@ object PdfBooks {
             ctx.contentResolver.openInputStream(uri)?.use { input ->
                 FileOutputStream(out).use { o -> input.copyTo(o) }
             } ?: return null
-            val pages = pageCountOf(out)
-            if (pages <= 0) {
+            // A real PDF starts with "%PDF" — that is the validity check
+            // now (the page count is only a display number and may be
+            // unknown for some files, so it never rejects a book).
+            val head = ByteArray(5)
+            val read = FileInputStream(out).use { it.read(head) }
+            if (read < 5 || String(head, Charsets.ISO_8859_1) != "%PDF") {
                 out.delete()
                 return null
             }
-            PendingPdf(title, fileName, pages)
+            PendingPdf(title, fileName, pageCountOf(out))
         } catch (e: Exception) {
             Log.e(TAG, "pdf copy failed", e)
             null
@@ -417,7 +416,7 @@ private fun MainActivity.buildPdfFolderView(
     return c
 }
 
-/** One plain book row: PDF badge, title, page count + resume page, delete. */
+/** One plain book row: PDF badge, title, page count, delete. */
 private fun MainActivity.buildPdfBookRow(book: PdfBook): View {
     val r = LinearLayout(this)
     r.gravity = Gravity.CENTER_VERTICAL
@@ -429,18 +428,14 @@ private fun MainActivity.buildPdfBookRow(book: PdfBook): View {
     val col = LinearLayout(this)
     col.orientation = LinearLayout.VERTICAL
     col.addView(tv(book.title, 15f, C.text, 1))
-    val prog = if (book.pageCount > 0) {
-        " · " + L.t("Page ", "পৃষ্ঠা ") + L.num((book.lastPage + 1).toString()) +
-            " / " + L.num(book.pageCount.toString())
-    } else {
-        ""
-    }
-    col.addView(
-        tv(
-            L.num(book.pageCount.toString()) + L.t(" pages", " পৃষ্ঠা") + prog,
-            12f, C.muted
+    if (book.pageCount > 0) {
+        col.addView(
+            tv(
+                L.num(book.pageCount.toString()) + L.t(" pages", " পৃষ্ঠা"),
+                12f, C.muted
+            )
         )
-    )
+    }
     r.addView(col, lp(0, WRAP, weight = 1f))
     val del = tv("✕", 16f, C.danger, 1)
     del.setPadding(dp(8), dp(8), dp(8), dp(8))
@@ -457,7 +452,7 @@ private fun MainActivity.buildPdfBookRow(book: PdfBook): View {
     }
     r.addView(del)
     r.pressFeedback()
-    r.setOnClickListener { openPdfReader(book) }
+    r.setOnClickListener { openPdfExternally(book) }
     return r
 }
 
@@ -511,14 +506,16 @@ private fun MainActivity.finishAddBook(pending: PendingPdf, folder: String) {
 }
 
 /**
- * Built-in PDF reader (PdfRenderer, no other app needed). Renders the page
- * as a sharp image (~2x screen width). Full-screen overlay, like reading
- * on the phone: tap the left third for the previous page, the right third
- * for the next, or swipe left/right. Back closes it; the page is saved
- * silently, so reopening the book continues where you stopped. Works
- * offline and during a lock.
+ * Opens a book in the phone's own default PDF viewer (build 133): the
+ * in-app reader was hard to read, so a tap now opens the PDF exactly
+ * like opening any PDF on the phone — the system viewer, with its own
+ * zoom, search and reading position. No chooser: the default viewer
+ * opens directly. The viewer package is remembered so the lock never
+ * blocks it while reading (same always-allowed treatment as the dialer).
+ * If no app on the phone can open PDFs, a short message says so instead
+ * of crashing or silently doing nothing.
  */
-fun MainActivity.openPdfReader(book: PdfBook) {
+fun MainActivity.openPdfExternally(book: PdfBook) {
     val file = PdfBooks.fileFor(this, book)
     if (!file.exists()) {
         dlg().setTitle(book.title)
@@ -537,190 +534,45 @@ fun MainActivity.openPdfReader(book: PdfBook) {
             .show()
         return
     }
-    var pfd: ParcelFileDescriptor? = null
-    var renderer: PdfRenderer? = null
-    var total = book.pageCount
-    try {
-        pfd = ParcelFileDescriptor.open(file, ParcelFileDescriptor.MODE_READ_ONLY)
-        renderer = PdfRenderer(pfd)
-        total = renderer.pageCount
-        if (total <= 0) throw IllegalStateException("empty pdf")
+    val uri = try {
+        FileProvider.getUriForFile(this, packageName + ".fileprovider", file)
     } catch (e: Exception) {
-        Log.e(TAG, "pdf open failed", e)
-        try {
-            renderer?.close()
-        } catch (_: Exception) {
-        }
-        try {
-            pfd?.close()
-        } catch (_: Exception) {
-        }
-        dlg().setTitle(book.title)
-            .setMessage(L.t("This PDF could not be opened.", "এই পিডিএফটি খোলা যায়নি।"))
-            .setPositiveButton(L.t("Delete book", "বইটি মুছুন")) { _, _ ->
-                PdfBooks.remove(this, book.id)
-                toast(L.t("Book deleted", "বইটি মোছা হয়েছে"))
-                pdfLibraryRefresh?.invoke()
-            }
-            .setNegativeButton(L.t("Close", "বন্ধ করুন"), null)
-            .show()
+        Log.e(TAG, "pdf share uri failed", e)
+        toast(L.t("Could not open this PDF", "এই পিডিএফটি খোলা যায়নি"))
         return
     }
-    val totalPages = total
-    var page = book.lastPage.coerceIn(0, totalPages - 1)
-    var curBitmap: Bitmap? = null
-    var closed = false
-    val renderLock = Any()
-
-    val pageView = ImageView(this)
-    pageView.adjustViewBounds = true
-    pageView.scaleType = ImageView.ScaleType.FIT_CENTER
-    pageView.isClickable = true
-    val status = tv("", 13f, C.muted)
-    status.gravity = Gravity.CENTER
-    val sv = ScrollView(this)
-    sv.addView(pageView)
-
-    val body = LinearLayout(this)
-    body.orientation = LinearLayout.VERTICAL
-    body.setPadding(dp(16), dp(8), dp(16), dp(8))
-    // Full-screen reader (build 131): the body must be opaque —
-    // a transparent body would show the library tab behind it.
-    body.setBackgroundColor(C.bg)
-    // Top bar: back + title — the reader is full-screen, so it carries
-    // its own chrome instead of a dialog title.
-    val topBar = LinearLayout(this)
-    topBar.orientation = LinearLayout.HORIZONTAL
-    topBar.gravity = Gravity.CENTER_VERTICAL
-    val backBtn = tv("‹", 28f, C.text, 1)
-    backBtn.setPadding(dp(4), dp(2), dp(12), dp(2))
-    val titleTv = tv(book.title, 16f, C.text, 1)
-    titleTv.setSingleLine(true)
-    topBar.addView(backBtn, lp(WRAP, WRAP))
-    topBar.addView(titleTv, lp(0, WRAP, weight = 1f))
-    body.addView(topBar, lp(MATCH, WRAP, b = dp(4)))
-    body.addView(status, lp(MATCH, WRAP, b = dp(4)))
-    body.addView(sv, lp(MATCH, 0, weight = 1f))
-
-    fun updateStatus() {
-        status.text = L.t("Page ", "পৃষ্ঠা ") + L.num((page + 1).toString()) +
-            " / " + L.num(totalPages.toString())
+    val intent = Intent(Intent.ACTION_VIEW).apply {
+        setDataAndType(uri, "application/pdf")
+        addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
     }
-
-    fun render(r: PdfRenderer) {
-        val pg = page
-        status.text = L.t("Loading…", "লোড হচ্ছে…")
-        Thread {
-            var bmp: Bitmap? = null
-            synchronized(renderLock) {
-                if (closed) return@Thread
-                try {
-                    val p = r.openPage(pg)
-                    val w = (resources.displayMetrics.widthPixels * 0.92f * 2f)
-                        .toInt().coerceIn(400, 2800)
-                    val h = (w * p.height.toFloat() / p.width.toFloat())
-                        .toInt().coerceAtLeast(100)
-                    val created = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
-                    p.render(created, null, null, PdfRenderer.Page.RENDER_MODE_FOR_DISPLAY)
-                    p.close()
-                    bmp = created
-                } catch (e: Exception) {
-                    Log.e(TAG, "pdf render failed", e)
-                }
-            }
-            val b = bmp
-            runOnUiThread {
-                if (closed) {
-                    b?.recycle()
-                    return@runOnUiThread
-                }
-                curBitmap?.recycle()
-                curBitmap = b
-                if (b != null) {
-                    pageView.setImageBitmap(b)
-                    updateStatus()
-                    sv.scrollTo(0, 0)
-                } else {
-                    status.text = L.t("Could not open this page", "এই পৃষ্ঠাটি খোলা যায়নি")
-                }
-            }
-        }.start()
+    // Which apps can open it (needs the application/pdf <queries> entry
+    // in the manifest, or package visibility hides every viewer).
+    val viewers = try {
+        packageManager.queryIntentActivities(intent, PackageManager.MATCH_DEFAULT_ONLY)
+    } catch (e: Exception) {
+        null
     }
-
-    fun prevPage() {
-        if (page > 0) {
-            page--
-            PdfBooks.setLastPage(this, book.id, page)
-            renderer?.let { render(it) }
-        }
+    if (viewers.isNullOrEmpty()) {
+        toast(
+            L.t(
+                "No PDF viewer on this phone — install one from Play Store to read PDF books",
+                "ফোনে পিডিএফ পড়ার কোনো অ্যাপ নেই — Play Store থেকে একটি PDF ভিউয়ার ইনস্টল করুন"
+            )
+        )
+        return
     }
-
-    fun nextPage() {
-        if (page < totalPages - 1) {
-            page++
-            PdfBooks.setLastPage(this, book.id, page)
-            renderer?.let { render(it) }
+    // Remember the viewer so the lock never blocks it while reading.
+    try {
+        val viewerPkg = viewers.firstOrNull()?.activityInfo?.packageName
+        if (!viewerPkg.isNullOrEmpty()) {
+            Store.settings(this).edit().putString("pdf_viewer_pkg", viewerPkg).apply()
         }
+    } catch (_: Exception) {
     }
-
-    // Tap zones + swipe: left third = previous, right third = next,
-    // horizontal fling = turn the page. Vertical drags still scroll,
-    // because the ScrollView intercepts them before the tap is recognised.
-    val detector = GestureDetector(this, object : GestureDetector.SimpleOnGestureListener() {
-        override fun onDown(e: MotionEvent): Boolean = true
-
-        override fun onSingleTapUp(e: MotionEvent): Boolean {
-            val w = pageView.width
-            if (w <= 0) return false
-            when {
-                e.x < w / 3f -> prevPage()
-                e.x > w * 2f / 3f -> nextPage()
-            }
-            return true
-        }
-
-        override fun onFling(
-            e1: MotionEvent?,
-            e2: MotionEvent,
-            velocityX: Float,
-            velocityY: Float
-        ): Boolean {
-            val dx = e2.x - (e1?.x ?: e2.x)
-            val dy = e2.y - (e1?.y ?: e2.y)
-            if (kotlin.math.abs(dx) > 80 && kotlin.math.abs(dx) > kotlin.math.abs(dy)) {
-                if (dx < 0) nextPage() else prevPage()
-                return true
-            }
-            return false
-        }
-    })
-    pageView.setOnTouchListener { _, ev -> detector.onTouchEvent(ev) }
-
-    /** Closes the reader: saves the page, frees the renderer, drops the overlay. */
-    fun closeReader() {
-        if (closed) return
-        synchronized(renderLock) {
-            closed = true
-            try {
-                renderer?.close()
-            } catch (_: Exception) {
-            }
-            try {
-                pfd?.close()
-            } catch (_: Exception) {
-            }
-        }
-        curBitmap?.recycle()
-        curBitmap = null
-        PdfBooks.setLastPage(this, book.id, page)
-        hideOverlay(body)
-        pdfLibraryRefresh?.invoke()
+    try {
+        startActivity(intent)
+    } catch (e: Exception) {
+        Log.e(TAG, "pdf viewer launch failed", e)
+        toast(L.t("Could not open the PDF viewer", "পিডিএফ ভিউয়ার খোলা যায়নি"))
     }
-    backBtn.setOnClickListener { closeReader() }
-
-    updateStatus()
-    // Full-screen overlay (build 131) instead of a dialog: back closes it.
-    showOverlay(body)
-    overlayBack = { closeReader() }
-    renderer?.let { render(it) }
 }

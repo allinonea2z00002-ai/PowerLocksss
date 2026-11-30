@@ -652,7 +652,7 @@ class PowerBlockService : AccessibilityService() {
                 // Whitelist mode (build 116): during a lock only whitelisted
                 // apps open. Checked before the blocklist — it is stricter.
                 onWhitelistBlockedApp(e)
-            } else if (abOn && abFull.contains(pkg)) {
+            } else if (abOn && abFull.contains(pkg) && pkg != pdfViewerPkg()) {
                 onFullBlockedApp(e)
             } else if (abOn && (abReels.contains(pkg) || abMsg.contains(pkg))) {
                 // reels and search blocks are independent: an app can have both
@@ -1239,6 +1239,16 @@ class PowerBlockService : AccessibilityService() {
         return dialerPkg
     }
 
+    /** The PDF viewer the user last opened a book with (build 133): reading
+     * happens during a lock, so the viewer is always allowed, like the
+     * dialer — it is the phone's own PDF app, not a blocked app. The
+     * package is remembered when a book is opened (MainActivity). */
+    private fun pdfViewerPkg(): String? {
+        return try {
+            Store.settings(this).getString("pdf_viewer_pkg", "")?.takeIf { it.isNotEmpty() }
+        } catch (e: Exception) { null }
+    }
+
     /** True when the app may run during a lock under Whitelist mode: the
      * whitelist itself, plus PowerLock, the launcher, the dialer and the
      * current keyboard (typing in an allowed app must not count as leaving it).
@@ -1246,7 +1256,8 @@ class PowerBlockService : AccessibilityService() {
      * always allowed — blocking them breaks gestures and the home button.
      * Build 119: any system component with no launcher icon is allowed too
      * (isSystemComponent) — that is the general fix for Vivo's upslide and
-     * hiboard, whose names do not say navigation or launcher. */
+     * hiboard, whose names do not say navigation or launcher.
+     * Build 133: the PDF viewer the user reads books with is allowed too. */
     private fun isWhitelisted(pkg: String): Boolean {
         if (pkg == packageName) return true
         if (wlApps.contains(pkg)) return true
@@ -1256,6 +1267,7 @@ class PowerBlockService : AccessibilityService() {
         if (pkg.contains("upslide") || pkg.contains("hiboard")) return true
         if (isSystemComponent(pkg)) return true
         if (pkg == resolveDialerPkg()) return true
+        if (pkg == pdfViewerPkg()) return true
         if (pkg == currentImePackage()) return true
         return false
     }

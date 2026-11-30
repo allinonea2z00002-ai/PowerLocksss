@@ -72,35 +72,6 @@ class MainActivity : Activity() {
     /** Refreshes the open PDF library tab, if any (set by PdfBooks.buildPdfLibraryScreen). */
     var pdfLibraryRefresh: (() -> Unit)? = null
 
-    /** Full-screen overlay (PDF reader) shown above the tab + bottom nav. */
-    var overlayView: View? = null
-
-    /** Back action for the full-screen overlay, if one is showing. */
-    var overlayBack: (() -> Unit)? = null
-
-    /** Back closes the full-screen overlay first, if one is showing. */
-    override fun onBackPressed() {
-        val back = overlayBack
-        if (overlayView != null && back != null) {
-            back()
-            return
-        }
-        super.onBackPressed()
-    }
-
-    /** Shows a view full-screen over the whole app (tab + bottom nav). */
-    fun showOverlay(v: View) {
-        overlayView = v
-        frame.addView(v, FrameLayout.LayoutParams(MATCH, MATCH))
-    }
-
-    /** Removes a full-screen overlay shown by [showOverlay]. */
-    fun hideOverlay(v: View) {
-        frame.removeView(v)
-        if (overlayView === v) overlayView = null
-        overlayBack = null
-    }
-
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         L.load(this)

@@ -33,6 +33,13 @@
             <action android:name="android.intent.action.VIEW" />
             <data android:scheme="https" />
         </intent>
+        <!-- Build 133: the phone's PDF viewer must be visible to the app,
+             or queryIntentActivities cannot see any app that opens PDFs
+             (Android 11+ package visibility). -->
+        <intent>
+            <action android:name="android.intent.action.VIEW" />
+            <data android:mimeType="application/pdf" />
+        </intent>
     </queries>
 
     <application
