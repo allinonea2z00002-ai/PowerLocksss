@@ -64,6 +64,4 @@ dependencies {
     implementation("androidx.work:work-runtime:2.9.0")
     // FileProvider for sharing the focus-card image (build 55).
     implementation("androidx.core:core-ktx:1.13.1")
-    // In-book text search (build 128): PdfBox-Android extracts page text.
-    implementation("com.tom-roush:pdfbox-android:2.0.27.0")
 }

@@ -157,7 +157,7 @@ class MainActivity : Activity() {
                 if (uri != null) {
                     val copied = PdfBooks.copyFromUri(this, uri)
                     if (copied != null) {
-                        showPdfCategoryDialog(copied)
+                        showPdfFolderDialog(copied)
                     } else {
                         toast(L.t("Could not add this PDF", "এই পিডিএফটি যোগ করা যায়নি"))
                     }
