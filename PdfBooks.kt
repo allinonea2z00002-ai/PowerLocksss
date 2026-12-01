@@ -1,17 +1,33 @@
 package com.powerlock.app
 
+import android.app.Dialog
 import android.content.Context
-import android.content.Intent
-import android.content.pm.PackageManager
+import android.content.res.ColorStateList
+import android.graphics.Bitmap
+import android.graphics.Canvas
 import android.graphics.Color
+import android.graphics.Matrix
+import android.graphics.Paint
+import android.graphics.pdf.PdfRenderer
 import android.net.Uri
+import android.os.Handler
+import android.os.Looper
+import android.os.ParcelFileDescriptor
 import android.provider.OpenableColumns
+import android.text.TextUtils
 import android.util.Log
+import android.view.GestureDetector
 import android.view.Gravity
+import android.view.MotionEvent
+import android.view.ScaleGestureDetector
 import android.view.View
+import android.widget.FrameLayout
 import android.widget.LinearLayout
+import android.widget.ProgressBar
 import android.widget.ScrollView
-import androidx.core.content.FileProvider
+import android.widget.SeekBar
+import android.widget.TextView
+import kotlin.math.abs
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
@@ -20,20 +36,18 @@ import java.io.FileOutputStream
 import java.util.UUID
 
 // =====================================================================
-// PDF BOOK LIBRARY — "আমার বই" (build 133: the reader is the phone's
-// own default PDF viewer — the in-app reader was hard to read, so a tap
-// now opens the book in the system PDF app, exactly like opening any PDF
-// on the phone. The user adds their own PDF books from the phone BEFORE
-// a lock starts, then reads them DURING the lock, whenever they want — no
-// other app needed, no internet needed. Books are copied into the app's
-// private storage (filesDir/books/) and shared with the viewer through a
-// FileProvider. Adding is disabled during a lock: the system file picker
-// would be blocked then anyway, so the button says so instead of failing.
-// The viewer package is remembered, so the lock never blocks it while
-// reading (same always-allowed treatment as the dialer). Folders replace
-// the old grouping: the user creates named folders and chooses where each
-// PDF goes. Build 132's simplified design is kept: one screen, one
-// "PDF যোগ করো" option, folders, and nothing else.
+// PDF BOOK LIBRARY — "আমার বই" (build 134: tapping a book opens the
+// NEW in-app full-screen PDF reader — PdfRenderer only, pinch zoom,
+// themes, bookmarks, silent resume, minutes left, auto page-turn and a
+// focus timer. The build-133 default-viewer opening is gone. The user
+// adds their own PDF books from the phone BEFORE a lock starts, then
+// reads them DURING the lock, whenever they want — no other app needed,
+// no internet needed. Books are copied into the app's private storage
+// (filesDir/books/). Adding is disabled during a lock: the system file
+// picker would be blocked then anyway, so the button says so instead of
+// failing. Folders replace the old grouping: the user creates named
+// folders and chooses where each PDF goes. Build 132's simplified design
+// is kept: one screen, one "PDF যোগ করো" option, folders, and nothing else.
 // =====================================================================
 
 /** One PDF book in the library. */
@@ -452,7 +466,7 @@ private fun MainActivity.buildPdfBookRow(book: PdfBook): View {
     }
     r.addView(del)
     r.pressFeedback()
-    r.setOnClickListener { openPdfExternally(book) }
+    r.setOnClickListener { openPdfReader(book) }
     return r
 }
 
@@ -506,16 +520,13 @@ private fun MainActivity.finishAddBook(pending: PendingPdf, folder: String) {
 }
 
 /**
- * Opens a book in the phone's own default PDF viewer (build 133): the
- * in-app reader was hard to read, so a tap now opens the PDF exactly
- * like opening any PDF on the phone — the system viewer, with its own
- * zoom, search and reading position. No chooser: the default viewer
- * opens directly. The viewer package is remembered so the lock never
- * blocks it while reading (same always-allowed treatment as the dialer).
- * If no app on the phone can open PDFs, a short message says so instead
- * of crashing or silently doing nothing.
+ * Opens a book in the NEW in-app full-screen PDF reader (build 134):
+ * the phone's default viewer is gone — the book now opens inside
+ * PowerLock, full screen, with pinch zoom, themes, bookmarks, resume,
+ * minutes left, auto page-turn and a focus timer. PdfRenderer only,
+ * no new dependencies. A corrupt PDF toasts instead of crashing.
  */
-fun MainActivity.openPdfExternally(book: PdfBook) {
+fun MainActivity.openPdfReader(book: PdfBook) {
     val file = PdfBooks.fileFor(this, book)
     if (!file.exists()) {
         dlg().setTitle(book.title)
@@ -534,45 +545,913 @@ fun MainActivity.openPdfExternally(book: PdfBook) {
             .show()
         return
     }
-    val uri = try {
-        FileProvider.getUriForFile(this, packageName + ".fileprovider", file)
+    try {
+        PdfReader(this, book).show()
     } catch (e: Exception) {
-        Log.e(TAG, "pdf share uri failed", e)
+        Log.e(TAG, "pdf reader failed", e)
         toast(L.t("Could not open this PDF", "এই পিডিএফটি খোলা যায়নি"))
-        return
     }
-    val intent = Intent(Intent.ACTION_VIEW).apply {
-        setDataAndType(uri, "application/pdf")
-        addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+}
+
+/** One page, drawn with a Matrix: fit-width base scale x zoom, centred,
+ * pan offsets clamped. The page number is drawn at the bottom of the
+ * page itself, so it is part of the page, not chrome. */
+private class PdfPageView(ctx: Context) : View(ctx) {
+    var bitmap: Bitmap? = null
+    var zoom = 1f
+    var panX = 0f
+    var panY = 0f
+    var pageNumText = ""
+    var onTapThird: ((Int) -> Unit)? = null
+    var onDoubleTapPage: (() -> Unit)? = null
+    var onFlingPage: ((Boolean) -> Unit)? = null
+    var onZoomChanged: ((Float) -> Unit)? = null
+    var onZoomEnded: (() -> Unit)? = null
+    var onUserInteract: (() -> Unit)? = null
+
+    private val bmpPaint = Paint(Paint.ANTI_ALIAS_FLAG)
+    private val numPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        textAlign = Paint.Align.CENTER
+        color = Color.parseColor("#555555")
+        textSize = ctx.dp(15).toFloat()
     }
-    // Which apps can open it (needs the application/pdf <queries> entry
-    // in the manifest, or package visibility hides every viewer).
-    val viewers = try {
-        packageManager.queryIntentActivities(intent, PackageManager.MATCH_DEFAULT_ONLY)
-    } catch (e: Exception) {
-        null
-    }
-    if (viewers.isNullOrEmpty()) {
-        toast(
-            L.t(
-                "No PDF viewer on this phone — install one from Play Store to read PDF books",
-                "ফোনে পিডিএফ পড়ার কোনো অ্যাপ নেই — Play Store থেকে একটি PDF ভিউয়ার ইনস্টল করুন"
-            )
-        )
-        return
-    }
-    // Remember the viewer so the lock never blocks it while reading.
-    try {
-        val viewerPkg = viewers.firstOrNull()?.activityInfo?.packageName
-        if (!viewerPkg.isNullOrEmpty()) {
-            Store.settings(this).edit().putString("pdf_viewer_pkg", viewerPkg).apply()
+    private val matrix = Matrix()
+
+    private val gesture = GestureDetector(ctx, object : GestureDetector.SimpleOnGestureListener() {
+        override fun onDown(e: MotionEvent): Boolean = true
+        override fun onSingleTapConfirmed(e: MotionEvent): Boolean {
+            val third = when {
+                e.x < width / 3f -> 0
+                e.x > width * 2f / 3f -> 2
+                else -> 1
+            }
+            onUserInteract?.invoke()
+            onTapThird?.invoke(third)
+            return true
         }
-    } catch (_: Exception) {
+
+        override fun onDoubleTap(e: MotionEvent): Boolean {
+            onUserInteract?.invoke()
+            onDoubleTapPage?.invoke()
+            return true
+        }
+
+        override fun onScroll(e1: MotionEvent?, e2: MotionEvent, dx: Float, dy: Float): Boolean {
+            if (zoom > 1.01f) {
+                panX -= dx
+                panY -= dy
+                clampPan()
+                invalidate()
+                onUserInteract?.invoke()
+                return true
+            }
+            return false
+        }
+
+        override fun onFling(e1: MotionEvent?, e2: MotionEvent, vx: Float, vy: Float): Boolean {
+            if (zoom <= 1.01f && abs(vx) > abs(vy) && abs(vx) > 400f) {
+                onUserInteract?.invoke()
+                onFlingPage?.invoke(vx < 0)
+                return true
+            }
+            return false
+        }
+    })
+
+    private val scaler = ScaleGestureDetector(ctx, object : ScaleGestureDetector.SimpleOnScaleGestureListener() {
+        override fun onScale(det: ScaleGestureDetector): Boolean {
+            zoom = (zoom * det.scaleFactor).coerceIn(1f, 3f)
+            clampPan()
+            onZoomChanged?.invoke(zoom)
+            onUserInteract?.invoke()
+            invalidate()
+            return true
+        }
+
+        override fun onScaleEnd(det: ScaleGestureDetector) {
+            onZoomEnded?.invoke()
+        }
+    })
+
+    init {
+        isClickable = true
     }
-    try {
-        startActivity(intent)
-    } catch (e: Exception) {
-        Log.e(TAG, "pdf viewer launch failed", e)
-        toast(L.t("Could not open the PDF viewer", "পিডিএফ ভিউয়ার খোলা যায়নি"))
+
+    fun contentW(): Float = width * zoom
+
+    fun contentH(): Float {
+        val b = bitmap ?: return height.toFloat()
+        return width * zoom * b.height / b.width
+    }
+
+    private fun offsetX(): Float = (width - contentW()) / 2f + panX
+
+    private fun offsetY(): Float = (height - contentH()) / 2f + panY
+
+    fun clampPan() {
+        panX = if (contentW() <= width) 0f
+        else panX.coerceIn(-(contentW() - width) / 2f, (contentW() - width) / 2f)
+        panY = if (contentH() <= height) 0f
+        else panY.coerceIn(-(contentH() - height) / 2f, (contentH() - height) / 2f)
+    }
+
+    fun setPageBitmap(b: Bitmap?, zoomV: Float, resetPan: Boolean) {
+        bitmap = b
+        zoom = zoomV.coerceIn(1f, 3f)
+        if (resetPan) {
+            panX = 0f
+            panY = 0f
+        }
+        clampPan()
+        invalidate()
+    }
+
+    fun setZoom(z: Float) {
+        zoom = z.coerceIn(1f, 3f)
+        clampPan()
+        invalidate()
+    }
+
+    override fun onTouchEvent(ev: MotionEvent): Boolean {
+        scaler.onTouchEvent(ev)
+        gesture.onTouchEvent(ev)
+        return true
+    }
+
+    override fun onDraw(canvas: Canvas) {
+        val b = bitmap
+        if (b != null && !b.isRecycled) {
+            val s = width.toFloat() / b.width * zoom
+            matrix.reset()
+            matrix.setScale(s, s)
+            matrix.postTranslate(offsetX(), offsetY())
+            canvas.drawBitmap(b, matrix, bmpPaint)
+            if (pageNumText.isNotEmpty()) {
+                canvas.drawText(
+                    pageNumText, width / 2f,
+                    offsetY() + contentH() - context.dp(14).toFloat(), numPaint
+                )
+            }
+        }
+    }
+}
+
+/** The full-screen reader session: rendering, chrome, themes, zoom,
+ * brightness, bookmarks, resume, auto-turn and the focus timer. */
+private class PdfReader(private val act: MainActivity, private val book: PdfBook) {
+    private val uiHandler = Handler(Looper.getMainLooper())
+    private val screenW = act.resources.displayMetrics.widthPixels
+    private val prefs = Store.settings(act)
+
+    private var pfd: ParcelFileDescriptor? = null
+    private var renderer: PdfRenderer? = null
+    private var pageCount = 0
+    private var pageIndex = 0
+    private var closed = false
+
+    private var zoomPct = prefs.getInt("pdf_zoom_v1", 100).coerceIn(100, 300)
+    private var bright = prefs.getInt("pdf_bright_v1", 0).coerceIn(0, 70)
+    private var theme = prefs.getString("pdf_theme", "white") ?: "white"
+    private var autoTurnSec = prefs.getInt("pdf_autoturn_v1", 0)
+    private var focusMin = 0
+    private var focusLeftSec = 0
+
+    private val lastPage = loadIntMap("pdf_lastpage_v1")
+    private val bookmarks = loadBookmarks()
+
+    private val cache = HashMap<Int, Bitmap>()
+    private val renderLock = Any()
+    private var generation = 0
+
+    private lateinit var dialog: Dialog
+    private lateinit var root: FrameLayout
+    private lateinit var pageView: PdfPageView
+    private lateinit var tintOverlay: View
+    private lateinit var nightOverlay: View
+    private lateinit var brightOverlay: View
+    private lateinit var topBar: LinearLayout
+    private lateinit var bottomBar: LinearLayout
+    private lateinit var sheet: LinearLayout
+    private lateinit var titleTv: TextView
+    private lateinit var focusTv: TextView
+    private lateinit var bookmarkTv: TextView
+    private lateinit var zoomTopTv: TextView
+    private lateinit var pageLabel: TextView
+    private lateinit var remainTv: TextView
+    private lateinit var progressBar: ProgressBar
+    private lateinit var zoomSeek: SeekBar
+    private lateinit var zoomSheetTv: TextView
+    private lateinit var brightSeek: SeekBar
+    private lateinit var brightTv: TextView
+    private val themeChips = ArrayList<TextView>()
+    private val autoChips = ArrayList<TextView>()
+    private val focusChips = ArrayList<TextView>()
+
+    private var barsVisible = true
+    private var sheetOpen = false
+
+    // ---------- prefs: per-book JSON maps ----------
+
+    private fun loadIntMap(key: String): MutableMap<String, Int> {
+        val m = HashMap<String, Int>()
+        try {
+            val o = JSONObject(prefs.getString(key, "{}") ?: "{}")
+            val keys = o.keys()
+            while (keys.hasNext()) {
+                val k = keys.next()
+                m[k] = o.optInt(k)
+            }
+        } catch (_: Exception) {
+        }
+        return m
+    }
+
+    private fun saveIntMap(key: String, m: Map<String, Int>) {
+        try {
+            val o = JSONObject()
+            for ((k, v) in m) o.put(k, v)
+            prefs.edit().putString(key, o.toString()).apply()
+        } catch (_: Exception) {
+        }
+    }
+
+    private fun loadBookmarks(): MutableMap<String, MutableSet<Int>> {
+        val m = HashMap<String, MutableSet<Int>>()
+        try {
+            val o = JSONObject(prefs.getString("pdf_bookmarks_v1", "{}") ?: "{}")
+            val keys = o.keys()
+            while (keys.hasNext()) {
+                val k = keys.next()
+                val set = HashSet<Int>()
+                val arr = o.optJSONArray(k) ?: continue
+                for (i in 0 until arr.length()) set.add(arr.optInt(i))
+                m[k] = set
+            }
+        } catch (_: Exception) {
+        }
+        return m
+    }
+
+    private fun saveBookmarks() {
+        try {
+            val o = JSONObject()
+            for ((k, set) in bookmarks) {
+                val arr = JSONArray()
+                for (p in set) arr.put(p)
+                o.put(k, arr)
+            }
+            prefs.edit().putString("pdf_bookmarks_v1", o.toString()).apply()
+        } catch (_: Exception) {
+        }
+    }
+
+    // ---------- rendering (PdfRenderer only, background thread) ----------
+
+    private fun cachePut(i: Int, b: Bitmap) {
+        val old = cache.put(i, b)
+        if (old != null && old !== b) {
+            try {
+                old.recycle()
+            } catch (_: Exception) {
+            }
+        }
+        val keep = setOf(pageIndex - 1, pageIndex, pageIndex + 1)
+        val it = cache.entries.iterator()
+        while (it.hasNext()) {
+            val e = it.next()
+            if (e.key !in keep) {
+                try {
+                    e.value.recycle()
+                } catch (_: Exception) {
+                }
+                it.remove()
+            }
+        }
+    }
+
+    private fun renderBitmap(i: Int): Bitmap? {
+        synchronized(renderLock) {
+            if (closed) return null
+            return try {
+                val r = renderer ?: return null
+                val page = r.openPage(i)
+                try {
+                    val w = (screenW * 2 * zoomPct / 100).coerceIn(1, 3000)
+                    val h = (w * page.height / page.width).coerceAtLeast(1)
+                    val bmp = Bitmap.createBitmap(w, h, Bitmap.Config.RGB_565)
+                    page.render(bmp, null, null, PdfRenderer.Page.RENDER_MODE_FOR_DISPLAY)
+                    bmp
+                } finally {
+                    try {
+                        page.close()
+                    } catch (_: Exception) {
+                    }
+                }
+            } catch (e: Exception) {
+                Log.e(TAG, "pdf render failed", e)
+                null
+            }
+        }
+    }
+
+    private fun renderPage(i: Int, force: Boolean, resetPan: Boolean) {
+        if (i !in 0 until pageCount) return
+        val cached = if (!force) cache[i] else null
+        if (cached != null && !cached.isRecycled) {
+            pageView.setPageBitmap(cached, zoomPct / 100f, resetPan)
+            prefetchNeighbours()
+            return
+        }
+        generation++
+        val gen = generation
+        Thread {
+            val bmp = renderBitmap(i) ?: return@Thread
+            uiHandler.post {
+                if (closed || gen != generation) {
+                    try {
+                        bmp.recycle()
+                    } catch (_: Exception) {
+                    }
+                    return@post
+                }
+                cachePut(i, bmp)
+                if (i == pageIndex) pageView.setPageBitmap(bmp, zoomPct / 100f, resetPan)
+                prefetchNeighbours()
+            }
+        }.start()
+    }
+
+    private fun prefetchNeighbours() {
+        for (n in listOf(pageIndex - 1, pageIndex + 1)) {
+            if (n !in 0 until pageCount || cache.containsKey(n)) continue
+            Thread {
+                val bmp = renderBitmap(n) ?: return@Thread
+                uiHandler.post {
+                    if (closed) {
+                        try {
+                            bmp.recycle()
+                        } catch (_: Exception) {
+                        }
+                    } else {
+                        cachePut(n, bmp)
+                    }
+                }
+            }.start()
+        }
+    }
+
+    // ---------- chrome ----------
+
+    private fun updateChrome() {
+        pageView.pageNumText = L.num((pageIndex + 1).toString())
+        pageLabel.text = L.t("Page", "পৃষ্ঠা") + " " +
+            L.num((pageIndex + 1).toString()) + " / " + L.num(pageCount.toString())
+        progressBar.max = (pageCount - 1).coerceAtLeast(1)
+        progressBar.progress = pageIndex
+        val left = pageCount - 1 - pageIndex
+        remainTv.text = if (left <= 0) L.t("Last page", "শেষ পৃষ্ঠা")
+        else L.t("About ", "আরও ") + L.num(left.toString()) +
+            L.t(" min left", " মিনিট বাকি")
+        val marked = bookmarks[book.id]?.contains(pageIndex) == true
+        bookmarkTv.text = if (marked) "★" else "☆"
+        bookmarkTv.setTextColor(if (marked) C.primary else Color.WHITE)
+        pageView.invalidate()
+    }
+
+    private fun updateZoomLabels() {
+        zoomTopTv.text = L.num(zoomPct.toString()) + "%"
+        zoomSheetTv.text = L.num(zoomPct.toString()) + "%"
+        if (zoomSeek.progress != zoomPct - 100) zoomSeek.progress = zoomPct - 100
+    }
+
+    private fun goToPage(i: Int, manual: Boolean = true) {
+        if (pageCount <= 0) return
+        pageIndex = i.coerceIn(0, pageCount - 1)
+        lastPage[book.id] = pageIndex
+        saveIntMap("pdf_lastpage_v1", lastPage)
+        updateChrome()
+        renderPage(pageIndex, force = false, resetPan = true)
+        if (manual) {
+            scheduleAutoTurn()
+            scheduleHide()
+        }
+    }
+
+    // ---------- bars auto-hide ----------
+
+    private val hideRunnable = Runnable {
+        if (!sheetOpen) {
+            topBar.visibility = View.GONE
+            bottomBar.visibility = View.GONE
+            barsVisible = false
+        }
+    }
+
+    private fun scheduleHide() {
+        uiHandler.removeCallbacks(hideRunnable)
+        if (!sheetOpen) uiHandler.postDelayed(hideRunnable, 4000)
+    }
+
+    private fun showBars() {
+        topBar.visibility = View.VISIBLE
+        bottomBar.visibility = View.VISIBLE
+        barsVisible = true
+        scheduleHide()
+    }
+
+    private fun toggleBars() {
+        if (barsVisible) {
+            uiHandler.removeCallbacks(hideRunnable)
+            topBar.visibility = View.GONE
+            bottomBar.visibility = View.GONE
+            barsVisible = false
+        } else {
+            showBars()
+        }
+    }
+
+    private fun setSheetOpen(open: Boolean) {
+        sheetOpen = open
+        sheet.visibility = if (open) View.VISIBLE else View.GONE
+        if (open) {
+            uiHandler.removeCallbacks(hideRunnable)
+            topBar.visibility = View.VISIBLE
+            bottomBar.visibility = View.VISIBLE
+            barsVisible = true
+        } else {
+            scheduleHide()
+        }
+    }
+
+    // ---------- auto page-turn ----------
+
+    private val autoRunnable = Runnable {
+        if (pageIndex < pageCount - 1) {
+            goToPage(pageIndex + 1, manual = false)
+            scheduleAutoTurn()
+        }
+    }
+
+    private fun scheduleAutoTurn() {
+        uiHandler.removeCallbacks(autoRunnable)
+        if (autoTurnSec > 0 && pageIndex < pageCount - 1) {
+            uiHandler.postDelayed(autoRunnable, autoTurnSec * 1000L)
+        }
+    }
+
+    // ---------- focus timer (reminder only — locks nothing) ----------
+
+    private val focusRunnable = object : Runnable {
+        override fun run() {
+            if (focusLeftSec <= 0) return
+            focusLeftSec--
+            if (focusLeftSec <= 0) {
+                stopFocus()
+                try {
+                    act.dlg().setTitle(L.t("Focus timer", "ফোকাস টাইমার"))
+                        .setMessage(L.t("Time's up! Take a short break.", "সময় শেষ! একটু বিরতি নাও"))
+                        .setPositiveButton(L.t("OK", "ঠিক আছে"), null)
+                        .show()
+                } catch (_: Exception) {
+                }
+            } else {
+                updateFocusLabel()
+                uiHandler.postDelayed(this, 1000)
+            }
+        }
+    }
+
+    private fun updateFocusLabel() {
+        val m = focusLeftSec / 60
+        val s = focusLeftSec % 60
+        focusTv.text = L.t("Focus ", "ফোকাস ") +
+            L.num(String.format("%02d:%02d", m, s))
+    }
+
+    private fun startFocus(min: Int) {
+        focusMin = min
+        uiHandler.removeCallbacks(focusRunnable)
+        if (min <= 0) {
+            focusLeftSec = 0
+            focusTv.visibility = View.GONE
+            return
+        }
+        focusLeftSec = min * 60
+        focusTv.visibility = View.VISIBLE
+        updateFocusLabel()
+        uiHandler.postDelayed(focusRunnable, 1000)
+    }
+
+    private fun stopFocus() {
+        uiHandler.removeCallbacks(focusRunnable)
+        focusLeftSec = 0
+        focusTv.visibility = View.GONE
+    }
+
+    // ---------- theme / zoom / brightness ----------
+
+    private fun applyTheme() {
+        root.setBackgroundColor(
+            when (theme) {
+                "sepia" -> Color.parseColor("#F5EEDD")
+                "night" -> Color.parseColor("#0B0B0B")
+                else -> Color.WHITE
+            }
+        )
+        tintOverlay.visibility = if (theme == "sepia") View.VISIBLE else View.GONE
+        nightOverlay.visibility = if (theme == "night") View.VISIBLE else View.GONE
+        val names = listOf("white", "sepia", "night")
+        for ((idx, v) in themeChips.withIndex()) act.styleChip(v, names[idx] == theme)
+    }
+
+    private fun applyBrightness() {
+        brightOverlay.alpha = bright / 100f
+        brightTv.text = L.num(bright.toString()) + "%"
+        if (brightSeek.progress != bright) brightSeek.progress = bright
+    }
+
+    private fun applyZoom(pct: Int, rerender: Boolean) {
+        zoomPct = pct.coerceIn(100, 300)
+        pageView.setZoom(zoomPct / 100f)
+        updateZoomLabels()
+        if (rerender) renderPage(pageIndex, force = true, resetPan = false)
+    }
+
+    private fun persistZoom() {
+        try {
+            prefs.edit().putInt("pdf_zoom_v1", zoomPct).apply()
+        } catch (_: Exception) {
+        }
+    }
+
+    private fun toggleBookmark() {
+        val set = bookmarks.getOrPut(book.id) { HashSet() }
+        if (set.contains(pageIndex)) {
+            set.remove(pageIndex)
+            saveBookmarks()
+            updateChrome()
+            act.toast(L.t("Bookmark removed", "বুকমার্ক সরানো হয়েছে"))
+        } else {
+            set.add(pageIndex)
+            saveBookmarks()
+            updateChrome()
+            act.toast(L.t("Bookmarked", "বুকমার্ক হয়েছে"))
+        }
+    }
+
+    private fun restyleChips(list: List<TextView>, sel: Int) {
+        for ((i, v) in list.withIndex()) act.styleChip(v, i == sel)
+    }
+
+    // ---------- UI ----------
+
+    private fun barBg(): Int = Color.argb(205, 10, 18, 14)
+
+    private fun buildUi() {
+        dialog = Dialog(act, android.R.style.Theme_Black_NoTitleBar_Fullscreen)
+        dialog.setCanceledOnTouchOutside(false)
+        root = FrameLayout(act)
+        root.setBackgroundColor(Color.WHITE)
+
+        pageView = PdfPageView(act)
+        root.addView(pageView, FrameLayout.LayoutParams(MATCH, MATCH))
+        pageView.onTapThird = { third ->
+            when (third) {
+                0 -> goToPage(pageIndex - 1)
+                2 -> goToPage(pageIndex + 1)
+            }
+        }
+        pageView.onDoubleTapPage = { toggleBars() }
+        pageView.onFlingPage = { next -> goToPage(if (next) pageIndex + 1 else pageIndex - 1) }
+        pageView.onZoomChanged = { z ->
+            zoomPct = (z * 100).toInt().coerceIn(100, 300)
+            updateZoomLabels()
+        }
+        pageView.onZoomEnded = {
+            persistZoom()
+            renderPage(pageIndex, force = true, resetPan = false)
+        }
+        pageView.onUserInteract = { scheduleHide() }
+
+        // Theme tint (sepia) and night dim sit above the page, below the bars.
+        tintOverlay = View(act)
+        tintOverlay.setBackgroundColor(Color.argb(28, 190, 150, 80))
+        tintOverlay.isClickable = false
+        tintOverlay.visibility = View.GONE
+        root.addView(tintOverlay, FrameLayout.LayoutParams(MATCH, MATCH))
+        nightOverlay = View(act)
+        nightOverlay.setBackgroundColor(Color.BLACK)
+        nightOverlay.alpha = 0.45f
+        nightOverlay.isClickable = false
+        nightOverlay.visibility = View.GONE
+        root.addView(nightOverlay, FrameLayout.LayoutParams(MATCH, MATCH))
+        // Brightness dim (separate overlay, page only).
+        brightOverlay = View(act)
+        brightOverlay.setBackgroundColor(Color.BLACK)
+        brightOverlay.alpha = bright / 100f
+        brightOverlay.isClickable = false
+        root.addView(brightOverlay, FrameLayout.LayoutParams(MATCH, MATCH))
+
+        // ----- top bar -----
+        topBar = LinearLayout(act)
+        topBar.orientation = LinearLayout.HORIZONTAL
+        topBar.gravity = Gravity.CENTER_VERTICAL
+        topBar.background = rounded(barBg(), act.dp(16).toFloat())
+        topBar.setPadding(act.dp(12), act.dp(8), act.dp(12), act.dp(8))
+        titleTv = act.tv(book.title, 15f, Color.WHITE, 1)
+        titleTv.ellipsize = TextUtils.TruncateAt.END
+        titleTv.maxLines = 1
+        topBar.addView(titleTv, lp(0, WRAP, weight = 1f))
+        focusTv = act.tv("", 13f, C.mint, 1)
+        focusTv.visibility = View.GONE
+        topBar.addView(focusTv, lp(WRAP, WRAP, r = act.dp(8)))
+        bookmarkTv = act.tv("☆", 20f, Color.WHITE)
+        bookmarkTv.setPadding(act.dp(6), act.dp(2), act.dp(6), act.dp(2))
+        bookmarkTv.setOnClickListener { toggleBookmark(); scheduleHide() }
+        topBar.addView(bookmarkTv, lp(WRAP, WRAP))
+        val zoomMinus = act.tv("−", 18f, Color.WHITE, 1)
+        zoomMinus.setPadding(act.dp(8), act.dp(2), act.dp(8), act.dp(2))
+        zoomMinus.setOnClickListener { applyZoom(zoomPct - 10, rerender = true); persistZoom(); scheduleHide() }
+        topBar.addView(zoomMinus, lp(WRAP, WRAP))
+        zoomTopTv = act.tv(L.num(zoomPct.toString()) + "%", 13f, Color.WHITE, 1)
+        zoomTopTv.setPadding(act.dp(2), act.dp(2), act.dp(2), act.dp(2))
+        topBar.addView(zoomTopTv, lp(WRAP, WRAP))
+        val zoomPlus = act.tv("+", 18f, Color.WHITE, 1)
+        zoomPlus.setPadding(act.dp(8), act.dp(2), act.dp(8), act.dp(2))
+        zoomPlus.setOnClickListener { applyZoom(zoomPct + 10, rerender = true); persistZoom(); scheduleHide() }
+        topBar.addView(zoomPlus, lp(WRAP, WRAP))
+        val gear = IconView(act, Ic.GEAR, Color.WHITE)
+        gear.setPadding(act.dp(4), act.dp(4), act.dp(4), act.dp(4))
+        gear.setOnClickListener { setSheetOpen(!sheetOpen) }
+        topBar.addView(gear, lp(act.dp(28), act.dp(28), l = act.dp(4)))
+        val topParams = FrameLayout.LayoutParams(MATCH, WRAP, Gravity.TOP)
+        topParams.setMargins(act.dp(16), act.dp(12), act.dp(16), 0)
+        root.addView(topBar, topParams)
+
+        // ----- bottom bar -----
+        bottomBar = LinearLayout(act)
+        bottomBar.orientation = LinearLayout.VERTICAL
+        bottomBar.background = rounded(barBg(), act.dp(16).toFloat())
+        bottomBar.setPadding(act.dp(14), act.dp(10), act.dp(14), act.dp(10))
+        progressBar = ProgressBar(act, null, android.R.attr.progressBarStyleHorizontal)
+        progressBar.max = (pageCount - 1).coerceAtLeast(1)
+        progressBar.progress = pageIndex
+        progressBar.progressTintList = ColorStateList.valueOf(C.primary)
+        progressBar.progressBackgroundTintList = ColorStateList.valueOf(Color.parseColor("#3A4A42"))
+        bottomBar.addView(progressBar, LinearLayout.LayoutParams(MATCH, act.dp(6)))
+        val navRow = LinearLayout(act)
+        navRow.orientation = LinearLayout.HORIZONTAL
+        navRow.gravity = Gravity.CENTER_VERTICAL
+        val prevTv = act.tv("‹ " + L.t("Prev", "আগের"), 14f, C.mint, 1)
+        prevTv.setPadding(act.dp(4), act.dp(8), act.dp(4), act.dp(8))
+        prevTv.setOnClickListener { goToPage(pageIndex - 1) }
+        navRow.addView(prevTv, lp(WRAP, WRAP))
+        pageLabel = act.tv("", 14f, Color.WHITE, 1)
+        pageLabel.gravity = Gravity.CENTER
+        navRow.addView(pageLabel, lp(0, WRAP, weight = 1f))
+        val nextTv = act.tv(L.t("Next", "পরের") + " ›", 14f, C.mint, 1)
+        nextTv.setPadding(act.dp(4), act.dp(8), act.dp(4), act.dp(8))
+        nextTv.setOnClickListener { goToPage(pageIndex + 1) }
+        navRow.addView(nextTv, lp(WRAP, WRAP))
+        bottomBar.addView(navRow, lp(MATCH, WRAP, t = act.dp(4)))
+        remainTv = act.tv("", 12f, Color.parseColor("#A8C4B4"))
+        remainTv.gravity = Gravity.CENTER
+        bottomBar.addView(remainTv, lp(MATCH, WRAP, t = act.dp(2)))
+        val bottomParams = FrameLayout.LayoutParams(MATCH, WRAP, Gravity.BOTTOM)
+        bottomParams.setMargins(act.dp(16), 0, act.dp(16), act.dp(12))
+        root.addView(bottomBar, bottomParams)
+
+        buildSheet()
+        val sheetParams = FrameLayout.LayoutParams(MATCH, WRAP, Gravity.BOTTOM)
+        sheetParams.setMargins(act.dp(12), 0, act.dp(12), act.dp(12))
+        root.addView(sheet, sheetParams)
+
+        dialog.setContentView(root)
+        dialog.setOnDismissListener { cleanup() }
+    }
+
+    private fun buildSheet() {
+        sheet = LinearLayout(act)
+        sheet.orientation = LinearLayout.VERTICAL
+        sheet.background = rounded(C.card, act.dp(20).toFloat())
+        sheet.setPadding(act.dp(16), act.dp(16), act.dp(16), act.dp(16))
+        sheet.visibility = View.GONE
+
+        sheet.addView(act.tv(L.t("Theme", "থিম"), 13f, C.muted), lp(WRAP, WRAP))
+        val themeRow = LinearLayout(act)
+        themeRow.orientation = LinearLayout.HORIZONTAL
+        val themeNames = listOf("white", "sepia", "night")
+        val themeLabels = listOf(L.t("White", "সাদা"), L.t("Sepia", "সেপিয়া"), L.t("Night", "রাত"))
+        for ((i, label) in themeLabels.withIndex()) {
+            val ch = act.chip(label, themeNames[i] == theme)
+            ch.setOnClickListener {
+                theme = themeNames[i]
+                try {
+                    prefs.edit().putString("pdf_theme", theme).apply()
+                } catch (_: Exception) {
+                }
+                applyTheme()
+                scheduleHide()
+            }
+            themeChips.add(ch)
+            themeRow.addView(ch, lp(0, WRAP, r = if (i < 2) act.dp(8) else 0, t = act.dp(8), weight = 1f))
+        }
+        sheet.addView(themeRow, lp(MATCH, WRAP))
+
+        // Zoom: − / SeekBar / + with % label.
+        val zoomHead = LinearLayout(act)
+        zoomHead.orientation = LinearLayout.HORIZONTAL
+        zoomHead.gravity = Gravity.CENTER_VERTICAL
+        zoomHead.addView(act.tv(L.t("Zoom", "জুম"), 13f, C.muted), lp(0, WRAP, weight = 1f))
+        zoomSheetTv = act.tv(L.num(zoomPct.toString()) + "%", 14f, C.primary, 1)
+        zoomHead.addView(zoomSheetTv, lp(WRAP, WRAP))
+        sheet.addView(zoomHead, lp(MATCH, WRAP, t = act.dp(14)))
+        val zoomRow = LinearLayout(act)
+        zoomRow.orientation = LinearLayout.HORIZONTAL
+        zoomRow.gravity = Gravity.CENTER_VERTICAL
+        val zMinus = act.tv("−", 20f, C.mint, 1)
+        zMinus.setPadding(act.dp(8), act.dp(2), act.dp(8), act.dp(2))
+        zMinus.setOnClickListener { applyZoom(zoomPct - 10, rerender = true); persistZoom() }
+        zoomRow.addView(zMinus, lp(WRAP, WRAP))
+        zoomSeek = SeekBar(act)
+        zoomSeek.max = 200
+        zoomSeek.progress = zoomPct - 100
+        zoomSeek.progressTintList = ColorStateList.valueOf(C.primary)
+        zoomSeek.progressBackgroundTintList = ColorStateList.valueOf(C.card2)
+        zoomSeek.thumbTintList = ColorStateList.valueOf(C.mint)
+        zoomSeek.setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
+            override fun onProgressChanged(s: SeekBar?, p: Int, fromUser: Boolean) {
+                if (!fromUser) return
+                zoomPct = 100 + p
+                pageView.setZoom(zoomPct / 100f)
+                updateZoomLabels()
+            }
+
+            override fun onStartTrackingTouch(s: SeekBar?) {}
+            override fun onStopTrackingTouch(s: SeekBar?) {
+                persistZoom()
+                renderPage(pageIndex, force = true, resetPan = false)
+            }
+        })
+        zoomRow.addView(zoomSeek, lp(0, WRAP, weight = 1f))
+        val zPlus = act.tv("+", 20f, C.mint, 1)
+        zPlus.setPadding(act.dp(8), act.dp(2), act.dp(8), act.dp(2))
+        zPlus.setOnClickListener { applyZoom(zoomPct + 10, rerender = true); persistZoom() }
+        zoomRow.addView(zPlus, lp(WRAP, WRAP))
+        sheet.addView(zoomRow, lp(MATCH, WRAP))
+
+        // Brightness: SeekBar with % label.
+        val brightHead = LinearLayout(act)
+        brightHead.orientation = LinearLayout.HORIZONTAL
+        brightHead.gravity = Gravity.CENTER_VERTICAL
+        brightHead.addView(act.tv(L.t("Brightness", "উজ্জ্বলতা"), 13f, C.muted), lp(0, WRAP, weight = 1f))
+        brightTv = act.tv(L.num(bright.toString()) + "%", 14f, C.primary, 1)
+        brightHead.addView(brightTv, lp(WRAP, WRAP))
+        sheet.addView(brightHead, lp(MATCH, WRAP, t = act.dp(12)))
+        brightSeek = SeekBar(act)
+        brightSeek.max = 70
+        brightSeek.progress = bright
+        brightSeek.progressTintList = ColorStateList.valueOf(C.primary)
+        brightSeek.progressBackgroundTintList = ColorStateList.valueOf(C.card2)
+        brightSeek.thumbTintList = ColorStateList.valueOf(C.mint)
+        brightSeek.setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
+            override fun onProgressChanged(s: SeekBar?, p: Int, fromUser: Boolean) {
+                bright = p
+                applyBrightness()
+            }
+
+            override fun onStartTrackingTouch(s: SeekBar?) {}
+            override fun onStopTrackingTouch(s: SeekBar?) {
+                try {
+                    prefs.edit().putInt("pdf_bright_v1", bright).apply()
+                } catch (_: Exception) {
+                }
+            }
+        })
+        sheet.addView(brightSeek, lp(MATCH, WRAP))
+
+        // Auto page-turn: Off / 15 / 30 / 60 seconds.
+        sheet.addView(act.tv(L.t("Auto page-turn", "অটো পৃষ্ঠা বদল"), 13f, C.muted), lp(WRAP, WRAP, t = act.dp(14)))
+        val autoRow = LinearLayout(act)
+        autoRow.orientation = LinearLayout.HORIZONTAL
+        val autoValues = intArrayOf(0, 15, 30, 60)
+        val autoLabels = listOf(
+            L.t("Off", "বন্ধ"),
+            L.num("15") + L.t(" sec", " সে."),
+            L.num("30") + L.t(" sec", " সে."),
+            L.num("60") + L.t(" sec", " সে.")
+        )
+        for ((i, label) in autoLabels.withIndex()) {
+            val ch = act.chip(label, autoValues[i] == autoTurnSec)
+            ch.setOnClickListener {
+                autoTurnSec = autoValues[i]
+                try {
+                    prefs.edit().putInt("pdf_autoturn_v1", autoTurnSec).apply()
+                } catch (_: Exception) {
+                }
+                restyleChips(autoChips, i)
+                scheduleAutoTurn()
+            }
+            autoChips.add(ch)
+            autoRow.addView(ch, lp(0, WRAP, r = if (i < 3) act.dp(6) else 0, t = act.dp(8), weight = 1f))
+        }
+        sheet.addView(autoRow, lp(MATCH, WRAP))
+
+        // Focus timer: Off / 10 / 20 / 30 minutes (this session only).
+        sheet.addView(act.tv(L.t("Focus timer", "ফোকাস টাইমার"), 13f, C.muted), lp(WRAP, WRAP, t = act.dp(14)))
+        val focusRow = LinearLayout(act)
+        focusRow.orientation = LinearLayout.HORIZONTAL
+        val focusValues = intArrayOf(0, 10, 20, 30)
+        val focusLabels = listOf(
+            L.t("Off", "বন্ধ"),
+            L.num("10") + L.t(" min", " মিনিট"),
+            L.num("20") + L.t(" min", " মিনিট"),
+            L.num("30") + L.t(" min", " মিনিট")
+        )
+        for ((i, label) in focusLabels.withIndex()) {
+            val ch = act.chip(label, focusValues[i] == focusMin)
+            ch.setOnClickListener {
+                restyleChips(focusChips, i)
+                startFocus(focusValues[i])
+            }
+            focusChips.add(ch)
+            focusRow.addView(ch, lp(0, WRAP, r = if (i < 3) act.dp(6) else 0, t = act.dp(8), weight = 1f))
+        }
+        sheet.addView(focusRow, lp(MATCH, WRAP))
+    }
+
+    fun show() {
+        val file = PdfBooks.fileFor(act, book)
+        try {
+            pfd = ParcelFileDescriptor.open(file, ParcelFileDescriptor.MODE_READ_ONLY)
+            renderer = PdfRenderer(pfd!!)
+        } catch (e: Exception) {
+            Log.e(TAG, "pdf open failed", e)
+            cleanup()
+            act.toast(L.t("Could not open this PDF", "এই পিডিএফটি খোলা যায়নি"))
+            return
+        }
+        pageCount = try {
+            renderer?.pageCount ?: 0
+        } catch (_: Exception) {
+            0
+        }
+        if (pageCount <= 0) {
+            cleanup()
+            act.toast(L.t("Could not open this PDF", "এই পিডিএফটি খোলা যায়নি"))
+            return
+        }
+        pageIndex = (lastPage[book.id] ?: 0).coerceIn(0, pageCount - 1)
+        buildUi()
+        pageView.setZoom(zoomPct / 100f)
+        applyTheme()
+        applyBrightness()
+        updateZoomLabels()
+        updateChrome()
+        dialog.show()
+        try {
+            dialog.window?.setLayout(MATCH, MATCH)
+        } catch (_: Exception) {
+        }
+        renderPage(pageIndex, force = false, resetPan = true)
+        scheduleAutoTurn()
+        scheduleHide()
+    }
+
+    private fun cleanup() {
+        closed = true
+        try {
+            uiHandler.removeCallbacksAndMessages(null)
+        } catch (_: Exception) {
+        }
+        // Save the last-read page on dismiss.
+        try {
+            lastPage[book.id] = pageIndex
+            saveIntMap("pdf_lastpage_v1", lastPage)
+        } catch (_: Exception) {
+        }
+        synchronized(renderLock) {
+            try {
+                renderer?.close()
+            } catch (_: Exception) {
+            }
+            renderer = null
+            try {
+                pfd?.close()
+            } catch (_: Exception) {
+            }
+            pfd = null
+        }
+        for ((_, b) in cache) {
+            try {
+                b.recycle()
+            } catch (_: Exception) {
+            }
+        }
+        cache.clear()
+        try {
+            pageView.bitmap = null
+        } catch (_: Exception) {
+        }
     }
 }
