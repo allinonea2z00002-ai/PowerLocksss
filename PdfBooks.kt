@@ -666,7 +666,7 @@ private class PdfPageView(ctx: Context) : View(ctx) {
         invalidate()
     }
 
-    fun setZoom(z: Float) {
+    fun updateZoom(z: Float) {
         zoom = z.coerceIn(1f, 3f)
         clampPan()
         invalidate()
@@ -970,7 +970,7 @@ private class PdfReader(private val act: MainActivity, private val book: PdfBook
         }
     }
 
-    private fun setSheetOpen(open: Boolean) {
+    private fun updateSheetOpen(open: Boolean) {
         sheetOpen = open
         sheet.visibility = if (open) View.VISIBLE else View.GONE
         if (open) {
@@ -1072,7 +1072,7 @@ private class PdfReader(private val act: MainActivity, private val book: PdfBook
 
     private fun applyZoom(pct: Int, rerender: Boolean) {
         zoomPct = pct.coerceIn(100, 300)
-        pageView.setZoom(zoomPct / 100f)
+        pageView.updateZoom(zoomPct / 100f)
         updateZoomLabels()
         if (rerender) renderPage(pageIndex, force = true, resetPan = false)
     }
@@ -1182,7 +1182,7 @@ private class PdfReader(private val act: MainActivity, private val book: PdfBook
         topBar.addView(zoomPlus, lp(WRAP, WRAP))
         val gear = IconView(act, Ic.GEAR, Color.WHITE)
         gear.setPadding(act.dp(4), act.dp(4), act.dp(4), act.dp(4))
-        gear.setOnClickListener { setSheetOpen(!sheetOpen) }
+        gear.setOnClickListener { updateSheetOpen(!sheetOpen) }
         topBar.addView(gear, lp(act.dp(28), act.dp(28), l = act.dp(4)))
         val topParams = FrameLayout.LayoutParams(MATCH, WRAP, Gravity.TOP)
         topParams.setMargins(act.dp(16), act.dp(12), act.dp(16), 0)
@@ -1283,7 +1283,7 @@ private class PdfReader(private val act: MainActivity, private val book: PdfBook
             override fun onProgressChanged(s: SeekBar?, p: Int, fromUser: Boolean) {
                 if (!fromUser) return
                 zoomPct = 100 + p
-                pageView.setZoom(zoomPct / 100f)
+                pageView.updateZoom(zoomPct / 100f)
                 updateZoomLabels()
             }
 
@@ -1403,7 +1403,7 @@ private class PdfReader(private val act: MainActivity, private val book: PdfBook
         }
         pageIndex = (lastPage[book.id] ?: 0).coerceIn(0, pageCount - 1)
         buildUi()
-        pageView.setZoom(zoomPct / 100f)
+        pageView.updateZoom(zoomPct / 100f)
         applyTheme()
         applyBrightness()
         updateZoomLabels()
