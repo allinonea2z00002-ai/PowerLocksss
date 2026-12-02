@@ -64,4 +64,6 @@ dependencies {
     implementation("androidx.work:work-runtime:2.9.0")
     // FileProvider for sharing the focus-card image (build 55).
     implementation("androidx.core:core-ktx:1.13.1")
+    // Virtualised vertical page list for the reader's scroll mode (build 140).
+    implementation("androidx.recyclerview:recyclerview:1.3.2")
 }
