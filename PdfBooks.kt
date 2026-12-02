@@ -6,6 +6,7 @@ import android.content.res.ColorStateList
 import android.graphics.Bitmap
 import android.graphics.Canvas
 import android.graphics.Color
+import android.graphics.ColorMatrixColorFilter
 import android.graphics.Matrix
 import android.graphics.Paint
 import android.graphics.pdf.PdfRenderer
@@ -572,6 +573,21 @@ private class PdfPageView(ctx: Context) : View(ctx) {
     var onUserInteract: (() -> Unit)? = null
 
     private val bmpPaint = Paint(Paint.ANTI_ALIAS_FLAG)
+    // Night mode: invert the rendered page (white bg -> black, black text
+    // -> white) instead of dimming it with a black overlay, which darkened
+    // the background AND the text together and left the text unreadable.
+    private val invertPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        colorFilter = ColorMatrixColorFilter(
+            floatArrayOf(
+                -1f, 0f, 0f, 0f, 255f,
+                0f, -1f, 0f, 0f, 255f,
+                0f, 0f, -1f, 0f, 255f,
+                0f, 0f, 0f, 1f, 0f
+            )
+        )
+    }
+    var night = false
+        private set
     private val numPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         textAlign = Paint.Align.CENTER
         color = Color.parseColor("#555555")
@@ -668,6 +684,13 @@ private class PdfPageView(ctx: Context) : View(ctx) {
         invalidate()
     }
 
+    fun setNight(n: Boolean) {
+        night = n
+        numPaint.color =
+            if (n) Color.parseColor("#BBBBBB") else Color.parseColor("#555555")
+        invalidate()
+    }
+
     fun updateZoom(z: Float) {
         zoom = z.coerceIn(1f, 3f)
         clampPan()
@@ -687,7 +710,7 @@ private class PdfPageView(ctx: Context) : View(ctx) {
             matrix.reset()
             matrix.setScale(s, s)
             matrix.postTranslate(offsetX(), offsetY())
-            canvas.drawBitmap(b, matrix, bmpPaint)
+            canvas.drawBitmap(b, matrix, if (night) invertPaint else bmpPaint)
             if (pageNumText.isNotEmpty()) {
                 canvas.drawText(
                     pageNumText, width / 2f,
@@ -925,7 +948,7 @@ private class PdfReader(private val act: MainActivity, private val book: PdfBook
             L.t(" min left", " মিনিট বাকি")
         val marked = bookmarks[book.id]?.contains(pageIndex) == true
         bookmarkTv.text = if (marked) "★" else "☆"
-        bookmarkTv.setTextColor(if (marked) C.primary else Color.WHITE)
+        bookmarkTv.setTextColor(if (marked) C.primary else ink)
         pageView.invalidate()
     }
 
@@ -1070,7 +1093,12 @@ private class PdfReader(private val act: MainActivity, private val book: PdfBook
             }
         )
         tintOverlay.visibility = if (theme == "sepia") View.VISIBLE else View.GONE
-        nightOverlay.visibility = if (theme == "night") View.VISIBLE else View.GONE
+        // Night mode no longer uses the black overlay: it darkened the white
+        // page and the black text together, so the text vanished. The page
+        // bitmap is inverted instead (see PdfPageView.setNight), so the text
+        // stays light on a dark page at any brightness setting.
+        nightOverlay.visibility = View.GONE
+        pageView.setNight(theme == "night")
         val names = listOf("white", "sepia", "night")
         for ((idx, v) in themeChips.withIndex()) act.styleChip(v, names[idx] == theme)
     }
@@ -1116,7 +1144,11 @@ private class PdfReader(private val act: MainActivity, private val book: PdfBook
 
     // ---------- UI ----------
 
-    private fun barBg(): Int = Color.argb(205, 10, 18, 14)
+    private fun barBg(): Int = Color.WHITE
+    // Demo-style light chrome: dark ink on the white floating cards.
+    private val ink = Color.parseColor("#22312A")
+    private val inkMuted = Color.parseColor("#6E7F74")
+    private val demoGreen = Color.parseColor("#177A5B")
 
     private fun buildUi() {
         dialog = Dialog(act, android.R.style.Theme_Black_NoTitleBar_Fullscreen)
@@ -1169,29 +1201,30 @@ private class PdfReader(private val act: MainActivity, private val book: PdfBook
         topBar.gravity = Gravity.CENTER_VERTICAL
         topBar.background = rounded(barBg(), act.dp(16).toFloat())
         topBar.setPadding(act.dp(12), act.dp(8), act.dp(12), act.dp(8))
-        titleTv = act.tv(book.title, 15f, Color.WHITE, 1)
+        topBar.elevation = act.dp(6).toFloat()
+        titleTv = act.tv(book.title, 15f, ink, 1)
         titleTv.ellipsize = TextUtils.TruncateAt.END
         titleTv.maxLines = 1
         topBar.addView(titleTv, lp(0, WRAP, weight = 1f))
-        focusTv = act.tv("", 13f, C.mint, 1)
+        focusTv = act.tv("", 13f, C.primary, 1)
         focusTv.visibility = View.GONE
         topBar.addView(focusTv, lp(WRAP, WRAP, r = act.dp(8)))
-        bookmarkTv = act.tv("☆", 20f, Color.WHITE)
+        bookmarkTv = act.tv("☆", 20f, ink)
         bookmarkTv.setPadding(act.dp(6), act.dp(2), act.dp(6), act.dp(2))
         bookmarkTv.setOnClickListener { toggleBookmark(); scheduleHide() }
         topBar.addView(bookmarkTv, lp(WRAP, WRAP))
-        val zoomMinus = act.tv("−", 18f, Color.WHITE, 1)
+        val zoomMinus = act.tv("−", 18f, ink, 1)
         zoomMinus.setPadding(act.dp(8), act.dp(2), act.dp(8), act.dp(2))
         zoomMinus.setOnClickListener { applyZoom(zoomPct - 10, rerender = true); persistZoom(); scheduleHide() }
         topBar.addView(zoomMinus, lp(WRAP, WRAP))
-        zoomTopTv = act.tv(L.num(zoomPct.toString()) + "%", 13f, Color.WHITE, 1)
+        zoomTopTv = act.tv(L.num(zoomPct.toString()) + "%", 13f, ink, 1)
         zoomTopTv.setPadding(act.dp(2), act.dp(2), act.dp(2), act.dp(2))
         topBar.addView(zoomTopTv, lp(WRAP, WRAP))
-        val zoomPlus = act.tv("+", 18f, Color.WHITE, 1)
+        val zoomPlus = act.tv("+", 18f, ink, 1)
         zoomPlus.setPadding(act.dp(8), act.dp(2), act.dp(8), act.dp(2))
         zoomPlus.setOnClickListener { applyZoom(zoomPct + 10, rerender = true); persistZoom(); scheduleHide() }
         topBar.addView(zoomPlus, lp(WRAP, WRAP))
-        val gear = IconView(act, Ic.GEAR, Color.WHITE)
+        val gear = IconView(act, Ic.GEAR, ink)
         gear.setPadding(act.dp(4), act.dp(4), act.dp(4), act.dp(4))
         gear.setOnClickListener { updateSheetOpen(!sheetOpen) }
         topBar.addView(gear, lp(act.dp(28), act.dp(28), l = act.dp(4)))
@@ -1204,28 +1237,30 @@ private class PdfReader(private val act: MainActivity, private val book: PdfBook
         bottomBar.orientation = LinearLayout.VERTICAL
         bottomBar.background = rounded(barBg(), act.dp(16).toFloat())
         bottomBar.setPadding(act.dp(14), act.dp(10), act.dp(14), act.dp(10))
+        bottomBar.elevation = act.dp(6).toFloat()
         progressBar = ProgressBar(act, null, android.R.attr.progressBarStyleHorizontal)
         progressBar.max = (pageCount - 1).coerceAtLeast(1)
         progressBar.progress = pageIndex
         progressBar.progressTintList = ColorStateList.valueOf(C.primary)
-        progressBar.progressBackgroundTintList = ColorStateList.valueOf(Color.parseColor("#3A4A42"))
+        progressBar.progressBackgroundTintList = ColorStateList.valueOf(Color.parseColor("#DCE5E1"))
         bottomBar.addView(progressBar, LinearLayout.LayoutParams(MATCH, act.dp(6)))
         val navRow = LinearLayout(act)
         navRow.orientation = LinearLayout.HORIZONTAL
         navRow.gravity = Gravity.CENTER_VERTICAL
-        val prevTv = act.tv("‹ " + L.t("Prev", "আগের"), 14f, C.mint, 1)
+        val prevTv = act.tv("‹ " + L.t("Prev", "আগের"), 14f, inkMuted, 1)
         prevTv.setPadding(act.dp(4), act.dp(8), act.dp(4), act.dp(8))
         prevTv.setOnClickListener { goToPage(pageIndex - 1) }
         navRow.addView(prevTv, lp(WRAP, WRAP))
-        pageLabel = act.tv("", 14f, Color.WHITE, 1)
+        pageLabel = act.tv("", 14f, ink, 1)
         pageLabel.gravity = Gravity.CENTER
         navRow.addView(pageLabel, lp(0, WRAP, weight = 1f))
-        val nextTv = act.tv(L.t("Next", "পরের") + " ›", 14f, C.mint, 1)
-        nextTv.setPadding(act.dp(4), act.dp(8), act.dp(4), act.dp(8))
+        val nextTv = act.tv(L.t("Next", "পরের") + " ›", 14f, Color.WHITE, 1)
+        nextTv.background = rounded(demoGreen, act.dp(10).toFloat())
+        nextTv.setPadding(act.dp(12), act.dp(8), act.dp(12), act.dp(8))
         nextTv.setOnClickListener { goToPage(pageIndex + 1) }
         navRow.addView(nextTv, lp(WRAP, WRAP))
         bottomBar.addView(navRow, lp(MATCH, WRAP, t = act.dp(4)))
-        remainTv = act.tv("", 12f, Color.parseColor("#A8C4B4"))
+        remainTv = act.tv("", 12f, inkMuted)
         remainTv.gravity = Gravity.CENTER
         bottomBar.addView(remainTv, lp(MATCH, WRAP, t = act.dp(2)))
         val bottomParams = FrameLayout.LayoutParams(MATCH, WRAP, Gravity.BOTTOM)
