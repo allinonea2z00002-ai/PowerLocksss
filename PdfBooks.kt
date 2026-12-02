@@ -306,12 +306,15 @@ fun MainActivity.buildPdfLibraryScreen(): View {
     return root
 }
 
-/** "PDF যোগ করো" button: locked during a lock, otherwise opens the picker. */
+/** "PDF যোগ করো" button: only a running timer session blocks adding.
+ * The lock state is read fresh on every tap (never captured at build
+ * time), and being at a saved place (location protection) does NOT block
+ * adding — it lasts all day at home, and adding a book cannot bypass
+ * any protection; reading during a lock is allowed anyway. */
 private fun MainActivity.buildPdfAddButton(): View {
-    val locked = Store.isActive(this) || Store.isLocProtecting(this)
     val addBtn = primaryBtn(L.t("Add book", "PDF যোগ করো"))
     addBtn.setOnClickListener {
-        if (locked) {
+        if (Store.isActive(this)) {
             toast(
                 L.t(
                     "You cannot add books during a lock — add them before starting a lock",
@@ -322,7 +325,6 @@ private fun MainActivity.buildPdfAddButton(): View {
             pickPdf()
         }
     }
-    if (locked) addBtn.alpha = 0.5f
     return addBtn
 }
 
@@ -344,7 +346,7 @@ private fun MainActivity.buildPdfLibraryHome(
         lp(MATCH, WRAP, t = dp(4))
     )
     c.addView(buildPdfAddButton(), lp(MATCH, dp(48), t = dp(12)))
-    if (Store.isActive(this) || Store.isLocProtecting(this)) {
+    if (Store.isActive(this)) {
         c.addView(
             tv(
                 L.t(
