@@ -241,7 +241,7 @@ object PdfBooks {
             // unknown for some files, so it never rejects a book).
             val head = ByteArray(5)
             val read = FileInputStream(out).use { it.read(head) }
-            if (read < 5 || String(head, Charsets.ISO_8859_1) != "%PDF") {
+            if (read < 4 || String(head, 0, 4, Charsets.ISO_8859_1) != "%PDF") {
                 out.delete()
                 return null
             }
@@ -840,7 +840,7 @@ private class PdfReader(private val act: MainActivity, private val book: PdfBook
                 try {
                     val w = (screenW * 2 * zoomPct / 100).coerceIn(1, 3000)
                     val h = (w * page.height / page.width).coerceAtLeast(1)
-                    val bmp = Bitmap.createBitmap(w, h, Bitmap.Config.RGB_565)
+                    val bmp = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
                     page.render(bmp, null, null, PdfRenderer.Page.RENDER_MODE_FOR_DISPLAY)
                     bmp
                 } finally {
