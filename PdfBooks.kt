@@ -892,6 +892,15 @@ private class PdfReader(private val act: MainActivity, private val book: PdfBook
                             bmp.recycle()
                         } catch (_: Exception) {
                         }
+                    } else if (n == pageIndex) {
+                        // This page has since become the current page: its
+                        // bitmap is owned by renderPage. A late prefetch must
+                        // never overwrite the cache entry and recycle the
+                        // bitmap that is on screen — that left the page blank.
+                        try {
+                            bmp.recycle()
+                        } catch (_: Exception) {
+                        }
                     } else {
                         cachePut(n, bmp)
                     }
