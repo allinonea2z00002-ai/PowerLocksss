@@ -1198,6 +1198,10 @@ class PowerBlockService : AccessibilityService() {
      */
     private fun onAppInfoGuard(e: AccessibilityEvent) {
         if (!protecting()) return
+        // Build 143: respect the "Protect app settings" toggle — when the
+        // user turned it OFF before the lock, the App info page must stay
+        // open during the lock (guardOn is the session snapshot s_guard).
+        if (!guardOn) return
         val pkg = e.packageName?.toString() ?: return
         if (!pkg.contains("settings")) return
         if (pkg == packageName) return
