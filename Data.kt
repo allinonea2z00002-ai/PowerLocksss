@@ -441,7 +441,13 @@ object Store {
             val nowElapsed = SystemClock.elapsedRealtime()
             if (nowElapsed >= startElapsed) return (endElapsed - nowElapsed).coerceAtLeast(0)
         }
-        return (p.getLong("end", 0) - realNow(ctx)).coerceAtLeast(0)
+        // Build 142: after a reboot with NTP on and no trusted offset yet,
+        // the session is held active pending network time (see
+        // sessionTimeLeft) — never show 00:00 while the lock is still on.
+        // Floor the countdown at one minute until the real remaining time
+        // is known again. needsNtpCheck() is exactly that held state.
+        val remaining = p.getLong("end", 0) - realNow(ctx)
+        return if (needsNtpCheck(ctx)) maxOf(remaining, 60_000L) else remaining.coerceAtLeast(0)
     }
 
     /**
@@ -453,6 +459,10 @@ object Store {
      * sessions started by an older build, or after a reboot (the elapsed
      * clock resets at boot, so a backwards jump means reboot). The wall
      * clock is corrected by the network time when one exists (build 111).
+     * Build 142: after a reboot with NTP on and no trusted offset for this
+     * boot, the session is HELD active instead of trusting the wall clock
+     * (see below) — moving the clock forward past the end cannot end the
+     * lock before a network-time check has run.
      */
     fun sessionTimeLeft(ctx: Context): Boolean {
         val p = lock(ctx)
@@ -462,7 +472,21 @@ object Store {
         if (endElapsed > 0 && startElapsed > 0) {
             val nowElapsed = SystemClock.elapsedRealtime()
             if (nowElapsed >= startElapsed) return nowElapsed < endElapsed
-            // reboot since the session started: fall back to the wall clock
+            // Build 142: reboot since the session started. When the NTP
+            // toggle is ON and no trusted network-time offset exists for
+            // this boot, the wall clock cannot be trusted — the user may
+            // have moved it forward past the end. Hold the session active
+            // and trigger a fresh NTP sync instead of ending the lock on
+            // a tampered clock. needsNtpCheck() is exactly this state
+            // (active + reboot + no offset); when an offset exists,
+            // realNow() below is NTP-corrected and decides. NTP OFF is
+            // the user's choice: keep the old wall-clock behaviour.
+            // Sessions from older builds (no elapsed anchors) also keep
+            // the wall-clock fallback — no anchor to judge a reboot by.
+            if (needsNtpCheck(ctx)) {
+                NtpTime.sync(ctx) // guarded by its syncing flag; cheap
+                return true
+            }
         }
         return realNow(ctx) < p.getLong("end", 0)
     }

@@ -531,11 +531,20 @@ class PowerBlockService : AccessibilityService() {
     }
 
     /** Same real-time check as Store.sessionTimeLeft, from the cached fields:
-     * the elapsed clock never jumps when the phone's date/time is changed. */
+     * the elapsed clock never jumps when the phone's date/time is changed.
+     * Build 142: after a reboot with NTP on and no trusted offset for this
+     * boot, the wall clock cannot be trusted — hold the lock on (the NTP
+     * sync is already triggered on service connect and retried by the
+     * KeepAlive heartbeat via finalizeIfExpired, so no sync call is made
+     * here on every accessibility event. When a trusted offset exists,
+     * the NTP-corrected wall clock decides — not the raw clock the old
+     * fallback used. NTP OFF or old-build sessions keep the wall clock. */
     private fun sessionTimeLeft(): Boolean {
         if (endElapsedAt > 0 && startElapsedAt > 0) {
             val nowElapsed = SystemClock.elapsedRealtime()
             if (nowElapsed >= startElapsedAt) return nowElapsed < endElapsedAt
+            if (Store.needsNtpCheck(this)) return true
+            return Store.realNow(this) < endAt
         }
         return System.currentTimeMillis() < endAt
     }
