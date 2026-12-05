@@ -411,8 +411,9 @@ object Store {
     /** True when the session's fate rests on the wall clock after a reboot
      * and no network-time offset exists yet for this boot — the lock must
      * wait for the network time instead of ending on a possibly-tampered
-     * clock. Gives up after 120 s of uptime without a sync (no internet),
-     * so the lock cannot run forever. */
+     * clock. Build 141: no give-up — after a reboot with no internet the
+     * lock keeps waiting for network time instead of ending on the wall
+     * clock, so changing the date/time cannot end the lock. */
     fun needsNtpCheck(ctx: Context): Boolean {
         if (!settings(ctx).getBoolean("ntp_on", true)) return false
         val p = lock(ctx)
@@ -423,8 +424,6 @@ object Store {
         if (SystemClock.elapsedRealtime() >= startElapsed) return false
         // fresh offset already? nothing to wait for
         if (ntpOffset(ctx) != null) return false
-        // give up after 120 s of uptime without a sync (no internet)
-        if (SystemClock.elapsedRealtime() >= 120_000) return false
         return true
     }
 

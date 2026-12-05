@@ -91,7 +91,7 @@ object Extra {
 
     /** Build number, bumped on every push — shown in Settings so the user can
      * confirm which build is installed. A String because L.num takes a String. */
-    const val BUILD_ID = "140"
+    const val BUILD_ID = "141"
 
     // ---------- extend time (never reduce) ----------
 
@@ -1878,8 +1878,8 @@ fun MainActivity.uninstallBlockCard(): View {
         val remove = outlineBtn(L.t("Remove admin", "অ্যাডমিন সরান"), C.warn)
         if (locked) remove.alpha = 0.4f
         remove.setOnClickListener {
-            if (Store.isActive(this)) {
-                toast(L.t("Locked while a session is active", "সেশন চলাকালীন বদলানো যাবে না"))
+            if (Store.isActive(this) || Store.isLocProtecting(this)) {
+                toast(L.t("Locked while protection is on", "লক চলাকালীন বদলানো যাবে না"))
                 return@setOnClickListener
             }
             dlg()
@@ -3751,6 +3751,7 @@ private fun diagReasonLabel(kind: String): String = when (kind) {
     "user" -> L.t("Guest user block", "Guest ইউজার ব্লক")
     "whitelist" -> L.t("Whitelist block", "হোয়াইটলিস্ট ব্লক")
     "install" -> L.t("Install block", "ইনস্টল ব্লক")
+    "appdata" -> L.t("App info block", "অ্যাপ তথ্য ব্লক")
     "crash" -> L.t("Service crash", "সার্ভিস ক্র্যাশ")
     "reels" -> L.t("Reels block", "রিলস ব্লক")
     "msgsearch" -> L.t("Search block", "সার্চ ব্লক")

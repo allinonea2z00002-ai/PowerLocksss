@@ -218,6 +218,13 @@ class PowerBlockService : AccessibilityService() {
     private var installGuardOn = true
     private var lastInstallScan = 0L
     private var lastInstallBlock = 0L
+    // App-info guard (build 141): during a lock, the Settings App info
+    // page for PowerLock itself must not be reachable — its Clear storage /
+    // Clear cache / Force stop buttons would wipe the session or kill the
+    // service. Lock-gated (only fires while protecting()); the uninstall
+    // dialog is already covered by onUninstallAttempt.
+    private var lastAppInfoScan = 0L
+    private var lastAppInfoBlock = 0L
     @Volatile
     private var urlCheckRunning = false
     private var siteReceiverOn = false
@@ -372,6 +379,7 @@ class PowerBlockService : AccessibilityService() {
     private val dnsBack = Runnable { try { performGlobalAction(GLOBAL_ACTION_BACK) } catch (_: Exception) { } }
     private val userBack = Runnable { try { performGlobalAction(GLOBAL_ACTION_BACK) } catch (_: Exception) { } }
     private val installBack = Runnable { try { performGlobalAction(GLOBAL_ACTION_BACK) } catch (_: Exception) { } }
+    private val appInfoBack = Runnable { try { performGlobalAction(GLOBAL_ACTION_BACK) } catch (_: Exception) { } }
     // Build 107 "not working" fix (1 of 3): the uninstall block screen
     // auto-hides after 3 s. The screen is a WindowManager overlay, and
     // when Vivo force-stops the app on a Recents swipe the process dies
@@ -580,6 +588,10 @@ class PowerBlockService : AccessibilityService() {
             // Store installs are always allowed (they never show the system
             // installer screen), and updates to other apps are allowed.
             onInstallGuard(e)
+            // App-info guard (build 141): lock-gated — during a lock the
+            // Settings App info page for PowerLock itself is blocked, so
+            // Clear storage / Clear cache / Force stop cannot end the lock.
+            onAppInfoGuard(e)
             // URL detection (site block, second option) and keyword block
             // (third option): the browser address bar changed, a browser
             // window just opened, or a page loaded in an already-open tab.
@@ -1156,6 +1168,71 @@ class PowerBlockService : AccessibilityService() {
         }
         handler.removeCallbacks(installBack)
         handler.postDelayed(installBack, 100)
+        handler.removeCallbacks(uninstallOverlayHide)
+        handler.postDelayed(uninstallOverlayHide, 3000)
+    }
+
+    /**
+     * App-info guard (build 141): during a lock, block the Settings App
+     * info page for PowerLock itself. Its Clear storage / Clear cache /
+     * Force stop buttons would wipe the session (clearing data deletes the
+     * lock) or kill the service, and the Device admin row would let the
+     * admin be removed. The uninstall dialog is already covered by
+     * onUninstallAttempt — but only the dialog: its title gate needs text
+     * starting with "Uninstall", which the plain App info page never has,
+     * so the page itself was reachable until now. Lock-gated: with no lock
+     * running the user can manage the app normally. Match is the PowerLock
+     * label plus one of the dangerous actions, so the plain app list
+     * (which names PowerLock but shows no such action) is not blocked.
+     * Same 10 ms throttle, 200 ms dedup and 100 ms Back as the DNS /
+     * Guest / install guards, so it adds no extra scan load.
+     */
+    private fun onAppInfoGuard(e: AccessibilityEvent) {
+        if (!protecting()) return
+        val pkg = e.packageName?.toString() ?: return
+        if (!pkg.contains("settings")) return
+        if (pkg == packageName) return
+        val type = e.eventType
+        if (type != AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED &&
+            type != AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED
+        ) return
+        val now = SystemClock.uptimeMillis()
+        if (type == AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED && now - lastAppInfoScan < 10) return
+        lastAppInfoScan = now
+        val root = rootInActiveWindow ?: return
+        val sb = StringBuilder()
+        collectVisibleText(root, sb)
+        if (sb.isEmpty()) return
+        val pageText = normaliseName(sb.toString())
+        // The app's own label on the page ("PowerLock 2" -> "powerlock2").
+        if (!pageText.contains("powerlock")) return
+        // One of the dangerous actions on the App info page (English, plus
+        // Bengali where Settings shows it): Clear storage / Clear data /
+        // Clear cache / Force stop / Device admin.
+        val isAppInfoPage = pageText.contains("clearstorage") ||
+            pageText.contains("cleardata") ||
+            pageText.contains("clearcache") ||
+            pageText.contains("forcestop") ||
+            pageText.contains("deviceadmin") ||
+            pageText.contains("deviceadministrator") ||
+            pageText.contains("ডেটামুছুন") ||
+            pageText.contains("ক্যাশেমুছুন") ||
+            pageText.contains("জোরকরেথামান") ||
+            pageText.contains("ডিভাইসঅ্যাডমিন")
+        if (!isAppInfoPage) return
+        if (now - lastAppInfoBlock < 200) return
+        lastAppInfoBlock = now
+        Extra.logAttempt(this, "appdata", pkg, "App info")
+        limitBlockActive = true
+        try {
+            showBlockOverlay(pkg, L.t("App settings are blocked during a lock", "লক চলাকালীন অ্যাপ সেটিংস ব্লক করা আছে"), "PowerLock 2")
+        } catch (ex: Exception) {
+            Log.e(TAG, "app-info block overlay failed", ex)
+            try { performGlobalAction(GLOBAL_ACTION_BACK) } catch (_: Exception) { }
+            return
+        }
+        handler.removeCallbacks(appInfoBack)
+        handler.postDelayed(appInfoBack, 100)
         handler.removeCallbacks(uninstallOverlayHide)
         handler.postDelayed(uninstallOverlayHide, 3000)
     }

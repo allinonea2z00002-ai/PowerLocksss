@@ -59,8 +59,15 @@ object UninstallBlock {
             )
     }
 
-    /** Removes the app as device admin. Returns false when it failed. */
+    /** Removes the app as device admin. Returns false when it failed, or
+     * when a lock is running (build 141): removing the admin mid-lock
+     * would let the app be uninstalled while the lock is on. The in-app
+     * button already blocks this in the UI; this check is in the service
+     * itself so no caller — in-app or from system Settings via this
+     * helper — can remove the admin during a session or while location
+     * protection is on. With no lock running it behaves as before. */
     fun remove(ctx: Context): Boolean {
+        if (Store.isActive(ctx) || Store.isLocProtecting(ctx)) return false
         return try {
             dpm(ctx).removeActiveAdmin(component(ctx))
             true
