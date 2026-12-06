@@ -91,7 +91,7 @@ object Extra {
 
     /** Build number, bumped on every push — shown in Settings so the user can
      * confirm which build is installed. A String because L.num takes a String. */
-    const val BUILD_ID = "143"
+    const val BUILD_ID = "144"
 
     // ---------- extend time (never reduce) ----------
 
@@ -967,10 +967,17 @@ object PlaceWatcher {
                 Extra.places(app).any { it.enabled }
         // a location-unlock session also needs watching, even when the location lock is off
         val unlockWatch = Store.unlockTarget(app) != null && Store.isActive(app)
-        val want = (placeWatch || unlockWatch) && Perm.locationOn(app)
-        if (want && !on) start(app) else if (!want && on) stop()
-        // not watching means not protected: master off, no enabled place, or no permission
-        if (!want && Store.isLocProtecting(app)) Store.setLocProtecting(app, false)
+        val wantWatch = placeWatch || unlockWatch
+        val canWatch = wantWatch && Perm.locationOn(app)
+        if (canWatch && !on) start(app) else if (!canWatch && on) stop()
+        // Build 144: only stop protecting when watching is no longer wanted at
+        // all (master off, no enabled place, no unlock target). A merely
+        // switched-off location provider must NOT clear an active lock — the
+        // last known protection is held until location returns and handle()
+        // re-evaluates from a fresh fix (exit needs d > r*1.3), so turning
+        // GPS off can no longer defeat the location lock. A lock that was
+        // never on stays off: no lock is ever invented without a fix.
+        if (!wantWatch && Store.isLocProtecting(app)) Store.setLocProtecting(app, false)
     }
 
     /** One-shot check right now (used when the master switch or a place is turned on). */
