@@ -67,6 +67,15 @@ class MapActivity : Activity() {
 
     private var editRadius = 200
     private var pendingRadius = 200 // Build 145: radius for the pending place
+    // Build 145 smooth drag: coalesce rapid slider ticks — only one bridge
+    // call is ever queued, and it always sends the latest radius.
+    private var pendingRadiusJsQueued = false
+    private val pendingRadiusJsRunnable = Runnable {
+        pendingRadiusJsQueued = false
+        val la = pendingLat
+        val lo = pendingLng
+        if (la != null && lo != null) eval("setPendingRadius($pendingRadius);")
+    }
     private var editMode = PLACE_MODE_INSIDE
     private val radiusChips = ArrayList<TextView>()
     private val modeChips = ArrayList<TextView>()
@@ -269,13 +278,18 @@ class MapActivity : Activity() {
         pendingBox = LinearLayout(this)
         pendingBox.orientation = LinearLayout.VERTICAL
         pendingBox.visibility = View.GONE
+        // Build 145 design: the slider lives in its own rounded card2
+        // container — the app's input-field treatment — so it reads as a
+        // finished control, not a bare slider. No new colours.
+        pendingBox.background = rounded(C.card2, dp(16).toFloat())
+        pendingBox.setPadding(dp(14), dp(14), dp(14), dp(14))
         val pHead = LinearLayout(this)
         pHead.orientation = LinearLayout.HORIZONTAL
         pHead.gravity = Gravity.CENTER_VERTICAL
         pHead.addView(tv(L.t("Radius", "ব্যাসার্ধ"), 13f, C.muted), lp(0, WRAP, weight = 1f))
         pendingRadiusVal = tv(L.num("200 " + L.t("m", "মি.")), 16f, C.primary, 1)
         pHead.addView(pendingRadiusVal)
-        pendingBox.addView(pHead, lp(MATCH, WRAP, t = dp(12)))
+        pendingBox.addView(pHead, lp(MATCH, WRAP))
         pendingSeek = SeekBar(this)
         pendingSeek.max = 995 // (10000 - 50) / 10: 50 m to 10000 m in 10 m steps
         pendingSeek.progressTintList = ColorStateList.valueOf(C.primary)
@@ -287,7 +301,17 @@ class MapActivity : Activity() {
             }
 
             override fun onStartTrackingTouch(s: SeekBar?) {}
-            override fun onStopTrackingTouch(s: SeekBar?) {}
+            override fun onStopTrackingTouch(s: SeekBar?) {
+                // drag released: settle the value text (an interrupted fade
+                // can leave it stale), flush the latest radius to the map,
+                // and fit the map once to the final circle — never on
+                // every drag tick.
+                pendingRadiusVal.text = L.num("$pendingRadius " + L.t("m", "মি."))
+                flushPendingRadiusJs()
+                val la = pendingLat
+                val lo = pendingLng
+                if (la != null && lo != null && pendingRadius > 2000) eval("fitCircle($la,$lo,$pendingRadius);")
+            }
         })
         pendingBox.addView(pendingSeek, lp(MATCH, WRAP, t = dp(10)))
         val pRange = LinearLayout(this)
@@ -295,7 +319,7 @@ class MapActivity : Activity() {
         pRange.addView(tv(L.num("50 " + L.t("m", "মি.")), 12f, C.muted), lp(0, WRAP, weight = 1f))
         pRange.addView(tv(L.num(L.t("10000 m (10 km)", "10000 মি. (10 কিমি)")), 12f, C.muted))
         pendingBox.addView(pRange)
-        panel.addView(pendingBox)
+        panel.addView(pendingBox, lp(MATCH, WRAP, t = dp(12)))
 
         // add button: only when the map was tapped (pending place)
         addBtn = primaryBtn("＋ " + L.t("Add a place here", "এখানে জায়গা যোগ করুন"))
@@ -511,21 +535,32 @@ class MapActivity : Activity() {
     }
 
     private fun syncPendingControls() {
-        pendingRadiusVal.text = L.num("$pendingRadius " + L.t("m", "মি."))
+        // Build 145 smooth: the value fades to the new number (same
+        // setTextAnimated style as the add-place dialog); it no-ops when
+        // the text is unchanged, so the 5 s tick never re-animates it.
+        pendingRadiusVal.setTextAnimated(L.num("$pendingRadius " + L.t("m", "মি.")))
         pendingSeek.progress = (pendingRadius - 50) / 10
     }
 
     /** Build 145: radius for the pending (new) place — dragging the map
      * slider redraws the preview circle live, exactly like setEditRadius()
-     * does for a selected place. */
+     * does for a selected place. Smooth: the JS bridge call is coalesced
+     * (pendingRadiusJsRunnable) so rapid drag ticks never flood the
+     * WebView, and the map is never re-fit while dragging. */
     private fun setPendingRadius(r: Int) {
         pendingRadius = r.coerceIn(50, 10000)
         syncPendingControls()
-        val la = pendingLat
-        val lo = pendingLng
-        if (la != null && lo != null) {
-            eval("setPendingRadius($pendingRadius);")
-            if (pendingRadius > 2000) eval("fitCircle($la,$lo,$pendingRadius);")
+        if (!pendingRadiusJsQueued) {
+            pendingRadiusJsQueued = true
+            handler.post(pendingRadiusJsRunnable)
+        }
+    }
+
+    /** Send the latest pending radius to the map now (used on drag release). */
+    private fun flushPendingRadiusJs() {
+        if (pendingRadiusJsQueued) {
+            handler.removeCallbacks(pendingRadiusJsRunnable)
+            pendingRadiusJsRunnable.run()
         }
     }
 
@@ -739,7 +774,7 @@ var SAT_STYLE={version:8,sources:{esri:{type:'raster',tiles:['https://server.arc
 var OSM_STYLE={version:8,sources:{osm:{type:'raster',tiles:['https://tile.openstreetmap.org/{z}/{x}/{y}.png'],tileSize:256,attribution:'© OpenStreetMap contributors'}},layers:[{id:'osm',type:'raster',source:'osm',minzoom:0,maxzoom:19}]};
 var map=null;
 try{ map=new maplibregl.Map({container:'map',style:POSITRON,center:[__LNG__,__LAT__],zoom:15}); }catch(e){ document.getElementById('map').innerHTML='<div style="padding:24px;font-family:sans-serif;color:#333">এই ফোনের WebView-এ WebGL চালু নেই — ম্যাপ দেখা যাবে না।</div>'; }
-var placesData=[],selId=-1,mePos=null,pendingPos=null,pendingRadius=200,curStyle='positron',routeData=[];
+var placesData=[],selId=-1,mePos=null,pendingPos=null,pendingRadius=200,pendingRadiusShown=200,pendingRadiusTarget=200,pendingAnimId=null,curStyle='positron',routeData=[];
 var placeMarkers=[],meMarker=null,pendingMarker=null,lastPlaceTapMs=0;
 function toRad(d){return d*Math.PI/180;}
 function toDeg(r){return r*180/Math.PI;}
@@ -773,7 +808,7 @@ function ensurePlaceLayers(){
 }
 function ensurePendingLayer(){
   if(!pendingPos) return;
-  var data={type:'FeatureCollection',features:[{type:'Feature',properties:{},geometry:circlePolygon(pendingPos[0],pendingPos[1],pendingRadius)}]};
+  var data={type:'FeatureCollection',features:[{type:'Feature',properties:{},geometry:circlePolygon(pendingPos[0],pendingPos[1],pendingRadiusShown)}]};
   if(!map.getSource('pending-circle')){
     map.addSource('pending-circle',{type:'geojson',data:data});
     map.addLayer({id:'pending-fill',type:'fill',source:'pending-circle',paint:{'fill-color':'#FFB84D','fill-opacity':0.15}});
@@ -807,8 +842,28 @@ function renderAll(){
 function placeTap(id){lastPlaceTapMs=Date.now();Android.onPlaceTap(id);}
 function setData(json,sid){placesData=json;selId=sid;renderAll();}
 function setMe(lat,lng){mePos=[lat,lng];renderAll();}
-function setPending(lat,lng){pendingPos=[lat,lng];renderAll();}
-function setPendingRadius(r){pendingRadius=r;renderAll();}
+function setPending(lat,lng){pendingPos=[lat,lng];pendingRadiusShown=pendingRadius;renderAll();}
+// Build 145 smooth: the preview circle eases toward the slider value
+// (requestAnimationFrame, ~35% per frame) instead of snapping, and only
+// the pending-circle source is redrawn — no full renderAll per tick.
+function drawPendingCircle(){
+  if(!map||!map.isStyleLoaded()||!pendingPos) return;
+  ensurePendingLayer();
+}
+function pendingAnimStep(){
+  pendingAnimId=null;
+  var diff=pendingRadiusTarget-pendingRadiusShown;
+  if(Math.abs(diff)<2){pendingRadiusShown=pendingRadiusTarget;}
+  else{pendingRadiusShown+=diff*0.35;pendingAnimId=requestAnimationFrame(pendingAnimStep);}
+  drawPendingCircle();
+}
+function setPendingRadius(r){
+  pendingRadius=r;pendingRadiusTarget=r;
+  if(pendingAnimId==null){
+    if(window.requestAnimationFrame)pendingAnimId=requestAnimationFrame(pendingAnimStep);
+    else{pendingRadiusShown=pendingRadiusTarget;drawPendingCircle();}
+  }
+}
 function setRoute(coords){routeData=coords||[];renderRoute();}
 function renderRoute(){
   if(!map||!map.isStyleLoaded()) return;
