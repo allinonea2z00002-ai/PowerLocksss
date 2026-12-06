@@ -41,6 +41,10 @@ class MapActivity : Activity() {
     private lateinit var editBox: LinearLayout
     private lateinit var radiusVal: TextView
     private lateinit var seek: SeekBar
+    // Build 145: radius slider for a pending (new) place tapped on the map
+    private lateinit var pendingBox: LinearLayout
+    private lateinit var pendingRadiusVal: TextView
+    private lateinit var pendingSeek: SeekBar
     private lateinit var addBtn: TextView
     private lateinit var saveBtn: TextView
     private lateinit var delBtn: TextView
@@ -62,6 +66,7 @@ class MapActivity : Activity() {
     private var meLoc: Location? = null
 
     private var editRadius = 200
+    private var pendingRadius = 200 // Build 145: radius for the pending place
     private var editMode = PLACE_MODE_INSIDE
     private val radiusChips = ArrayList<TextView>()
     private val modeChips = ArrayList<TextView>()
@@ -258,6 +263,40 @@ class MapActivity : Activity() {
         editBox.addView(destBtn, lp(MATCH, WRAP, t = dp(12)))
         panel.addView(editBox)
 
+        // pending box (build 145): radius slider for a new place tapped on
+        // the map — same style as the edit-box slider. Shown only while a
+        // pending place exists (addBtn visible); never with the edit box.
+        pendingBox = LinearLayout(this)
+        pendingBox.orientation = LinearLayout.VERTICAL
+        pendingBox.visibility = View.GONE
+        val pHead = LinearLayout(this)
+        pHead.orientation = LinearLayout.HORIZONTAL
+        pHead.gravity = Gravity.CENTER_VERTICAL
+        pHead.addView(tv(L.t("Radius", "ব্যাসার্ধ"), 13f, C.muted), lp(0, WRAP, weight = 1f))
+        pendingRadiusVal = tv(L.num("200 " + L.t("m", "মি.")), 16f, C.primary, 1)
+        pHead.addView(pendingRadiusVal)
+        pendingBox.addView(pHead, lp(MATCH, WRAP, t = dp(12)))
+        pendingSeek = SeekBar(this)
+        pendingSeek.max = 995 // (10000 - 50) / 10: 50 m to 10000 m in 10 m steps
+        pendingSeek.progressTintList = ColorStateList.valueOf(C.primary)
+        pendingSeek.progressBackgroundTintList = ColorStateList.valueOf(C.card2)
+        pendingSeek.thumbTintList = ColorStateList.valueOf(C.mint)
+        pendingSeek.setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
+            override fun onProgressChanged(s: SeekBar?, p: Int, fromUser: Boolean) {
+                if (fromUser) setPendingRadius(50 + p * 10)
+            }
+
+            override fun onStartTrackingTouch(s: SeekBar?) {}
+            override fun onStopTrackingTouch(s: SeekBar?) {}
+        })
+        pendingBox.addView(pendingSeek, lp(MATCH, WRAP, t = dp(10)))
+        val pRange = LinearLayout(this)
+        pRange.orientation = LinearLayout.HORIZONTAL
+        pRange.addView(tv(L.num("50 " + L.t("m", "মি.")), 12f, C.muted), lp(0, WRAP, weight = 1f))
+        pRange.addView(tv(L.num(L.t("10000 m (10 km)", "10000 মি. (10 কিমি)")), 12f, C.muted))
+        pendingBox.addView(pRange)
+        panel.addView(pendingBox)
+
         // add button: only when the map was tapped (pending place)
         addBtn = primaryBtn("＋ " + L.t("Add a place here", "এখানে জায়গা যোগ করুন"))
         addBtn.visibility = View.GONE
@@ -394,6 +433,7 @@ class MapActivity : Activity() {
         if (sel != null) {
             editBox.visibility = View.VISIBLE
             addBtn.visibility = View.GONE
+            pendingBox.visibility = View.GONE
             nameTv.text = sel.name
             val d = distTo(sel)
             val active = placeActive(sel)
@@ -414,6 +454,8 @@ class MapActivity : Activity() {
         val plo = pendingLng
         if (pla != null && plo != null) {
             addBtn.visibility = View.VISIBLE
+            pendingBox.visibility = View.VISIBLE
+            syncPendingControls()
             nameTv.text = L.t("New place here", "এখানে নতুন জায়গা")
             val coords = L.num(String.format(java.util.Locale.US, "%.5f, %.5f", pla, plo))
             val me = meLoc
@@ -426,6 +468,7 @@ class MapActivity : Activity() {
             }
         } else {
             addBtn.visibility = View.GONE
+            pendingBox.visibility = View.GONE
             nameTv.text = L.t("Tap the map to add a place, or tap a marker.", "নতুন জায়গা যোগ করতে ম্যাপে চাপ দিন, বা জায়গা দেখতে মার্কারে চাপ দিন।")
             distTv.text = if (places.isEmpty()) {
                 L.t("No places saved yet.", "এখনো কোনো জায়গা সেভ করা হয়নি।")
@@ -465,6 +508,25 @@ class MapActivity : Activity() {
         val pl = places.find { it.id == id } ?: return
         eval("updateCircle(" + id + "," + editRadius + "," + (placeActive(pl) == true) + ");")
         if (editRadius > 2000) eval("fitCircle(" + pl.lat + "," + pl.lng + "," + editRadius + ");")
+    }
+
+    private fun syncPendingControls() {
+        pendingRadiusVal.text = L.num("$pendingRadius " + L.t("m", "মি."))
+        pendingSeek.progress = (pendingRadius - 50) / 10
+    }
+
+    /** Build 145: radius for the pending (new) place — dragging the map
+     * slider redraws the preview circle live, exactly like setEditRadius()
+     * does for a selected place. */
+    private fun setPendingRadius(r: Int) {
+        pendingRadius = r.coerceIn(50, 10000)
+        syncPendingControls()
+        val la = pendingLat
+        val lo = pendingLng
+        if (la != null && lo != null) {
+            eval("setPendingRadius($pendingRadius);")
+            if (pendingRadius > 2000) eval("fitCircle($la,$lo,$pendingRadius);")
+        }
     }
 
     private fun setEditMode(m: Int) {
@@ -549,7 +611,9 @@ class MapActivity : Activity() {
                 nameEt.error = L.t("Enter a name", "নাম লিখুন")
             } else {
                 val id = System.currentTimeMillis()
-                val pl = Place(id, name, lat, lng, editRadius, 0, true, editMode)
+                // Build 145: the new place takes the radius set on the map
+                // slider (pendingRadius), not the last edited place's radius.
+                val pl = Place(id, name, lat, lng, pendingRadius, 0, true, editMode)
                 places.add(pl)
                 Extra.savePlaces(this, places)
                 PlaceWatcher.sync(this)
@@ -643,7 +707,11 @@ class MapActivity : Activity() {
     private fun pushPendingJs() {
         val la = pendingLat
         val lo = pendingLng
-        if (la != null && lo != null) eval("setPending(" + la + "," + lo + ");")
+        if (la != null && lo != null) {
+            eval("setPending(" + la + "," + lo + ");")
+            // Build 145: keep the JS preview radius in sync with the slider
+            eval("setPendingRadius($pendingRadius);")
+        }
     }
 
     private fun toast(s: String) = Toast.makeText(this, s, Toast.LENGTH_LONG).show()
@@ -740,6 +808,7 @@ function placeTap(id){lastPlaceTapMs=Date.now();Android.onPlaceTap(id);}
 function setData(json,sid){placesData=json;selId=sid;renderAll();}
 function setMe(lat,lng){mePos=[lat,lng];renderAll();}
 function setPending(lat,lng){pendingPos=[lat,lng];renderAll();}
+function setPendingRadius(r){pendingRadius=r;renderAll();}
 function setRoute(coords){routeData=coords||[];renderRoute();}
 function renderRoute(){
   if(!map||!map.isStyleLoaded()) return;
