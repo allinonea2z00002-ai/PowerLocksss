@@ -91,7 +91,7 @@ object Extra {
 
     /** Build number, bumped on every push — shown in Settings so the user can
      * confirm which build is installed. A String because L.num takes a String. */
-    const val BUILD_ID = "145"
+    const val BUILD_ID = "146"
 
     // ---------- extend time (never reduce) ----------
 
@@ -862,6 +862,39 @@ object Extra {
         Store.settings(ctx).edit().putString("places", arr.toString()).apply()
     }
 
+    /** Build 146: true when a fix came from a mock (fake-GPS) provider. A mock
+     * fix must never set, clear, or end any location lock — it is treated
+     * exactly as if no fix arrived at all, so the lock holds. */
+    fun isMockFix(loc: Location): Boolean =
+        if (Build.VERSION.SDK_INT >= 31) loc.isMock
+        else @Suppress("DEPRECATION") loc.isFromMockProvider
+
+    // Last time a mock-location warning was shown (throttled, at most once a minute).
+    private var lastMockWarn = 0L
+
+    /** Log + throttled user warning when a mock fix is rejected. */
+    fun noteMockRejected(ctx: Context) {
+        Log.w(TAG, "mock location fix rejected — lock held")
+        val now = System.currentTimeMillis()
+        if (now - lastMockWarn < 60_000L) return
+        lastMockWarn = now
+        try {
+            Handler(Looper.getMainLooper()).post {
+                try {
+                    Toast.makeText(
+                        ctx.applicationContext,
+                        L.t("Mock location detected — lock held", "ভুয়া লোকেশন ধরা পড়েছে — লক ধরে রাখা হয়েছে"),
+                        Toast.LENGTH_LONG
+                    ).show()
+                } catch (e: Exception) {
+                    Log.e(TAG, "mock toast failed", e)
+                }
+            }
+        } catch (e: Exception) {
+            Log.e(TAG, "mock toast post failed", e)
+        }
+    }
+
     /** Best recent location, or a fresh single fix (up to 20 s). Calls back on the main thread. */
     @SuppressLint("MissingPermission")
     fun currentLocation(ctx: Context, cb: (Location?) -> Unit) {
@@ -871,7 +904,8 @@ object Extra {
             for (p in listOf(LocationManager.GPS_PROVIDER, LocationManager.NETWORK_PROVIDER, LocationManager.PASSIVE_PROVIDER)) {
                 val l = m.getLastKnownLocation(p)
                 val b = best
-                if (l != null && (b == null || l.time > b.time)) best = l
+                // Build 146: never trust a mock fix as the last-known location.
+                if (l != null && !isMockFix(l) && (b == null || l.time > b.time)) best = l
             }
         } catch (e: Exception) {
             Log.e(TAG, "last location failed", e)
@@ -886,6 +920,12 @@ object Extra {
         val listener = object : LocationListener {
             override fun onLocationChanged(location: Location) {
                 if (done) return
+                // Build 146: a mock fix is not a fix — keep waiting for a real
+                // one until the 20 s timeout, then fall back to the (filtered) last-known.
+                if (isMockFix(location)) {
+                    noteMockRejected(ctx)
+                    return
+                }
                 done = true
                 try {
                     m.removeUpdates(this)
@@ -948,6 +988,11 @@ object PlaceWatcher {
     private val listener = object : LocationListener {
         override fun onLocationChanged(location: Location) {
             val c = appCtx ?: return
+            // Build 146: mock fixes never reach handle() — the lock holds.
+            if (Extra.isMockFix(location)) {
+                Extra.noteMockRejected(c)
+                return
+            }
             handle(c, location)
         }
 
@@ -1006,6 +1051,8 @@ object PlaceWatcher {
         Extra.currentLocation(app) { loc ->
             if (loc == null) return@currentLocation
             if (loc.hasAccuracy() && loc.accuracy > 200f) return@currentLocation
+            // Build 146: defence in depth (currentLocation already filters).
+            if (Extra.isMockFix(loc)) return@currentLocation
             checkUnlockArrival(app, loc)
         }
     }
@@ -1025,7 +1072,8 @@ object PlaceWatcher {
             for (p in listOf(LocationManager.GPS_PROVIDER, LocationManager.NETWORK_PROVIDER, LocationManager.PASSIVE_PROVIDER)) {
                 val l = m.getLastKnownLocation(p)
                 val b = best
-                if (l != null && (b == null || l.time > b.time)) best = l
+                // Build 146: a mock last-known fix must never end an unlock session.
+                if (l != null && !Extra.isMockFix(l) && (b == null || l.time > b.time)) best = l
             }
             val loc = best ?: return
             if (System.currentTimeMillis() - loc.time > 120_000L) return
@@ -1038,6 +1086,8 @@ object PlaceWatcher {
 
     /** Ends the session when the device is inside the unlock destination's radius. */
     private fun checkUnlockArrival(ctx: Context, loc: Location) {
+        // Build 146: a mock fix must never end an unlock session.
+        if (Extra.isMockFix(loc)) return
         val target = Store.unlockTarget(ctx) ?: return
         if (!Store.isActive(ctx)) return
         val res = FloatArray(1)
@@ -1051,6 +1101,9 @@ object PlaceWatcher {
     fun isAnyPlaceActiveNow(ctx: Context, cb: (Boolean?) -> Unit) {
         Extra.currentLocation(ctx.applicationContext) { loc ->
             if (loc == null || (loc.hasAccuracy() && loc.accuracy > 200f)) { cb(null); return@currentLocation }
+            // Build 146: a mock fix means "no location" — the master switch
+            // refuses and the provisional power-menu shield holds.
+            if (Extra.isMockFix(loc)) { cb(null); return@currentLocation }
             var protect = false
             for (pl in Extra.places(ctx)) {
                 if (!pl.enabled) continue
@@ -1068,6 +1121,8 @@ object PlaceWatcher {
     fun isPlaceActiveNow(ctx: Context, pl: Place, cb: (Boolean?) -> Unit) {
         Extra.currentLocation(ctx.applicationContext) { loc ->
             if (loc == null || (loc.hasAccuracy() && loc.accuracy > 200f)) { cb(null); return@currentLocation }
+            // Build 146: a mock fix means "no location" (see isAnyPlaceActiveNow).
+            if (Extra.isMockFix(loc)) { cb(null); return@currentLocation }
             val res = FloatArray(1)
             Location.distanceBetween(loc.latitude, loc.longitude, pl.lat, pl.lng, res)
             val d = res[0]
@@ -1105,6 +1160,11 @@ object PlaceWatcher {
     private fun handle(ctx: Context, loc: Location) {
         try {
             if (loc.hasAccuracy() && loc.accuracy > 200f) return // too vague to trust
+            // Build 146: fake GPS must never set or clear the lock.
+            if (Extra.isMockFix(loc)) {
+                Extra.noteMockRejected(ctx)
+                return
+            }
             // Presence-based protection: at a saved place the power menu is blocked, away it is not.
             // No Home session is involved at all — the single location switch is the only setting.
             var protect = false
