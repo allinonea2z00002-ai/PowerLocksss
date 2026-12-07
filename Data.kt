@@ -327,6 +327,9 @@ object Dnd {
  * clock is used — a failed check never blocks the lock.
  * Build 149: fallback hosts, tried in order — if time.google.com is
  * blocked, Cloudflare answers, then the NTP pool. First reply wins.
+ * Build 150: also records which host answered (ntp_last_host) and the
+ * sync time (ntp_at), so the NTP status line can show them; sync()
+ * takes an optional onDone callback that runs on the main thread.
  */
 object NtpTime {
     private val NTP_HOSTS = arrayOf("time.google.com", "time.cloudflare.com", "pool.ntp.org")
@@ -335,32 +338,53 @@ object NtpTime {
     private const val NTP_EPOCH_OFFSET = 2208988800L // seconds 1900 -> 1970
 
     @Volatile private var syncing = false
+    private val doneCallbacks = ArrayList<() -> Unit>()
 
-    fun sync(ctx: Context) {
-        if (syncing) return
-        syncing = true
+    /** Runs a sync on a background thread. [onDone] runs on the main thread
+     * when it finishes (success or failure). If a sync is already running,
+     * [onDone] waits for that one instead of starting another. */
+    fun sync(ctx: Context, onDone: (() -> Unit)? = null) {
+        var start = false
+        synchronized(this) {
+            if (onDone != null) doneCallbacks.add(onDone)
+            if (!syncing) {
+                syncing = true
+                start = true
+            }
+        }
+        if (!start) return
         Thread {
             try {
-                val offset = queryOffset()
-                if (offset != null) {
+                val res = queryOffset()
+                if (res != null) {
                     Store.lock(ctx).edit()
-                        .putLong("ntp_offset", offset)
+                        .putLong("ntp_offset", res.first)
                         .putLong("ntp_elapsed", SystemClock.elapsedRealtime())
                         .putLong("ntp_at", System.currentTimeMillis())
+                        .putString("ntp_last_host", res.second)
                         .apply()
                 }
             } catch (_: Exception) {
             } finally {
-                syncing = false
+                val cbs: List<() -> Unit>
+                synchronized(this) {
+                    syncing = false
+                    cbs = doneCallbacks.toList()
+                    doneCallbacks.clear()
+                }
+                Handler(Looper.getMainLooper()).post {
+                    cbs.forEach { try { it() } catch (_: Exception) {} }
+                }
             }
         }.apply { isDaemon = true }.start()
     }
 
-    /** NTP time minus wall clock, in ms — null when every host fails. */
-    private fun queryOffset(): Long? {
+    /** (NTP time minus wall clock, in ms; answering host) — null when every
+     * host fails. */
+    private fun queryOffset(): Pair<Long, String>? {
         for (host in NTP_HOSTS) {
             try {
-                queryHost(host)?.let { return it }
+                queryHost(host)?.let { return it to host }
             } catch (_: Exception) {
             }
         }
@@ -416,6 +440,13 @@ object Store {
         if (SystemClock.elapsedRealtime() < atElapsed) return null
         return p.getLong("ntp_offset", 0)
     }
+
+    /** Wall-clock millis of the last successful NTP sync, 0 when never.
+     * Only meaningful together with a valid [ntpOffset] (same boot). */
+    fun ntpLastSyncAt(ctx: Context): Long = lock(ctx).getLong("ntp_at", 0)
+
+    /** Host that answered the last successful NTP sync, null when never. */
+    fun ntpLastHost(ctx: Context): String? = lock(ctx).getString("ntp_last_host", null)
 
     /** The best estimate of the real wall-clock time: the phone's clock
      * corrected by the network-time offset, when one exists for this boot. */

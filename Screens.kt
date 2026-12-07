@@ -2287,6 +2287,63 @@ class SettingsScreen(private val a: MainActivity) {
             12f, C.warn
         )
         ntpWarn.visibility = if (prefs.getBoolean("ntp_on", true)) View.GONE else View.VISIBLE
+        // Build 150: NTP status line — last sync time, clock offset and the
+        // host that answered, so the user can check the network time
+        // directly. Refreshed when the card is shown, when the toggle
+        // changes, and after a manual check.
+        val ntpStatus = a.tv("", 12f, C.muted)
+        val ntpCheckBtn = a.outlineBtn(L.t("Check now", "এখনই যাচাই করো"), C.primary)
+        fun updateNtpStatus() {
+            val on = prefs.getBoolean("ntp_on", true)
+            ntpCheckBtn.isEnabled = on
+            ntpCheckBtn.alpha = if (on) 1f else 0.4f
+            if (!on) {
+                ntpStatus.text = L.t(
+                    "NTP is off — the lock runs on the phone clock.",
+                    "NTP বন্ধ — লক ফোনের ঘড়িতে চলবে।"
+                )
+                return
+            }
+            val off = Store.ntpOffset(a)
+            if (off == null) {
+                ntpStatus.text = L.t(
+                    "Not synced yet — turn on the internet and check now.",
+                    "এখনো সময় মেলেনি — ইন্টারনেট চালু করে এখনই যাচাই করুন।"
+                )
+                return
+            }
+            val at = Store.ntpLastSyncAt(a)
+            val whenTxt = if (at > 0) {
+                val now = Calendar.getInstance()
+                val then = Calendar.getInstance().apply { timeInMillis = at }
+                if (now.get(Calendar.YEAR) == then.get(Calendar.YEAR) &&
+                    now.get(Calendar.DAY_OF_YEAR) == then.get(Calendar.DAY_OF_YEAR)
+                ) L.t("today ", "আজ ") + fmtClock(at) else fmtDate(at) + " " + fmtClock(at)
+            } else ""
+            // offset = network time minus phone clock: positive means the
+            // phone clock is behind, negative means it is ahead.
+            val offTxt = if (Math.abs(off) < 1000) {
+                L.t("clock matches", "ঘড়ি মিলে গেছে")
+            } else {
+                val sec = L.num(String.format(Locale.US, "%.1f", Math.abs(off) / 1000.0))
+                if (off > 0) L.t("phone clock is $sec s behind", "ফোনের ঘড়ি $sec সেকেন্ড পিছিয়ে")
+                else L.t("phone clock is $sec s ahead", "ফোনের ঘড়ি $sec সেকেন্ড এগিয়ে")
+            }
+            val host = Store.ntpLastHost(a)
+            val hostTxt = if (host != null) " · $host" else ""
+            ntpStatus.text = L.t(
+                "Last check: $whenTxt · $offTxt$hostTxt",
+                "শেষ যাচাই: $whenTxt · $offTxt$hostTxt"
+            )
+        }
+        ntpCheckBtn.setOnClickListener {
+            ntpCheckBtn.isEnabled = false
+            ntpCheckBtn.alpha = 0.4f
+            ntpStatus.text = L.t("Checking…", "যাচাই হচ্ছে…")
+            NtpTime.sync(a) {
+                updateNtpStatus()
+            }
+        }
         strictCard.addView(
             glowOption(
                 L.t("Network time check", "নেটওয়ার্ক সময় যাচাই"),
@@ -2296,10 +2353,18 @@ class SettingsScreen(private val a: MainActivity) {
             ) { v ->
                 prefs.edit().putBoolean("ntp_on", v).apply()
                 ntpWarn.visibility = if (v) View.GONE else View.VISIBLE
+                updateNtpStatus()
             },
             lp(MATCH, WRAP, t = a.dp(2))
         )
         strictCard.addView(ntpWarn, lp(MATCH, WRAP, t = a.dp(4)))
+        val ntpRow = LinearLayout(a)
+        ntpRow.orientation = LinearLayout.HORIZONTAL
+        ntpRow.gravity = Gravity.CENTER_VERTICAL
+        ntpRow.addView(ntpStatus, lp(0, WRAP, weight = 1f))
+        ntpRow.addView(ntpCheckBtn, lp(WRAP, WRAP, l = a.dp(8)))
+        strictCard.addView(ntpRow, lp(MATCH, WRAP, t = a.dp(8)))
+        updateNtpStatus()
         // New-app install block (build 120): during a lock, a new app cannot
         // be installed and PowerLock itself cannot be updated — updating it
         // mid-lock would remove the lock. Updates to other apps, Play Store
