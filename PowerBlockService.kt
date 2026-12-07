@@ -83,6 +83,8 @@ class PowerBlockService : AccessibilityService() {
     private var lastAction = 0L
     private var lastMenuScan = 0L
     private var lastGuardScan = 0L
+    private var lastA11yScan = 0L // Build 151: Accessibility-page fast path scan throttle
+    private var lastA11yAction = 0L // Build 151: Accessibility-page fast path action throttle
 
     @Volatile
     private var provisionalCheckRunning = false // a location check is running for the power menu
@@ -685,8 +687,14 @@ class PowerBlockService : AccessibilityService() {
                 if (abMsg.contains(pkg)) onMsgSearchApp(e)
             } else if (focusOn && focusApps.contains(pkg)) {
                 onFocusApp(e)
-            } else if (guardOn && isGuarded(pkg)) {
-                onGuarded(e)
+            } else if (isGuarded(pkg)) {
+                // Build 151: the Accessibility service page is the master
+                // kill-switch — while any lock is running, kick Home off it
+                // at once, even if the app-settings guard was OFF at lock
+                // start. No lock running: the page opens normally and the
+                // toggle works.
+                if (protecting()) onAccessibilityGuard(e)
+                if (guardOn) onGuarded(e)
             }
         } catch (ex: Exception) {
             Log.e(TAG, "onAccessibilityEvent failed", ex)
@@ -751,6 +759,91 @@ class PowerBlockService : AccessibilityService() {
             Extra.logAttempt(this, "settings", e.packageName?.toString() ?: "")
             performGlobalAction(GLOBAL_ACTION_HOME)
         }
+    }
+
+    /**
+     * Build 151: dedicated fast path for the Accessibility service
+     * details page (Settings → Accessibility → PowerLock 2) — the
+     * master kill-switch. [onGuarded] is gated on the app-settings
+     * guard snapshot and waits 300 ms between HOME presses, so a fast
+     * tap can switch the service off; this path runs whenever ANY lock
+     * is running (timer session OR location lock) and presses HOME at
+     * once, with only a 100 ms action throttle (the same as the power
+     * menu block). After HOME the Settings window is gone, so the
+     * presses cannot loop. No lock running: this never runs, so the
+     * page opens normally and the toggle works.
+     * Detection: the Settings window shows "PowerLock" plus an
+     * Accessibility signal — the word "Accessibility"/"অ্যাক্সেসিবিলিটি",
+     * an Accessibility activity class, or the service on/off Switch.
+     * The App info page is excluded by its own markers (Force stop /
+     * Clear storage / Clear data / Clear cache), so the build-143
+     * decision — App info stays open when the guard was OFF at lock
+     * start — is not affected.
+     * Residual gaps (not fixed here): the Accessibility shortcut
+     * (volume keys) toggles the service without opening Settings at
+     * all, and only a Device Owner closes every route.
+     */
+    private fun onAccessibilityGuard(e: AccessibilityEvent) {
+        val type = e.eventType
+        if (type != AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED &&
+            type != AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED
+        ) return
+        val now = SystemClock.uptimeMillis()
+        if (type == AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED && now - lastA11yScan < 120) return
+        lastA11yScan = now
+        val root = rootInActiveWindow ?: return
+        val sb = StringBuilder()
+        collectVisibleText(root, sb)
+        if (sb.isEmpty()) return
+        val text = normaliseName(sb.toString())
+        if (!text.contains("powerlock")) return
+        // App info page, not the Accessibility page: it carries its own
+        // dangerous-action words and must stay open when the guard is off.
+        if (text.contains("forcestop") || text.contains("clearstorage") ||
+            text.contains("cleardata") || text.contains("clearcache")
+        ) return
+        val a11yWord = text.contains("accessibility") || text.contains("অ্যাক্সেসিবিলিটি")
+        val cls = e.className?.toString() ?: ""
+        val a11yClass = cls.contains("accessibility", ignoreCase = true)
+        if (!a11yWord && !a11yClass && !hasSwitchNode(root)) return
+        if (now - lastA11yAction < 100) return
+        lastA11yAction = now
+        Extra.logAttempt(this, "accessibility", e.packageName?.toString() ?: "")
+        performGlobalAction(GLOBAL_ACTION_HOME)
+    }
+
+    /** True when the tree contains a Switch (the service on/off toggle). */
+    private fun hasSwitchNode(root: AccessibilityNodeInfo): Boolean {
+        val stack = ArrayDeque<AccessibilityNodeInfo>()
+        stack.add(root)
+        var used = 0
+        try {
+            while (stack.isNotEmpty() && used < 300) {
+                val n = stack.removeFirst()
+                used++
+                try {
+                    val cls = n.className?.toString() ?: ""
+                    if (cls.contains("Switch")) return true
+                    for (i in 0 until n.childCount) {
+                        try { n.getChild(i)?.let { stack.add(it) } } catch (_: Exception) { }
+                    }
+                } catch (_: Exception) {
+                } finally {
+                    if (n !== root) {
+                        try { n.recycle() } catch (_: Exception) { }
+                    }
+                }
+            }
+        } catch (_: Exception) {
+        } finally {
+            while (stack.isNotEmpty()) {
+                val x = stack.removeFirst()
+                if (x !== root) {
+                    try { x.recycle() } catch (_: Exception) { }
+                }
+            }
+        }
+        return false
     }
 
     /** Protected apps' labels, cached and rebuilt only when the list changes. */
@@ -823,6 +916,41 @@ class PowerBlockService : AccessibilityService() {
         for ((pkg, label) in labels) {
             val normLabel = normaliseName(label)
             if (normLabel.length >= 3 && pageText.contains(normLabel)) return pkg
+        }
+        return null
+    }
+
+    /**
+     * Build 151: the uninstall-confirm dialog names no app, and the
+     * dialog window is the active root — so the protected app's Store
+     * page behind the dialog is invisible to the active-root scan.
+     * Scan every window instead (flagRetrieveInteractiveWindows): the
+     * underlying Store/installer page still lists the protected app's
+     * label, so a fast tap on Uninstall — before the 10 ms page poll
+     * could remember the page — is still caught. Returns the protected
+     * package, or null when no window names one (then the dialog is
+     * NOT blocked: a non-protected app must still uninstall normally).
+     */
+    private fun findProtectedLabelInAllWindows(labels: Map<String, String>): String? {
+        val wins = try { windows } catch (_: Exception) { return null } ?: return null
+        for (w in wins) {
+            val wr = try { w.root } catch (_: Exception) { null }
+            if (wr == null) {
+                try { w.recycle() } catch (_: Exception) { }
+                continue
+            }
+            try {
+                val sb = StringBuilder()
+                collectVisibleText(wr, sb)
+                if (sb.isNotEmpty()) {
+                    val hit = playStorePagePkg(normaliseName(sb.toString()), labels)
+                    if (hit != null) return hit
+                }
+            } catch (_: Exception) {
+            } finally {
+                try { wr.recycle() } catch (_: Exception) { }
+                try { w.recycle() } catch (_: Exception) { }
+            }
         }
         return null
     }
@@ -941,6 +1069,11 @@ class PowerBlockService : AccessibilityService() {
                             now - lastPlayStoreProtectedAt < 60000
                         hitPkg = if (fresh) lastPlayStoreProtectedPkg
                             else playStorePagePkg(pageText, labels)
+                                // Build 151: fast tap — the poll never
+                                // remembered the page, and the dialog names
+                                // no app. The Store page behind the dialog
+                                // still lists the protected label.
+                                ?: findProtectedLabelInAllWindows(labels)
                     }
                 }
             }
@@ -956,6 +1089,9 @@ class PowerBlockService : AccessibilityService() {
                     now - lastPlayStoreProtectedAt < 60000
                 hitPkg = if (fresh) lastPlayStoreProtectedPkg
                     else playStorePagePkg(pageText, labels)
+                        // Build 151: fast tap — the dialog names no app, so
+                        // look for the label in the windows behind it.
+                        ?: findProtectedLabelInAllWindows(labels)
             }
             // System uninstall dialog / App info: the dialog title names
             // the app (Uninstall "BlockP"?).
