@@ -91,7 +91,7 @@ object Extra {
 
     /** Build number, bumped on every push — shown in Settings so the user can
      * confirm which build is installed. A String because L.num takes a String. */
-    const val BUILD_ID = "147"
+    const val BUILD_ID = "148"
 
     // ---------- extend time (never reduce) ----------
 
@@ -1398,13 +1398,15 @@ private fun MainActivity.customExtend(done: () -> Unit) {
 
 /**
  * Site block card: on/off switch + editable blocked-domain list. The VPN
- * itself runs only while a lock is active. While a session runs the list is
+ * itself runs only while a lock is active. While a lock is active the list is
  * add-only, like the app-block lists: domains can be added, not removed.
  */
 fun MainActivity.siteBlockCard(): View {
     val c = card()
     c.addView(section(L.t("Site block", "সাইট ব্লক")))
-    val locked = Store.isActive(this)
+    // Build 148: also locked during a location-only lock — removing a
+    // blocked domain/keyword mid-lock would weaken the site block.
+    val locked = Store.isActive(this) || Store.isLocProtecting(this)
     val on = Extra.siteOn(this)
     lateinit var sw: PremiumSwitch
     sw = toggle(on) { v ->
@@ -1547,8 +1549,8 @@ fun MainActivity.siteBlockCard(): View {
         remove.setPadding(dp(8), dp(8), dp(8), dp(8))
         remove.pressFeedback()
         remove.setOnClickListener {
-            if (Store.isActive(this)) {
-                toast(L.t("Locked while a session is active — you can still add domains", "সেশন চলাকালীন সরানো যাবে না — তবে নতুন ডোমেইন যোগ করা যাবে"))
+            if (Store.isActive(this) || Store.isLocProtecting(this)) {
+                toast(L.t("Locked while a lock is active — you can still add domains", "লক চলাকালীন সরানো যাবে না — তবে নতুন ডোমেইন যোগ করা যাবে"))
             } else {
                 Extra.removeSiteDomain(this, d)
                 go(3)
@@ -1559,7 +1561,7 @@ fun MainActivity.siteBlockCard(): View {
     }
     if (locked) {
         c.addView(
-            tv(L.t("While a session runs, domains cannot be removed here — but new ones can be added below.", "সেশন চলাকালীন এখান থেকে সরানো যাবে না — তবে নিচে নতুন যোগ করা যাবে।"), 12f, C.warn),
+            tv(L.t("While a lock is active, domains cannot be removed here — but new ones can be added below.", "লক চলাকালীন এখান থেকে সরানো যাবে না — তবে নিচে নতুন যোগ করা যাবে।"), 12f, C.warn),
             lp(MATCH, WRAP, t = dp(8))
         )
     }
@@ -1611,8 +1613,8 @@ fun MainActivity.siteBlockCard(): View {
         remove.setPadding(dp(8), dp(8), dp(8), dp(8))
         remove.pressFeedback()
         remove.setOnClickListener {
-            if (Store.isActive(this)) {
-                toast(L.t("Locked while a session is active — you can still add keywords", "সেশন চলাকালীন সরানো যাবে না — তবে নতুন কিওয়ার্ড যোগ করা যাবে"))
+            if (Store.isActive(this) || Store.isLocProtecting(this)) {
+                toast(L.t("Locked while a lock is active — you can still add keywords", "লক চলাকালীন সরানো যাবে না — তবে নতুন কিওয়ার্ড যোগ করা যাবে"))
             } else {
                 Extra.removeSiteKeyword(this, k)
                 SiteBlockService.sync(this) // reload the list in the running VPN
@@ -1624,7 +1626,7 @@ fun MainActivity.siteBlockCard(): View {
     }
     if (locked) {
         c.addView(
-            tv(L.t("While a session runs, keywords cannot be removed here — but new ones can be added below.", "সেশন চলাকালীন এখান থেকে সরানো যাবে না — তবে নিচে নতুন যোগ করা যাবে।"), 12f, C.warn),
+            tv(L.t("While a lock is active, keywords cannot be removed here — but new ones can be added below.", "লক চলাকালীন এখান থেকে সরানো যাবে না — তবে নিচে নতুন যোগ করা যাবে।"), 12f, C.warn),
             lp(MATCH, WRAP, t = dp(8))
         )
     }
@@ -1961,7 +1963,9 @@ private fun MainActivity.addSiteKeywordDialog() {
 fun MainActivity.uninstallBlockCard(): View {
     val c = card()
     c.addView(section(L.t("Uninstall block", "আনইনস্টল ব্লক")))
-    val locked = Store.isActive(this)
+    // Build 148: dim the remove button during a location lock too (the
+    // click handler below already refuses while protection is on).
+    val locked = Store.isActive(this) || Store.isLocProtecting(this)
     val active = UninstallBlock.isActive(this)
     c.addView(
         row(
@@ -2246,7 +2250,8 @@ fun MainActivity.focusCard(): View {
     val c = card()
     c.addView(section(L.t("Focus mode", "ফোকাস মোড")))
     val st = Store.settings(this)
-    val locked = Store.isActive(this)
+    // Build 148: also locked during a location-only lock.
+    val locked = Store.isActive(this) || Store.isLocProtecting(this)
     val sw = toggle(st.getBoolean("focus_on", false)) { v -> st.edit().putBoolean("focus_on", v).apply() }
     if (locked) sw.isEnabled = false
     c.addView(
@@ -2260,8 +2265,8 @@ fun MainActivity.focusCard(): View {
     val count = Extra.focusApps(this).size
     val pick = outlineBtn(L.t("Choose apps ($count selected)", "অ্যাপ বাছুন ($count টি নির্বাচিত)"), C.primary)
     pick.setOnClickListener {
-        if (Store.isActive(this)) {
-            toast(L.t("Locked while a session is active", "সেশন চলাকালীন বদলানো যাবে না"))
+        if (Store.isActive(this) || Store.isLocProtecting(this)) {
+            toast(L.t("Locked while a lock is active", "লক চলাকালীন বদলানো যাবে না"))
         } else {
             appPicker { go(3) }
         }
@@ -2269,7 +2274,7 @@ fun MainActivity.focusCard(): View {
     c.addView(pick, lp(MATCH, dp(48), t = dp(10)))
     c.addView(
         tv(
-            if (locked) L.t("Locked while a session is active.", "সেশন চলাকালীন বদলানো যাবে না।")
+            if (locked) L.t("Locked while a lock is active.", "লক চলাকালীন বদলানো যাবে না।")
             else L.t("Phone, dialer and emergency apps are never listed. Changes apply from the next session.", "ফোন, ডায়ালার ও জরুরি অ্যাপ তালিকায় আসে না। পরিবর্তন পরের সেশন থেকে কার্যকর।"),
             12f, if (locked) C.warn else C.muted
         ),
@@ -2340,7 +2345,8 @@ fun MainActivity.protectionIntroCard(): View {
     val c = card()
     c.addView(section(L.t("App block", "অ্যাপ ব্লক")))
     val st = Store.settings(this)
-    val locked = Store.isActive(this)
+    // Build 148: also locked during a location-only lock.
+    val locked = Store.isActive(this) || Store.isLocProtecting(this)
     val sw = toggle(Extra.appBlockOn(this)) { v -> st.edit().putBoolean("ab_on", v).apply() }
     if (locked) sw.isEnabled = false
     c.addView(
@@ -2355,7 +2361,7 @@ fun MainActivity.protectionIntroCard(): View {
     c.addView(
         tv(
             when {
-                locked -> L.t("Locked while a session is active.", "সেশন চলাকালীন বদলানো যাবে না।")
+                locked -> L.t("Locked while a lock is active.", "লক চলাকালীন বদলানো যাবে না।")
                 !accOn -> L.t("Accessibility is off — app block needs it. Turn it on from Settings.", "Accessibility বন্ধ — অ্যাপ ব্লকের জন্য এটা লাগবে। সেটিংস থেকে চালু করুন।")
                 else -> L.t("Blocks apply while a lock session (or location lock) is running.", "লক সেশন (বা লোকেশন লক) চলাকালীন ব্লক কাজ করবে।")
             },
@@ -2394,19 +2400,20 @@ fun MainActivity.appBlockModeCard(mode: String): View {
         "msg" -> Extra.appBlockMsg(this).size
         else -> Extra.appBlockReels(this).size
     }
-    val locked = Store.isActive(this)
+    // Build 148: also locked during a location-only lock.
+    val locked = Store.isActive(this) || Store.isLocProtecting(this)
     val pick = outlineBtn(L.t("Choose apps ($count selected)", "অ্যাপ বাছুন ($count টি নির্বাচিত)"), C.primary)
     pick.setOnClickListener {
         // adding only strengthens the lock, so it stays allowed during a
         // session — the picker just won't let an already-blocked app be unchecked
-        appBlockPicker(mode, Store.isActive(this)) { go(4) }
+        appBlockPicker(mode, Store.isActive(this) || Store.isLocProtecting(this)) { go(4) }
     }
     c.addView(pick, lp(MATCH, dp(48), t = dp(10)))
     val pkgBtn = outlineBtn(L.t("Add by package name", "প্যাকেজ নাম দিয়ে অ্যাড করুন"), C.primary)
     pkgBtn.setOnClickListener { addPackageDialog(mode) { go(4) } }
     c.addView(pkgBtn, lp(MATCH, dp(48), t = dp(8)))
     if (locked) {
-        c.addView(tv(L.t("While a session runs, apps can only be added, not removed.", "সেশন চলাকালীন শুধু অ্যাপ যোগ করা যাবে, সরানো যাবে না।"), 12f, C.warn), lp(MATCH, WRAP, t = dp(8)))
+        c.addView(tv(L.t("While a lock is active, apps can only be added, not removed.", "লক চলাকালীন শুধু অ্যাপ যোগ করা যাবে, সরানো যাবে না।"), 12f, C.warn), lp(MATCH, WRAP, t = dp(8)))
     }
     return c
 }
@@ -2428,7 +2435,8 @@ fun MainActivity.whitelistCard(): View {
         ),
         lp(MATCH, WRAP, t = dp(6))
     )
-    val locked = Store.isActive(this)
+    // Build 148: also locked during a location-only lock.
+    val locked = Store.isActive(this) || Store.isLocProtecting(this)
     val row = LinearLayout(this)
     row.gravity = Gravity.CENTER_VERTICAL
     row.addView(tv(L.t("Whitelist mode", "হোয়াইটলিস্ট মোড"), 16f, C.text, 1), lp(0, WRAP, weight = 1f))
@@ -2485,7 +2493,7 @@ fun MainActivity.whitelistCard(): View {
         c.addView(tv(L.t("No apps chosen yet — only the home screen and the phone dialer will work during a lock.", "এখনো কোনো অ্যাপ বাছা হয়নি — লক চলাকালীন শুধু হোম স্ক্রিন আর ফোন ডায়ালার চলবে।"), 12f, C.warn), lp(MATCH, WRAP, t = dp(8)))
     }
     if (locked) {
-        c.addView(tv(L.t("While a session runs, the whitelist cannot be changed.", "সেশন চলাকালীন হোয়াইটলিস্ট বদলানো যাবে না।"), 12f, C.warn), lp(MATCH, WRAP, t = dp(8)))
+        c.addView(tv(L.t("While a lock is active, the whitelist cannot be changed.", "লক চলাকালীন হোয়াইটলিস্ট বদলানো যাবে না।"), 12f, C.warn), lp(MATCH, WRAP, t = dp(8)))
     }
     return c
 }
@@ -2498,7 +2506,8 @@ fun MainActivity.installAllowCard(): View {
     // Build 121: the allowlist cannot be changed during a session — adding
     // a package mid-lock would let it be installed, and removing one would
     // weaken the install block. Same rule as the whitelist card.
-    val locked = Store.isActive(this)
+    // Build 148: also locked during a location-only lock.
+    val locked = Store.isActive(this) || Store.isLocProtecting(this)
     c.addView(section(L.t("Install allowlist", "ইনস্টল অনুমতি তালিকা")))
     c.addView(
         tv(
@@ -2949,7 +2958,8 @@ fun MainActivity.lockedAppsCard(mode: String): View {
             }
         )
     )
-    val locked = Store.isActive(this)
+    // Build 148: also locked during a location-only lock.
+    val locked = Store.isActive(this) || Store.isLocProtecting(this)
     val pm = packageManager
     var pkgs = when (mode) {
         "full" -> Extra.appBlockFull(this)
@@ -3016,8 +3026,8 @@ fun MainActivity.lockedAppsCard(mode: String): View {
         remove.setPadding(dp(8), dp(8), dp(8), dp(8))
         remove.pressFeedback()
         remove.setOnClickListener {
-            if (Store.isActive(this)) {
-                toast(L.t("Locked while a session is active", "সেশন চলাকালীন বদলানো যাবে না"))
+            if (Store.isActive(this) || Store.isLocProtecting(this)) {
+                toast(L.t("Locked while a lock is active", "লক চলাকালীন বদলানো যাবে না"))
             } else {
                 when (mode) {
                     "full" -> Extra.setAppBlockFull(this, Extra.appBlockFull(this) - row.pkg)
@@ -3032,7 +3042,7 @@ fun MainActivity.lockedAppsCard(mode: String): View {
         c.addView(r, lp(MATCH, WRAP, t = dp(4)))
     }
     if (locked) {
-        c.addView(tv(L.t("While a session runs, apps cannot be removed here — but new ones can be added above.", "সেশন চলাকালীন এখান থেকে সরানো যাবে না — তবে ওপরে নতুন যোগ করা যাবে।"), 12f, C.warn), lp(MATCH, WRAP, t = dp(8)))
+        c.addView(tv(L.t("While a lock is active, apps cannot be removed here — but new ones can be added above.", "লক চলাকালীন এখান থেকে সরানো যাবে না — তবে ওপরে নতুন যোগ করা যাবে।"), 12f, C.warn), lp(MATCH, WRAP, t = dp(8)))
     }
     return c
 }

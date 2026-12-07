@@ -2226,7 +2226,8 @@ class SettingsScreen(private val a: MainActivity) {
         // strict protection
         val strictCard = a.card()
         strictCard.addView(a.section(L.t("Strict protection", "কঠোর সুরক্ষা")))
-        val locked = Store.isActive(a)
+        // Build 148: locked while a lock is active — timer session OR location lock.
+        val locked = Store.isActive(a) || Store.isLocProtecting(a)
         val prefs = Store.settings(a)
         strictCard.addView(
             glowOption(
@@ -2298,7 +2299,7 @@ class SettingsScreen(private val a: MainActivity) {
             ) { v -> prefs.edit().putBoolean("install_guard", v).apply() },
             lp(MATCH, WRAP, t = a.dp(2))
         )
-        val note = if (locked) L.t("Locked while a session is active.", "সেশন চলাকালীন বদলানো যাবে না।")
+        val note = if (locked) L.t("Locked while a lock is active.", "লক চলাকালীন বদলানো যাবে না।")
         else L.t("Changes apply from the next session.", "পরিবর্তন পরের সেশন থেকে কার্যকর হবে।")
         strictCard.addView(a.tv(note, 12f, if (locked) C.warn else C.muted), lp(MATCH, WRAP, t = a.dp(8)))
         col.addView(strictCard, lp(MATCH, WRAP, b = a.dp(12)))
