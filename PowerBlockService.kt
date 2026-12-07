@@ -546,7 +546,11 @@ class PowerBlockService : AccessibilityService() {
             if (Store.needsNtpCheck(this)) return true
             return Store.realNow(this) < endAt
         }
-        return System.currentTimeMillis() < endAt
+        // Build 147: anchor-less sessions (older builds) used the raw wall
+        // clock here while Store.sessionTimeLeft uses the NTP-corrected
+        // realNow() — use the same corrected clock. With NTP off, realNow()
+        // is the wall clock, so nothing changes there.
+        return Store.realNow(this) < endAt
     }
 
     private fun protecting(): Boolean = (active && sessionTimeLeft()) || locProtecting

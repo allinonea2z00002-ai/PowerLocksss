@@ -91,7 +91,7 @@ object Extra {
 
     /** Build number, bumped on every push — shown in Settings so the user can
      * confirm which build is installed. A String because L.num takes a String. */
-    const val BUILD_ID = "146"
+    const val BUILD_ID = "147"
 
     // ---------- extend time (never reduce) ----------
 
@@ -104,7 +104,16 @@ object Extra {
         val end = p.getLong("end", 0)
         val newEnd = end + addMs
         if (newEnd - start > MAX_MIN * 60_000L) return 2
-        p.edit().putLong("end", newEnd).putLong("total", newEnd - start).apply()
+        // Build 147: the expiry checks run on the elapsed anchor, so the
+        // anchor must move too — otherwise the session still ends at the
+        // original time. endElapsed is 0 for legacy sessions (no anchor);
+        // shifting 0 would invent a bogus one, so only shift an existing
+        // anchor. The service re-reads endElapsed via its lock-prefs
+        // listener (readState), so its cached copy picks this up.
+        val endElapsed = p.getLong("endElapsed", 0)
+        val e = p.edit().putLong("end", newEnd).putLong("total", newEnd - start)
+        if (endElapsed > 0) e.putLong("endElapsed", endElapsed + addMs)
+        e.apply()
         Store.kickService(ctx)
         return 0
     }
@@ -897,6 +906,12 @@ object Extra {
 
     /** Best recent location, or a fresh single fix (up to 20 s). Calls back on the main thread. */
     @SuppressLint("MissingPermission")
+    /** A last-known fix is only usable while it is under 2 minutes old — the
+     * same gate the unlock path already uses. A stale fix is not a fix: the
+     * caller must treat it as "no location" and hold the lock state. */
+    private fun freshLast(last: Location?): Location? =
+        if (last != null && System.currentTimeMillis() - last.time < 120_000L) last else null
+
     fun currentLocation(ctx: Context, cb: (Location?) -> Unit) {
         val m = ctx.getSystemService(Context.LOCATION_SERVICE) as LocationManager
         var best: Location? = null
@@ -954,7 +969,9 @@ object Extra {
             Log.e(TAG, "request location failed", e)
         }
         if (!asked) {
-            cb(last)
+            // Build 147: no provider enabled — a stale last-known fix must
+            // not be delivered as a location (see freshLast).
+            cb(freshLast(last))
             return
         }
         handler.postDelayed({
@@ -965,7 +982,9 @@ object Extra {
                 } catch (e: Exception) {
                     Log.e(TAG, "remove updates failed", e)
                 }
-                cb(last)
+                // Build 147: the 20 s timeout falls back to the last-known
+                // fix only while it is still fresh (see freshLast).
+                cb(freshLast(last))
             }
         }, 20_000L)
     }
@@ -984,6 +1003,12 @@ object PlaceWatcher {
     private val lastInside = HashMap<Long, Boolean>()
     private val lastDist = HashMap<Long, Float>()
     private val lastAlert = HashMap<Long, String>() // "enter" or "leave"
+
+    // Build 147: arrival needs 2 consecutive inside fixes — one jittered
+    // fix must not end an unlock session. In-memory only: process death
+    // resets the count, which is the safe direction.
+    private var arrivalHits = 0
+    private var arrivalTargetKey: String? = null
 
     private val listener = object : LocationListener {
         override fun onLocationChanged(location: Location) {
@@ -1088,12 +1113,22 @@ object PlaceWatcher {
     private fun checkUnlockArrival(ctx: Context, loc: Location) {
         // Build 146: a mock fix must never end an unlock session.
         if (Extra.isMockFix(loc)) return
-        val target = Store.unlockTarget(ctx) ?: return
-        if (!Store.isActive(ctx)) return
+        val target = Store.unlockTarget(ctx) ?: run { arrivalHits = 0; arrivalTargetKey = null; return }
+        if (!Store.isActive(ctx)) { arrivalHits = 0; arrivalTargetKey = null; return }
+        // Build 147: a new destination restarts the count.
+        val key = "${target.lat},${target.lng}"
+        if (key != arrivalTargetKey) { arrivalTargetKey = key; arrivalHits = 0 }
         val res = FloatArray(1)
         Location.distanceBetween(loc.latitude, loc.longitude, target.lat, target.lng, res)
         if (res[0] <= target.radius) {
+            // Build 147: one jittered fix must not end the session — need
+            // 2 consecutive inside fixes; an outside fix resets the count.
+            arrivalHits++
+            if (arrivalHits < 2) return
+            arrivalHits = 0
             if (Store.finalizeByLocation(ctx)) notifyUnlocked(ctx, target)
+        } else {
+            arrivalHits = 0
         }
     }
 
@@ -1165,6 +1200,10 @@ object PlaceWatcher {
                 Extra.noteMockRejected(ctx)
                 return
             }
+            // Build 147: a fix older than 2 minutes is never trusted to set
+            // or clear the lock — a stale "away" fix must not open it.
+            // Rejection means "no fix": the lock state simply holds.
+            if (System.currentTimeMillis() - loc.time > 120_000L) return
             // Presence-based protection: at a saved place the power menu is blocked, away it is not.
             // No Home session is involved at all — the single location switch is the only setting.
             var protect = false
@@ -1173,18 +1212,21 @@ object PlaceWatcher {
                 val res = FloatArray(1)
                 Location.distanceBetween(loc.latitude, loc.longitude, pl.lat, pl.lng, res)
                 val d = res[0]
-                val inside = d <= pl.radius
-                val outside = d > pl.radius * 1.3f
-                if (pl.mode == PLACE_MODE_OUTSIDE) {
-                    // Lock while away: outside the place = blocked, back inside = unblocked.
-                    if (outside) protect = true
-                } else {
-                    // Lock while here: inside the place = blocked, left = unblocked.
-                    if (inside) protect = true
-                }
-                // ---- entry / exit history (hysteresis so GPS jitter at the edge does not flap) ----
+                // Build 147: the lock decision itself uses the same
+                // hysteresis as the history state machine below — once
+                // inside, the place counts as "inside" until
+                // d > radius * 1.3, so one jittered fix at the edge cannot
+                // drop the lock. Entering still needs d <= radius.
                 val prevIn = lastInside[pl.id]
                 val nowIn = if (prevIn == true) d <= pl.radius * 1.3f else d <= pl.radius
+                if (pl.mode == PLACE_MODE_OUTSIDE) {
+                    // Lock while away: outside the place = blocked, back inside = unblocked.
+                    if (!nowIn) protect = true
+                } else {
+                    // Lock while here: inside the place = blocked, left = unblocked.
+                    if (nowIn) protect = true
+                }
+                // ---- entry / exit history (hysteresis so GPS jitter at the edge does not flap) ----
                 if (prevIn == null) lastInside[pl.id] = nowIn
                 else if (prevIn != nowIn) {
                     lastInside[pl.id] = nowIn
