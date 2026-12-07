@@ -1322,6 +1322,20 @@ class PowerBlockService : AccessibilityService() {
         } catch (e: Exception) { false }
     }
 
+    /** True for a system app (FLAG_SYSTEM) — the same determination as
+     * [isSystemComponent], without the no-launcher-icon requirement.
+     * Build 149: the "launcher" / "systemui" / "navigation" / "upslide" /
+     * "hiboard" name rules in [isWhitelisted] only exempt system apps, so a
+     * sideloaded app whose package name merely contains one of those words
+     * can no longer slip through. Real launchers are still allowed by the
+     * CATEGORY_HOME check, which runs before those rules. */
+    private fun isSystemApp(pkg: String): Boolean {
+        return try {
+            val ai = packageManager.getApplicationInfo(pkg, 0)
+            (ai.flags and ApplicationInfo.FLAG_SYSTEM) != 0
+        } catch (e: Exception) { false }
+    }
+
     /** The default dialer package (cached): calls must always work. */
     private fun resolveDialerPkg(): String? {
         if (dialerPkg != null) return dialerPkg
@@ -1343,14 +1357,19 @@ class PowerBlockService : AccessibilityService() {
      * (isSystemComponent) — that is the general fix for Vivo's upslide and
      * hiboard, whose names do not say navigation or launcher.
      * Build 134: the in-app PDF reader replaced the external viewer,
-     * so the viewer exemption is gone — books open inside PowerLock now. */
+     * so the viewer exemption is gone — books open inside PowerLock now.
+     * Build 149: the "launcher" / "systemui" / "navigation" / "upslide" /
+     * "hiboard" name rules below only exempt SYSTEM apps (isSystemApp) — a
+     * sideloaded app with one of those words in its name is blocked. The
+     * CATEGORY_HOME launcher check above runs first and is unchanged, so a
+     * real launcher can never be blocked by this change. */
     private fun isWhitelisted(pkg: String): Boolean {
         if (pkg == packageName) return true
         if (wlApps.contains(pkg)) return true
         if (resolveHomePkgs().contains(pkg)) return true
-        if (pkg.contains("launcher")) return true
-        if (pkg.contains("systemui") || pkg.contains("navigation")) return true
-        if (pkg.contains("upslide") || pkg.contains("hiboard")) return true
+        if (pkg.contains("launcher") && isSystemApp(pkg)) return true
+        if ((pkg.contains("systemui") || pkg.contains("navigation")) && isSystemApp(pkg)) return true
+        if ((pkg.contains("upslide") || pkg.contains("hiboard")) && isSystemApp(pkg)) return true
         if (isSystemComponent(pkg)) return true
         if (pkg == resolveDialerPkg()) return true
         if (pkg == currentImePackage()) return true

@@ -10,10 +10,13 @@ import android.content.Intent
 import android.content.SharedPreferences
 import android.content.pm.PackageManager
 import android.os.Build
+import android.os.Handler
+import android.os.Looper
 import android.os.PowerManager
 import android.os.SystemClock
 import android.provider.Settings
 import android.util.Log
+import android.widget.Toast
 import org.json.JSONArray
 import org.json.JSONObject
 import java.net.DatagramPacket
@@ -317,14 +320,16 @@ object Dnd {
 /**
  * Network time (SNTP, build 111): the real time from the internet, so a
  * changed phone clock cannot end a lock early after a reboot. One tiny UDP
- * request to time.google.com — no library, no account, ~1 KB, and it runs
+ * request — no library, no account, ~1 KB, and it runs
  * only when needed (lock start, service start after a boot), never
  * continuously, so the phone does not slow down. Runs on a background
  * thread; a failed check simply leaves the offset unset and the phone's
  * clock is used — a failed check never blocks the lock.
+ * Build 149: fallback hosts, tried in order — if time.google.com is
+ * blocked, Cloudflare answers, then the NTP pool. First reply wins.
  */
 object NtpTime {
-    private const val NTP_HOST = "time.google.com"
+    private val NTP_HOSTS = arrayOf("time.google.com", "time.cloudflare.com", "pool.ntp.org")
     private const val NTP_PORT = 123
     private const val TIMEOUT_MS = 3000
     private const val NTP_EPOCH_OFFSET = 2208988800L // seconds 1900 -> 1970
@@ -351,11 +356,22 @@ object NtpTime {
         }.apply { isDaemon = true }.start()
     }
 
-    /** NTP time minus wall clock, in ms — null when the query fails. */
+    /** NTP time minus wall clock, in ms — null when every host fails. */
     private fun queryOffset(): Long? {
+        for (host in NTP_HOSTS) {
+            try {
+                queryHost(host)?.let { return it }
+            } catch (_: Exception) {
+            }
+        }
+        return null
+    }
+
+    /** One SNTP query to one host — null when it fails or times out. */
+    private fun queryHost(host: String): Long? {
         val buffer = ByteArray(48)
         buffer[0] = 0x1B // SNTP v3, client mode
-        val address = InetAddress.getByName(NTP_HOST)
+        val address = InetAddress.getByName(host)
         val socket = DatagramSocket()
         socket.soTimeout = TIMEOUT_MS
         try {
@@ -617,6 +633,19 @@ object Store {
             clearUnlock(e)
         }
         e.apply()
+        // Build 149: warn when network time is off — the lock then rests on
+        // the wall clock and moving it forward can end the lock early. Warn
+        // only; the lock still starts. Posted to the main thread because
+        // startSession is also called from scheduled/routine starts.
+        if (!st.getBoolean("ntp_on", true)) {
+            val warn = L.t(
+                "Network time check is OFF — this lock relies on the phone clock; moving the clock forward can end it early.",
+                "নেটওয়ার্ক সময় যাচাই বন্ধ — এই লক ফোনের ঘড়ির ওপর চলবে; ঘড়ি এগিয়ে দিলে লক আগেই শেষ হয়ে যাবে।"
+            )
+            Handler(Looper.getMainLooper()).post {
+                try { Toast.makeText(ctx, warn, Toast.LENGTH_LONG).show() } catch (_: Exception) {}
+            }
+        }
         NtpTime.sync(ctx) // fresh network-time offset for this lock (build 111)
         Dnd.apply(ctx) // lock started: silence notifications if the user wants it
         FocusSound.sync(ctx) // lock started: play the chosen focus sound, if any

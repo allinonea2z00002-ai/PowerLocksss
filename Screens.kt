@@ -2276,15 +2276,30 @@ class SettingsScreen(private val a: MainActivity) {
         // corrects a changed phone clock after a reboot. One tiny check at
         // lock start and after a boot — the phone does not slow down.
         // Build 121: locked during a session, like DNS.
+        // Build 149: a warning line under the toggle while it is off — the
+        // lock then rests on the wall clock. It shows/hides live with the
+        // toggle; a toast also warns at lock start (Store.startSession).
+        val ntpWarn = a.tv(
+            L.t(
+                "⚠ Network time check is off — the lock will rely on the phone clock; moving the clock forward can end it early.",
+                "⚠ নেটওয়ার্ক সময় যাচাই বন্ধ আছে — লক ফোনের ঘড়ির ওপর চলবে; ঘড়ি এগিয়ে দিলে লক আগেই শেষ হয়ে যাবে।"
+            ),
+            12f, C.warn
+        )
+        ntpWarn.visibility = if (prefs.getBoolean("ntp_on", true)) View.GONE else View.VISIBLE
         strictCard.addView(
             glowOption(
                 L.t("Network time check", "নেটওয়ার্ক সময় যাচাই"),
                 L.t("Real time from the internet — a changed clock cannot end a lock early.", "ইন্টারনেট থেকে আসল সময় — বদলানো ঘড়ি লক আগেই শেষ করতে পারবে না।"),
                 prefs.getBoolean("ntp_on", true),
                 locked
-            ) { v -> prefs.edit().putBoolean("ntp_on", v).apply() },
+            ) { v ->
+                prefs.edit().putBoolean("ntp_on", v).apply()
+                ntpWarn.visibility = if (v) View.GONE else View.VISIBLE
+            },
             lp(MATCH, WRAP, t = a.dp(2))
         )
+        strictCard.addView(ntpWarn, lp(MATCH, WRAP, t = a.dp(4)))
         // New-app install block (build 120): during a lock, a new app cannot
         // be installed and PowerLock itself cannot be updated — updating it
         // mid-lock would remove the lock. Updates to other apps, Play Store
