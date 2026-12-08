@@ -382,10 +382,12 @@ class PowerBlockService : AccessibilityService() {
     // is still on screen, press Back again every 100 ms (cap 50 tries /
     // 5 s). Stops the moment the dialog is gone — the Store page behind it
     // also names the label, so the check looks for the DIALOG itself (see
-    // isUninstallDialogShowing), never the bare label.
+    // isUninstallDialogShowing), never the bare label. Explicit : Runnable
+    // type: the lambda posts this same Runnable — without it the compiler
+    // hits "Type checking has run into a recursive problem" (run #125).
     private var uninstallBackTries = 0
     private var uninstallBackDeadline = 0L
-    private val uninstallBackRepeat = Runnable {
+    private val uninstallBackRepeat: Runnable = Runnable {
         try {
             val labels = uninstallProtectLabels()
             val stillThere = labels.isNotEmpty() && isUninstallDialogShowing(labels)
@@ -406,8 +408,10 @@ class PowerBlockService : AccessibilityService() {
     // there, keep the screen and check again in 500 ms; hide once it is
     // gone, or after 10 s at the latest (the screen must never stay
     // attached indefinitely — see the note above uninstallOverlayHide).
+    // Explicit : Runnable type: same self-reference as uninstallBackRepeat
+    // (run #125 recursive type-checking error without it).
     private var uninstallHideDeadline = 0L
-    private val uninstallOverlayHideChecked = Runnable {
+    private val uninstallOverlayHideChecked: Runnable = Runnable {
         try {
             val labels = uninstallProtectLabels()
             val stillThere = labels.isNotEmpty() && isUninstallDialogShowing(labels)
