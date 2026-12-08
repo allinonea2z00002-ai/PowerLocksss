@@ -382,25 +382,28 @@ class PowerBlockService : AccessibilityService() {
     // is still on screen, press Back again every 100 ms (cap 50 tries /
     // 5 s). Stops the moment the dialog is gone — the Store page behind it
     // also names the label, so the check looks for the DIALOG itself (see
-    // isUninstallDialogShowing), never the bare label. Explicit : Runnable
-    // type: the lambda posts this same Runnable — without it the compiler
-    // hits "Type checking has run into a recursive problem" (run #125).
+    // isUninstallDialogShowing), never the bare label. Anonymous object
+    // form (not a lambda): the re-post uses `this` — a lambda that posts
+    // its own val name fails to compile ("recursive problem", run #125;
+    // "must be initialized", run #126).
     private var uninstallBackTries = 0
     private var uninstallBackDeadline = 0L
-    private val uninstallBackRepeat: Runnable = Runnable {
-        try {
-            val labels = uninstallProtectLabels()
-            val stillThere = labels.isNotEmpty() && isUninstallDialogShowing(labels)
-            if (stillThere && uninstallBackTries < 50 &&
-                SystemClock.uptimeMillis() < uninstallBackDeadline
-            ) {
-                uninstallBackTries++
-                performGlobalAction(GLOBAL_ACTION_BACK)
-                handler.postDelayed(uninstallBackRepeat, 100)
-            }
-            // Dialog gone (or cap reached): stop. The block screen is taken
-            // down by uninstallOverlayHideChecked, not here.
-        } catch (_: Exception) { }
+    private val uninstallBackRepeat = object : Runnable {
+        override fun run() {
+            try {
+                val labels = uninstallProtectLabels()
+                val stillThere = labels.isNotEmpty() && isUninstallDialogShowing(labels)
+                if (stillThere && uninstallBackTries < 50 &&
+                    SystemClock.uptimeMillis() < uninstallBackDeadline
+                ) {
+                    uninstallBackTries++
+                    performGlobalAction(GLOBAL_ACTION_BACK)
+                    handler.postDelayed(this, 100)
+                }
+                // Dialog gone (or cap reached): stop. The block screen is taken
+                // down by uninstallOverlayHideChecked, not here.
+            } catch (_: Exception) { }
+        }
     }
     // Build 152 checked auto-hide: the block screen must NOT hide after 3 s
     // while the dialog is still up (the old plain 3 s hide did exactly that,
@@ -408,20 +411,22 @@ class PowerBlockService : AccessibilityService() {
     // there, keep the screen and check again in 500 ms; hide once it is
     // gone, or after 10 s at the latest (the screen must never stay
     // attached indefinitely — see the note above uninstallOverlayHide).
-    // Explicit : Runnable type: same self-reference as uninstallBackRepeat
-    // (run #125 recursive type-checking error without it).
+    // Anonymous object form, same reason as uninstallBackRepeat: the
+    // re-post uses `this` (lambda self-reference fails, runs #125/#126).
     private var uninstallHideDeadline = 0L
-    private val uninstallOverlayHideChecked: Runnable = Runnable {
-        try {
-            val labels = uninstallProtectLabels()
-            val stillThere = labels.isNotEmpty() && isUninstallDialogShowing(labels)
-            if (stillThere && SystemClock.uptimeMillis() < uninstallHideDeadline) {
-                handler.postDelayed(uninstallOverlayHideChecked, 500)
-            } else {
-                hideBlockOverlay()
+    private val uninstallOverlayHideChecked = object : Runnable {
+        override fun run() {
+            try {
+                val labels = uninstallProtectLabels()
+                val stillThere = labels.isNotEmpty() && isUninstallDialogShowing(labels)
+                if (stillThere && SystemClock.uptimeMillis() < uninstallHideDeadline) {
+                    handler.postDelayed(this, 500)
+                } else {
+                    hideBlockOverlay()
+                }
+            } catch (_: Exception) {
+                try { hideBlockOverlay() } catch (_: Exception) { }
             }
-        } catch (_: Exception) {
-            try { hideBlockOverlay() } catch (_: Exception) { }
         }
     }
     private val dnsBack = Runnable { try { performGlobalAction(GLOBAL_ACTION_BACK) } catch (_: Exception) { } }
