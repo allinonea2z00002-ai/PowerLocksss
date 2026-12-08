@@ -194,9 +194,14 @@ class PowerBlockService : AccessibilityService() {
     private var lastSiteOverlayAt = 0L
     private var lastSiteOverlayDomain = ""
     // Uninstall protection: apps whose uninstall dialog is blocked instantly,
-    // lock or no lock. Labels are cached and rebuilt only when the list changes.
+    // lock or no lock. Labels are cached and rebuilt when the list changes,
+    // or when the cache is older than 60 s (build 153).
     private var uninstallProtectPkgs: Set<String> = emptySet()
     private var uninstallProtectLabels: Map<String, String> = emptyMap()
+    // Build 153: when the label cache was built. A lookup that failed at
+    // build time (app not installed yet, or mid-update) used to stay wrong
+    // forever — the set never changed, so the cache never rebuilt.
+    private var uninstallProtectLabelsBuiltAt = 0L
     private var lastUninstallScan = 0L
     private var lastUninstallBlock = 0L
     // Play Store uninstall (build 92, the user's text trick): remember which
@@ -897,10 +902,19 @@ class PowerBlockService : AccessibilityService() {
         return false
     }
 
-    /** Protected apps' labels, cached and rebuilt only when the list changes. */
+    /** Protected apps' labels, cached and rebuilt when the list changes or
+     *  when the cache is older than 60 s (build 153). */
     private fun uninstallProtectLabels(): Map<String, String> {
         val pkgs = Extra.uninstallProtectApps(this)
-        if (pkgs == uninstallProtectPkgs) return uninstallProtectLabels
+        // Build 153: a label lookup that failed at cache-build time (app not
+        // installed yet, or mid-update) used to stay wrong forever — the set
+        // never changed, so the cache never rebuilt. The 60 s expiry bounds
+        // staleness to one minute. This runs only on uninstall attempts and
+        // the 100 ms repeat ticks, so there is no background timer here and
+        // no battery or heat cost.
+        if (pkgs == uninstallProtectPkgs &&
+            SystemClock.uptimeMillis() - uninstallProtectLabelsBuiltAt < 60000
+        ) return uninstallProtectLabels
         uninstallProtectPkgs = pkgs
         val pm = packageManager
         val map = HashMap<String, String>()
@@ -924,6 +938,7 @@ class PowerBlockService : AccessibilityService() {
             if (ownLabel.isNotBlank()) map[packageName] = ownLabel
         } catch (_: Exception) { }
         uninstallProtectLabels = map
+        uninstallProtectLabelsBuiltAt = SystemClock.uptimeMillis()
         return map
     }
 
@@ -1142,6 +1157,14 @@ class PowerBlockService : AccessibilityService() {
                         if (pageText.contains("uninstall") && pageText.contains("open")) {
                             hitPkg = pagePkg
                         }
+                    } else if (!pageText.contains("uninstallthisapp")) {
+                        // Build 153: a Store page with no protected label
+                        // clears the remembered page, so a stale memory can
+                        // never block a different app's uninstall. The
+                        // confirm dialog is excluded: its text names no app,
+                        // and it is the remembered page that blocks it.
+                        lastPlayStoreProtectedPkg = null
+                        lastPlayStoreProtectedAt = 0L
                     }
                     // The confirm dialog: "Uninstall this app?" + "Cancel".
                     // It names no app, so it is blocked from the remembered
