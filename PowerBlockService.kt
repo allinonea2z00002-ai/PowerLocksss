@@ -370,14 +370,56 @@ class PowerBlockService : AccessibilityService() {
     private val hideTask = Runnable { hideOverlay() }
     private val backAgain = Runnable { try { if (protecting()) performGlobalAction(GLOBAL_ACTION_BACK) } catch (_: Exception) { } }
     private val backAgain2 = Runnable { try { if (protecting()) performGlobalAction(GLOBAL_ACTION_BACK) } catch (_: Exception) { } }
-    // Uninstall block: Back is pressed 300 ms AFTER the block screen is
-    // shown, so the screen is fully visible first and the Back happens
-    // underneath it (behind the overlay). No protecting() gate — the
-    // uninstall block works with no lock, like the block screen itself.
-    // Each Runnable is try-caught: a throw here runs on the main thread and
-    // would crash the whole service process (Android then shows
-    // "This service is malfunctioning").
+    // Uninstall block: Back is pressed at once (0 ms, build 152 — was 300 ms
+    // after the screen; a fast Uninstall tap beat that single delayed Back)
+    // and repeated every 100 ms while the dialog is still there, so the tap
+    // can never win. No protecting() gate — the uninstall block works with
+    // no lock, like the block screen itself. Each Runnable is try-caught: a
+    // throw here runs on the main thread and would crash the whole service
+    // process (Android then shows "This service is malfunctioning").
     private val uninstallBack = Runnable { try { performGlobalAction(GLOBAL_ACTION_BACK) } catch (_: Exception) { } }
+    // Build 152 fast-Back loop: while the protected app's uninstall dialog
+    // is still on screen, press Back again every 100 ms (cap 50 tries /
+    // 5 s). Stops the moment the dialog is gone — the Store page behind it
+    // also names the label, so the check looks for the DIALOG itself (see
+    // isUninstallDialogShowing), never the bare label.
+    private var uninstallBackTries = 0
+    private var uninstallBackDeadline = 0L
+    private val uninstallBackRepeat = Runnable {
+        try {
+            val labels = uninstallProtectLabels()
+            val stillThere = labels.isNotEmpty() && isUninstallDialogShowing(labels)
+            if (stillThere && uninstallBackTries < 50 &&
+                SystemClock.uptimeMillis() < uninstallBackDeadline
+            ) {
+                uninstallBackTries++
+                performGlobalAction(GLOBAL_ACTION_BACK)
+                handler.postDelayed(uninstallBackRepeat, 100)
+            }
+            // Dialog gone (or cap reached): stop. The block screen is taken
+            // down by uninstallOverlayHideChecked, not here.
+        } catch (_: Exception) { }
+    }
+    // Build 152 checked auto-hide: the block screen must NOT hide after 3 s
+    // while the dialog is still up (the old plain 3 s hide did exactly that,
+    // leaving the dialog open and tappable). At 3 s, if the dialog is still
+    // there, keep the screen and check again in 500 ms; hide once it is
+    // gone, or after 10 s at the latest (the screen must never stay
+    // attached indefinitely — see the note above uninstallOverlayHide).
+    private var uninstallHideDeadline = 0L
+    private val uninstallOverlayHideChecked = Runnable {
+        try {
+            val labels = uninstallProtectLabels()
+            val stillThere = labels.isNotEmpty() && isUninstallDialogShowing(labels)
+            if (stillThere && SystemClock.uptimeMillis() < uninstallHideDeadline) {
+                handler.postDelayed(uninstallOverlayHideChecked, 500)
+            } else {
+                hideBlockOverlay()
+            }
+        } catch (_: Exception) {
+            try { hideBlockOverlay() } catch (_: Exception) { }
+        }
+    }
     private val dnsBack = Runnable { try { performGlobalAction(GLOBAL_ACTION_BACK) } catch (_: Exception) { } }
     private val userBack = Runnable { try { performGlobalAction(GLOBAL_ACTION_BACK) } catch (_: Exception) { } }
     private val installBack = Runnable { try { performGlobalAction(GLOBAL_ACTION_BACK) } catch (_: Exception) { } }
@@ -955,6 +997,39 @@ class PowerBlockService : AccessibilityService() {
         return null
     }
 
+    /**
+     * Build 152: is the protected app's uninstall CONFIRM dialog still on
+     * screen (any window)? The dialog text is "Uninstall this app?" +
+     * "Cancel" (Store / installer), or its title names the protected app
+     * (system dialog, see findUninstallTarget). The Store page behind the
+     * dialog also names the label, so a bare label check would keep firing
+     * Back on the page itself — only the dialog counts here.
+     */
+    private fun isUninstallDialogShowing(labels: Map<String, String>): Boolean {
+        val wins = try { windows } catch (_: Exception) { return false } ?: return false
+        for (w in wins) {
+            val wr = try { w.root } catch (_: Exception) { null }
+            if (wr == null) {
+                try { w.recycle() } catch (_: Exception) { }
+                continue
+            }
+            try {
+                val sb = StringBuilder()
+                collectVisibleText(wr, sb)
+                if (sb.isNotEmpty()) {
+                    val t = normaliseName(sb.toString())
+                    if (t.contains("uninstallthisapp") && t.contains("cancel")) return true
+                }
+                if (findUninstallTarget(wr, labels) != null) return true
+            } catch (_: Exception) {
+            } finally {
+                try { wr.recycle() } catch (_: Exception) { }
+                try { w.recycle() } catch (_: Exception) { }
+            }
+        }
+        return false
+    }
+
     private fun findUninstallTarget(root: AccessibilityNodeInfo, labels: Map<String, String>): String? {
         var buttonFound = false
         var hitPkg: String? = null
@@ -1106,11 +1181,11 @@ class PowerBlockService : AccessibilityService() {
         Extra.logAttempt(this, "uninstall", target, labels[target] ?: target)
         // Instant block screen, like the power-menu shield: the screen covers
         // the uninstall UI at once, with the protected app's name and a
-        // "হোমে ফিরুন" button. Back is pressed 300 ms AFTER the screen
-        // appears (not at once), so the screen is fully visible first and
-        // the Back happens underneath it — the Play Store page / dialog goes
-        // back behind the overlay. No automatic Home — that would hide the
-        // screen at once; the user taps the button to go Home.
+        // "হোমে ফিরুন" button. Back is pressed at once (0 ms, build 152)
+        // and repeated while the dialog is still there, so a fast Uninstall
+        // tap can never win — the Play Store page / dialog goes back behind
+        // the overlay. No automatic Home — that would hide the screen at
+        // once; the user taps the button to go Home.
         // limitBlockActive keeps the screen up without a lock (same as a
         // daily-limit block). The whole block action is try-caught: a throw
         // here would kill the service and Android would show
@@ -1124,13 +1199,19 @@ class PowerBlockService : AccessibilityService() {
             try { performGlobalAction(GLOBAL_ACTION_BACK) } catch (_: Exception) { }
             return
         }
+        // Build 152: Back at once (0 ms, was 300 ms) and again every 100 ms
+        // while the dialog is still there; the screen hides only once the
+        // dialog is gone (checked 3 s hide, see uninstallOverlayHideChecked).
+        uninstallBackTries = 0
+        uninstallBackDeadline = now + 5000
+        uninstallHideDeadline = now + 10000
         handler.removeCallbacks(uninstallBack)
-        handler.postDelayed(uninstallBack, 300)
-        // Auto-hide the screen after 3 s: the user has seen it and the page
-        // has gone back behind it, so the overlay must not stay attached
-        // indefinitely (see the note above uninstallOverlayHide).
+        handler.removeCallbacks(uninstallBackRepeat)
         handler.removeCallbacks(uninstallOverlayHide)
-        handler.postDelayed(uninstallOverlayHide, 3000)
+        handler.removeCallbacks(uninstallOverlayHideChecked)
+        try { performGlobalAction(GLOBAL_ACTION_BACK) } catch (_: Exception) { }
+        handler.postDelayed(uninstallBackRepeat, 100)
+        handler.postDelayed(uninstallOverlayHideChecked, 3000)
     }
 
     /**
@@ -1175,7 +1256,7 @@ class PowerBlockService : AccessibilityService() {
         if (now - lastDnsBlock < 200) return
         lastDnsBlock = now
         Extra.logAttempt(this, "dns", pkg, "Private DNS")
-        // block screen first, Back 300 ms later — same as the uninstall block
+        // block screen first, Back 100 ms later
         limitBlockActive = true
         try {
             showBlockOverlay(pkg, L.t("DNS change is blocked", "DNS পরিবর্তন ব্লক করা আছে"), "Private DNS")
