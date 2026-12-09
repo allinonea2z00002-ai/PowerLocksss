@@ -830,7 +830,11 @@ class PowerBlockService : AccessibilityService() {
      * page opens normally and the toggle works.
      * Detection: the Settings window shows "PowerLock" plus an
      * Accessibility signal — the word "Accessibility"/"অ্যাক্সেসিবিলিটি",
-     * an Accessibility activity class, or the service on/off Switch.
+     * an Accessibility activity class, or the service on/off Switch
+     * (build 154: the Switch only counts when its own row names
+     * PowerLock — the old any-Switch check fired on the Wi-Fi/Bluetooth
+     * toggles at the top of Settings while "powerlock" sat in the
+     * search box).
      * The App info page is excluded by its own markers (Force stop /
      * Clear storage / Clear data / Clear cache), so the build-143
      * decision — App info stays open when the guard was OFF at lock
@@ -868,7 +872,12 @@ class PowerBlockService : AccessibilityService() {
         performGlobalAction(GLOBAL_ACTION_HOME)
     }
 
-    /** True when the tree contains a Switch (the service on/off toggle). */
+    /** True when a Switch in the tree sits in a row that names PowerLock
+     *  (the service on/off toggle on its Accessibility details page).
+     *  Build 154: the old check counted ANY Switch, so the Wi-Fi/Bluetooth
+     *  toggles at the top of Settings matched while "powerlock" sat in the
+     *  search box and the page was kicked Home. Now each Switch is checked
+     *  against its own row (see switchRowNamesPowerLock). */
     private fun hasSwitchNode(root: AccessibilityNodeInfo): Boolean {
         val stack = ArrayDeque<AccessibilityNodeInfo>()
         stack.add(root)
@@ -879,7 +888,7 @@ class PowerBlockService : AccessibilityService() {
                 used++
                 try {
                     val cls = n.className?.toString() ?: ""
-                    if (cls.contains("Switch")) return true
+                    if (cls.contains("Switch") && switchRowNamesPowerLock(n)) return true
                     for (i in 0 until n.childCount) {
                         try { n.getChild(i)?.let { stack.add(it) } } catch (_: Exception) { }
                     }
@@ -900,6 +909,82 @@ class PowerBlockService : AccessibilityService() {
             }
         }
         return false
+    }
+
+    /** True when the row holding this Switch names PowerLock. Walks up at
+     *  most 2 levels: the Switch's parent is usually its row, or a bare
+     *  widget frame holding only the Switch — in that case the row is the
+     *  grandparent. A level only counts as the row when its subtree text
+     *  names PowerLock (checkRowText); a wrapper level (no text at all)
+     *  falls through to the next level, a real row with another label
+     *  stops the walk so a big container above it is never consulted. */
+    private fun switchRowNamesPowerLock(sw: AccessibilityNodeInfo): Boolean {
+        var parent: AccessibilityNodeInfo? = null
+        try {
+            parent = try { sw.parent } catch (_: Exception) { null } ?: return false
+            val r1 = checkRowText(parent)
+            if (r1 == 1) return true
+            if (r1 != 2) return false
+            val grand = try { parent.parent } catch (_: Exception) { null }
+            if (grand != null) {
+                try {
+                    if (checkRowText(grand) == 1) return true
+                } finally {
+                    try { grand.recycle() } catch (_: Exception) { }
+                }
+            }
+        } catch (_: Exception) {
+        } finally {
+            if (parent != null) {
+                try { parent.recycle() } catch (_: Exception) { }
+            }
+        }
+        return false
+    }
+
+    /** Checks one level's subtree text. Returns 1 when it names PowerLock,
+     *  2 when the subtree is only a wrapper (at most 5 nodes, no text at
+     *  all), 0 otherwise. A subtree bigger than 25 nodes is never a row: 0.
+     *  A Switch's own On/Off text is ignored — it is state, not a label. */
+    private fun checkRowText(node: AccessibilityNodeInfo): Int {
+        val sb = StringBuilder()
+        val stack = ArrayDeque<AccessibilityNodeInfo>()
+        stack.add(node)
+        var seen = 0
+        var hasText = false
+        try {
+            while (stack.isNotEmpty()) {
+                val n = stack.removeFirst()
+                seen++
+                if (seen > 25) return 0
+                try {
+                    val cls = n.className?.toString() ?: ""
+                    if (!cls.contains("Switch") && !n.isPassword) {
+                        n.text?.let { if (it.isNotEmpty()) { hasText = true; sb.append(it).append(' ') } }
+                        n.contentDescription?.let { if (it.isNotEmpty()) { hasText = true; sb.append(it).append(' ') } }
+                    }
+                    for (i in 0 until n.childCount) {
+                        try { n.getChild(i)?.let { stack.add(it) } } catch (_: Exception) { }
+                    }
+                } catch (_: Exception) {
+                } finally {
+                    if (n !== node) {
+                        try { n.recycle() } catch (_: Exception) { }
+                    }
+                }
+            }
+        } catch (_: Exception) {
+        } finally {
+            while (stack.isNotEmpty()) {
+                val x = stack.removeFirst()
+                if (x !== node) {
+                    try { x.recycle() } catch (_: Exception) { }
+                }
+            }
+        }
+        if (normaliseName(sb.toString()).contains("powerlock")) return 1
+        if (!hasText && seen <= 5) return 2
+        return 0
     }
 
     /** Protected apps' labels, cached and rebuilt when the list changes or
@@ -1360,7 +1445,9 @@ class PowerBlockService : AccessibilityService() {
      * other already-installed apps are allowed — the user's GitHub APKs are
      * updates — and packages on the install allowlist can be installed or
      * updated. Lock-gated: only fires while protecting(). Toggle:
-     * "install_guard" in Settings.
+     * "install_guard" in Settings. Build 154: uninstall dialogs are
+     * excluded — "uninstall" contains "install", so they were blocked as
+     * installs even for apps outside the uninstall-protection list.
      */
     private fun onInstallGuard(e: AccessibilityEvent) {
         if (!installGuardOn) return
@@ -1380,6 +1467,12 @@ class PowerBlockService : AccessibilityService() {
         collectVisibleText(root, sb)
         if (sb.isEmpty()) return
         val pageText = normaliseName(sb.toString())
+        // Build 154: the uninstall dialog ("Uninstall 'App'?") contains
+        // "install" inside "uninstall", so it was mistaken for an install
+        // screen and blocked during a lock — even for apps NOT in the
+        // uninstall-protection list. Uninstalls are the uninstall guard's
+        // job (onUninstallAttempt); PowerLock itself stays covered there.
+        if (pageText.contains("uninstall") || pageText.contains("আনইনস্টল")) return
         // The installer shows Install for a new app and Update for an app
         // that is already on the phone. PowerLock itself is blocked either
         // way — updating it mid-lock would remove the lock.
