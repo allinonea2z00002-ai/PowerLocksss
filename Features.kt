@@ -91,7 +91,7 @@ object Extra {
 
     /** Build number, bumped on every push — shown in Settings so the user can
      * confirm which build is installed. A String because L.num takes a String. */
-    const val BUILD_ID = "157"
+    const val BUILD_ID = "158"
 
     // ---------- extend time (never reduce) ----------
 
@@ -1022,6 +1022,27 @@ object PlaceWatcher {
     private var arrivalHits = 0
     private var arrivalTargetKey: String? = null
 
+    // Build 158: location updates need 20-30 m of movement, so a phone
+    // sitting still never re-evaluates — the lock state froze (user video
+    // 2026-12-11: home, inside the radius, "lock opening" text, yet still
+    // locked). While watching, re-check every minute with the latest fix
+    // handle() has not seen yet; re-feeding the same fix could
+    // double-count the two-fix arrival, so seen fixes are skipped.
+    private var lastHandledFixTime = 0L
+    private val recheckHandler = Handler(Looper.getMainLooper())
+    private val recheck = object : Runnable {
+        override fun run() {
+            if (!on) return
+            val ctx = appCtx
+            if (ctx != null) {
+                Extra.currentLocation(ctx) { loc ->
+                    if (loc != null && loc.time > lastHandledFixTime) handle(ctx, loc)
+                }
+            }
+            recheckHandler.postDelayed(this, 60_000L)
+        }
+    }
+
     private val listener = object : LocationListener {
         override fun onLocationChanged(location: Location) {
             val c = appCtx ?: return
@@ -1238,6 +1259,8 @@ object PlaceWatcher {
                 m.requestLocationUpdates(LocationManager.GPS_PROVIDER, 60_000L, 30f, listener, Looper.getMainLooper())
             }
             on = true
+            recheckHandler.removeCallbacks(recheck)
+            recheckHandler.postDelayed(recheck, 60_000L)
         } catch (e: Exception) {
             Log.e(TAG, "place watcher start failed", e)
             on = false
@@ -1245,6 +1268,7 @@ object PlaceWatcher {
     }
 
     fun stop() {
+        recheckHandler.removeCallbacks(recheck)
         try {
             lm?.removeUpdates(listener)
         } catch (e: Exception) {
@@ -1255,6 +1279,7 @@ object PlaceWatcher {
 
     private fun handle(ctx: Context, loc: Location) {
         try {
+            if (loc.time > lastHandledFixTime) lastHandledFixTime = loc.time
             if (loc.hasAccuracy() && loc.accuracy > 200f) return // too vague to trust
             // Build 146: fake GPS must never set or clear the lock.
             if (Extra.isMockFix(loc)) {
