@@ -91,7 +91,7 @@ object Extra {
 
     /** Build number, bumped on every push — shown in Settings so the user can
      * confirm which build is installed. A String because L.num takes a String. */
-    const val BUILD_ID = "154"
+    const val BUILD_ID = "155"
 
     // ---------- extend time (never reduce) ----------
 
@@ -1004,6 +1004,18 @@ object PlaceWatcher {
     private val lastDist = HashMap<Long, Float>()
     private val lastAlert = HashMap<Long, String>() // "enter" or "leave"
 
+    // Build 155: latest known distances, read by Home every second for
+    // the location-lock display (big distance + ring + metres left).
+    // handle() and the Home tick both run on the main thread.
+    fun placeDist(id: Long): Float? = lastDist[id]
+    fun placeInside(id: Long): Boolean? = lastInside[id]
+
+    /** Distance to the running session's unlock destination (-1 = no fix yet). */
+    @Volatile var targetDistM: Float = -1f
+        private set
+    @Volatile var targetDistKey: String? = null
+        private set
+
     // Build 147: arrival needs 2 consecutive inside fixes — one jittered
     // fix must not end an unlock session. In-memory only: process death
     // resets the count, which is the safe direction.
@@ -1109,6 +1121,37 @@ object PlaceWatcher {
         }
     }
 
+    /**
+     * Build 155: refresh place distances from the last known fix (no
+     * fresh request) so the Home display moves between watcher fixes.
+     * Display only — lastInside/history stay with handle().
+     */
+    @SuppressLint("MissingPermission")
+    fun refreshPlaceDistances(ctx: Context) {
+        val app = ctx.applicationContext
+        if (!Perm.locationOn(app)) return
+        try {
+            val m = app.getSystemService(Context.LOCATION_SERVICE) as LocationManager
+            var best: Location? = null
+            for (p in listOf(LocationManager.GPS_PROVIDER, LocationManager.NETWORK_PROVIDER, LocationManager.PASSIVE_PROVIDER)) {
+                val l = m.getLastKnownLocation(p)
+                val b = best
+                if (l != null && !Extra.isMockFix(l) && (b == null || l.time > b.time)) best = l
+            }
+            val loc = best ?: return
+            if (System.currentTimeMillis() - loc.time > 120_000L) return
+            if (loc.hasAccuracy() && loc.accuracy > 200f) return
+            for (pl in Extra.places(app)) {
+                if (!pl.enabled) continue
+                val res = FloatArray(1)
+                Location.distanceBetween(loc.latitude, loc.longitude, pl.lat, pl.lng, res)
+                lastDist[pl.id] = res[0]
+            }
+        } catch (e: Exception) {
+            Log.e(TAG, "place distance refresh failed", e)
+        }
+    }
+
     /** Ends the session when the device is inside the unlock destination's radius. */
     private fun checkUnlockArrival(ctx: Context, loc: Location) {
         // Build 146: a mock fix must never end an unlock session.
@@ -1120,6 +1163,17 @@ object PlaceWatcher {
         if (key != arrivalTargetKey) { arrivalTargetKey = key; arrivalHits = 0 }
         val res = FloatArray(1)
         Location.distanceBetween(loc.latitude, loc.longitude, target.lat, target.lng, res)
+        // Build 155: Home reads this for the big distance display.
+        targetDistM = res[0]
+        targetDistKey = key
+        // Build 155: a session started already at the destination must
+        // not end at once — timer parity: turning the lock on always
+        // locks. Arrival counts only after leaving and coming back.
+        if (Store.unlockNeedExit(ctx)) {
+            arrivalHits = 0
+            if (res[0] > target.radius * 1.3f) Store.clearUnlockNeedExit(ctx)
+            return
+        }
         if (res[0] <= target.radius) {
             // Build 147: one jittered fix must not end the session — need
             // 2 consecutive inside fixes; an outside fix resets the count.

@@ -601,6 +601,14 @@ object Store {
     /** The running session's unlock mode: "time", "loc" or "either". */
     fun unlockMode(ctx: Context): String = lock(ctx).getString("u_mode", UNLOCK_TIME) ?: UNLOCK_TIME
 
+    /** Build 155: true while a location session that started at its
+     * destination still has to leave before an arrival can end it. */
+    fun unlockNeedExit(ctx: Context): Boolean = lock(ctx).getBoolean("u_need_exit", false)
+
+    fun clearUnlockNeedExit(ctx: Context) {
+        lock(ctx).edit().putBoolean("u_need_exit", false).apply()
+    }
+
     /**
      * Ends the running session because the device arrived at its unlock destination.
      * Works like a time expiry (a completed session) and bypasses strict mode, because
@@ -628,7 +636,7 @@ object Store {
     }
 
     private fun clearUnlock(e: SharedPreferences.Editor) {
-        e.remove("u_mode").remove("u_lat").remove("u_lng").remove("u_radius").remove("u_name")
+        e.remove("u_mode").remove("u_lat").remove("u_lng").remove("u_radius").remove("u_name").remove("u_need_exit")
     }
 
     fun startSession(ctx: Context, durationMs: Long, src: String): Boolean =
@@ -637,9 +645,11 @@ object Store {
     /**
      * Starts a session. [unlock] + [mode] make it a location session: "loc" ends only on
      * arrival (durationMs is then just the 15-day safety cap), "either" ends on arrival
-     * or when the time runs out, whichever comes first.
+     * or when the time runs out, whichever comes first. [needExit] (build 155): the
+     * session starts already at the destination, so arrival counts only after leaving
+     * and coming back — turning the lock on always locks, like the timer.
      */
-    fun startSession(ctx: Context, durationMs: Long, src: String, unlock: UnlockTarget?, mode: String): Boolean {
+    fun startSession(ctx: Context, durationMs: Long, src: String, unlock: UnlockTarget?, mode: String, needExit: Boolean = false): Boolean {
         if (isActive(ctx)) return false
         val now = System.currentTimeMillis()
         val st = settings(ctx)
@@ -660,6 +670,7 @@ object Store {
                 .putLong("u_lng", unlock.lng.toRawBits())
                 .putInt("u_radius", unlock.radius)
                 .putString("u_name", unlock.name)
+                .putBoolean("u_need_exit", needExit)
         } else {
             clearUnlock(e)
         }
@@ -698,10 +709,21 @@ object Store {
      * session. The single location switch controls it — the main lock does not need to be on.
      */
     fun setLocProtecting(ctx: Context, on: Boolean) {
-        lock(ctx).edit().putBoolean("loc_protecting", on).apply()
+        val p = lock(ctx)
+        val was = p.getBoolean("loc_protecting", false)
+        val e = p.edit().putBoolean("loc_protecting", on)
+        // Build 155: remember when location protection began, so Home can
+        // show how long the lock has been running (count-up, the timer's
+        // countdown in reverse).
+        if (on && !was) e.putLong("loc_since", System.currentTimeMillis())
+        if (!on) e.remove("loc_since")
+        e.apply()
     }
 
     fun isLocProtecting(ctx: Context): Boolean = lock(ctx).getBoolean("loc_protecting", false)
+
+    /** When location protection began (0 = unknown / not protecting). */
+    fun locProtectingSince(ctx: Context): Long = lock(ctx).getLong("loc_since", 0)
 
     /**
      * [force] is only for the location lock: leaving/arriving ends the session even in strict
