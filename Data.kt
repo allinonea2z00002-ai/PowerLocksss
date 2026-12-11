@@ -601,13 +601,9 @@ object Store {
     /** The running session's unlock mode: "time", "loc" or "either". */
     fun unlockMode(ctx: Context): String = lock(ctx).getString("u_mode", UNLOCK_TIME) ?: UNLOCK_TIME
 
-    /** Build 155: true while a location session that started at its
-     * destination still has to leave before an arrival can end it. */
-    fun unlockNeedExit(ctx: Context): Boolean = lock(ctx).getBoolean("u_need_exit", false)
-
-    fun clearUnlockNeedExit(ctx: Context) {
-        lock(ctx).edit().putBoolean("u_need_exit", false).apply()
-    }
+    /** Build 156: true when the running location session started already
+     * at its destination — then leaving opens it, not arriving. */
+    fun unlockStartedInside(ctx: Context): Boolean = lock(ctx).getBoolean("u_inside_start", false)
 
     /**
      * Ends the running session because the device arrived at its unlock destination.
@@ -636,7 +632,8 @@ object Store {
     }
 
     private fun clearUnlock(e: SharedPreferences.Editor) {
-        e.remove("u_mode").remove("u_lat").remove("u_lng").remove("u_radius").remove("u_name").remove("u_need_exit")
+        e.remove("u_mode").remove("u_lat").remove("u_lng").remove("u_radius").remove("u_name")
+            .remove("u_inside_start").remove("u_need_exit")
     }
 
     fun startSession(ctx: Context, durationMs: Long, src: String): Boolean =
@@ -645,11 +642,11 @@ object Store {
     /**
      * Starts a session. [unlock] + [mode] make it a location session: "loc" ends only on
      * arrival (durationMs is then just the 15-day safety cap), "either" ends on arrival
-     * or when the time runs out, whichever comes first. [needExit] (build 155): the
-     * session starts already at the destination, so arrival counts only after leaving
-     * and coming back — turning the lock on always locks, like the timer.
+     * or when the time runs out, whichever comes first. [startedInside] (build 156):
+     * the session starts already at the destination, so leaving opens it instead of
+     * arriving — turning the lock on always locks, like the timer.
      */
-    fun startSession(ctx: Context, durationMs: Long, src: String, unlock: UnlockTarget?, mode: String, needExit: Boolean = false): Boolean {
+    fun startSession(ctx: Context, durationMs: Long, src: String, unlock: UnlockTarget?, mode: String, startedInside: Boolean = false): Boolean {
         if (isActive(ctx)) return false
         val now = System.currentTimeMillis()
         val st = settings(ctx)
@@ -670,7 +667,7 @@ object Store {
                 .putLong("u_lng", unlock.lng.toRawBits())
                 .putInt("u_radius", unlock.radius)
                 .putString("u_name", unlock.name)
-                .putBoolean("u_need_exit", needExit)
+                .putBoolean("u_inside_start", startedInside)
         } else {
             clearUnlock(e)
         }

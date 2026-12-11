@@ -91,7 +91,7 @@ object Extra {
 
     /** Build number, bumped on every push — shown in Settings so the user can
      * confirm which build is installed. A String because L.num takes a String. */
-    const val BUILD_ID = "155"
+    const val BUILD_ID = "156"
 
     // ---------- extend time (never reduce) ----------
 
@@ -1166,12 +1166,19 @@ object PlaceWatcher {
         // Build 155: Home reads this for the big distance display.
         targetDistM = res[0]
         targetDistKey = key
-        // Build 155: a session started already at the destination must
-        // not end at once — timer parity: turning the lock on always
-        // locks. Arrival counts only after leaving and coming back.
-        if (Store.unlockNeedExit(ctx)) {
-            arrivalHits = 0
-            if (res[0] > target.radius * 1.3f) Store.clearUnlockNeedExit(ctx)
+        // Build 156: a session started already at the destination opens
+        // by LEAVING (user correction: not leave-and-come-back). Two
+        // consecutive fixes beyond the hysteresis edge, mirroring the
+        // two-fix arrival below.
+        if (Store.unlockStartedInside(ctx)) {
+            if (res[0] > target.radius * 1.3f) {
+                arrivalHits++
+                if (arrivalHits < 2) return
+                arrivalHits = 0
+                if (Store.finalizeByLocation(ctx)) notifyUnlocked(ctx, target, left = true)
+            } else {
+                arrivalHits = 0
+            }
             return
         }
         if (res[0] <= target.radius) {
@@ -1180,7 +1187,7 @@ object PlaceWatcher {
             arrivalHits++
             if (arrivalHits < 2) return
             arrivalHits = 0
-            if (Store.finalizeByLocation(ctx)) notifyUnlocked(ctx, target)
+            if (Store.finalizeByLocation(ctx)) notifyUnlocked(ctx, target, left = false)
         } else {
             arrivalHits = 0
         }
@@ -1321,8 +1328,8 @@ object PlaceWatcher {
         }
     }
 
-    /** "লক খুলেছে — বাড়ি পৌঁছেছো" when a location session ends by arrival. */
-    private fun notifyUnlocked(ctx: Context, target: UnlockTarget) {
+    /** "লক খুলেছে" when a location session ends by arrival or by leaving. */
+    private fun notifyUnlocked(ctx: Context, target: UnlockTarget, left: Boolean) {
         try {
             val nm = ctx.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
             val openApp = PendingIntent.getActivity(
@@ -1332,7 +1339,12 @@ object PlaceWatcher {
             val nb = Notification.Builder(ctx, "powerlock_alert")
                 .setSmallIcon(android.R.drawable.ic_menu_mylocation)
                 .setContentTitle(L.t("Lock opened", "লক খুলেছে"))
-                .setContentText(L.num(L.t("You arrived at ${target.name}", "${target.name} পৌঁছেছো")))
+                .setContentText(
+                    L.num(
+                        if (left) L.t("You left ${target.name}", "${target.name} ছেড়েছো")
+                        else L.t("You arrived at ${target.name}", "${target.name} পৌঁছেছো")
+                    )
+                )
                 .setAutoCancel(true)
                 .setContentIntent(openApp)
             nm.notify(2100, nb.build())

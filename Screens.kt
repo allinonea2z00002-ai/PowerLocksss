@@ -411,14 +411,16 @@ class HomeScreen(private val a: MainActivity) {
                 // how long the lock has been running.
                 val key = "${target.lat},${target.lng}"
                 val d = if (PlaceWatcher.targetDistKey == key) PlaceWatcher.targetDistM else -1f
+                // Build 156: started at the destination — leaving opens
+                // it; started outside — arriving opens it.
+                val startedInside = Store.unlockStartedInside(a)
                 showLocationRing(
                     name = target.name,
                     radius = target.radius,
                     distM = if (d >= 0f) d else null,
                     inside = d >= 0f && d <= target.radius,
-                    unlockOnLeave = false,
-                    needExit = Store.unlockNeedExit(a),
-                    arriveLabel = true,
+                    unlockOnLeave = startedInside,
+                    arriveLabel = !startedInside,
                     sinceMs = p.getLong("start", 0),
                     now = now
                 )
@@ -471,7 +473,6 @@ class HomeScreen(private val a: MainActivity) {
                     distM = d,
                     inside = PlaceWatcher.placeInside(pl.id) == true,
                     unlockOnLeave = pl.mode != PLACE_MODE_OUTSIDE,
-                    needExit = false,
                     arriveLabel = false,
                     sinceMs = Store.locProtectingSince(a),
                     now = now
@@ -536,13 +537,13 @@ class HomeScreen(private val a: MainActivity) {
      * countdown. Big live distance, ring empties toward the boundary
      * (like the countdown ring), metres left to unlock, and how long
      * the lock has been running. [inside] = within the radius now;
-     * [unlockOnLeave] = leaving opens it (master switch), otherwise
-     * arriving opens it; [needExit] = session started at the destination
-     * and must leave and come back; [arriveLabel] = session wording.
+     * [unlockOnLeave] = leaving opens it (master switch, or a session
+     * started at the destination), otherwise arriving opens it;
+     * [arriveLabel] = session wording.
      */
     private fun showLocationRing(
         name: String, radius: Int, distM: Float?, inside: Boolean,
-        unlockOnLeave: Boolean, needExit: Boolean, arriveLabel: Boolean,
+        unlockOnLeave: Boolean, arriveLabel: Boolean,
         sinceMs: Long, now: Long
     ) {
         ring.active = true
@@ -569,10 +570,6 @@ class HomeScreen(private val a: MainActivity) {
         ring.animateTo(frac.coerceIn(0f, 1f))
         subText.setTextAnimated(
             when {
-                needExit && inside -> L.t(
-                    "You are at $name — leave and come back to open",
-                    "$name-এর ভেতরে আছো — বাইরে গিয়ে ফিরলে খুলবে"
-                )
                 inside && unlockOnLeave -> L.t(
                     "At $name · opens ${fmtDistM((r - d).coerceAtLeast(0f))} further out",
                     "$name-এর ভেতরে আছো · আর ${fmtDistM((r - d).coerceAtLeast(0f))} বাইরে গেলেই খুলবে"
@@ -769,7 +766,7 @@ class HomeScreen(private val a: MainActivity) {
             return
         }
         // already at the destination? the confirm dialog says the lock
-        // runs until leaving and coming back (build 155: no instant open)
+        // runs until leaving the place (build 156: no instant open)
         Extra.currentLocation(a) { loc ->
             var alreadyThere = false
             if (loc != null) {
@@ -837,7 +834,7 @@ class HomeScreen(private val a: MainActivity) {
         } else {
             L.t("\n\nStopping early needs a confirmation code.", "\n\nআগে বন্ধ করতে কনফার্মেশন কোড লাগবে।")
         }
-        val there = if (alreadyThere) L.t("\n\nYou are already at ${dest.name} — the lock will run until you leave and come back.", "\n\nতুমি ইতিমধ্যে ${dest.name}-এ আছো — লক চলবে, বাইরে গিয়ে আবার ফিরলে খুলবে।") else ""
+        val there = if (alreadyThere) L.t("\n\nYou are already at ${dest.name} — the lock will run until you leave.", "\n\nতুমি ইতিমধ্যে ${dest.name}-এ আছো — লক চলবে, জায়গা ছাড়লেই খুলবে।") else ""
         val bgWarn = if (!Perm.backgroundLocationOn(a)) L.t("\n\n\"Allow all the time\" is off: arrival may not be detected with the screen off.", "\n\n\"সবসময় অনুমতি\" বন্ধ: স্ক্রিন বন্ধ থাকলে পৌঁছানো ধরা নাও পড়তে পারে।") else ""
         a.dlg()
             .setTitle(L.t("Start protection?", "প্রটেকশন শুরু করবেন?"))
@@ -845,7 +842,7 @@ class HomeScreen(private val a: MainActivity) {
             .setPositiveButton(L.t("Start", "শুরু করুন")) { _, _ ->
                 // location-only: the 15-day cap is only a safety valve, arrival ends it
                 val dur = if (mode == UNLOCK_LOC) MAX_MIN * 60_000L else ms
-                Store.startSession(a, dur, "manual", dest, mode, needExit = alreadyThere)
+                Store.startSession(a, dur, "manual", dest, mode, startedInside = alreadyThere)
                 PlaceWatcher.sync(a) // start watching for the arrival right away
                 PlaceWatcher.checkUnlockNow(a)
                 a.toast(L.t("Protection started", "প্রটেকশন শুরু হয়েছে"))
