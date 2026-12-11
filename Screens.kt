@@ -740,6 +740,15 @@ class HomeScreen(private val a: MainActivity) {
 
     private fun onStart() {
         if (Store.isActive(a)) return
+        // Build 157: one lock at a time — while the location lock is
+        // protecting, no second lock can be given.
+        if (Store.isLocProtecting(a)) {
+            a.toast(L.t(
+                "Location lock is running — only one lock at a time",
+                "লোকেশন লক চলছে — একসাথে দুটো লক দেওয়া যাবে না"
+            ))
+            return
+        }
         if (!Perm.accessibilityOn(a)) {
             a.toast(L.t("Enable Accessibility first", "আগে Accessibility চালু করুন"))
             return

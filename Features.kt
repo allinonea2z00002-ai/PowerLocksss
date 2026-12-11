@@ -91,7 +91,7 @@ object Extra {
 
     /** Build number, bumped on every push — shown in Settings so the user can
      * confirm which build is installed. A String because L.num takes a String. */
-    const val BUILD_ID = "156"
+    const val BUILD_ID = "157"
 
     // ---------- extend time (never reduce) ----------
 
@@ -1318,7 +1318,11 @@ object PlaceWatcher {
                     lastAlert.remove(pl.id) // away from the edge: arm the alert again
                 }
             }
-            if (Store.isLocProtecting(ctx) != protect) Store.setLocProtecting(ctx, protect)
+            // Build 157: one lock at a time — location protection does
+            // not engage while a session runs; it takes over when the
+            // session ends (finalize/stop re-checks immediately).
+            val wantProtect = protect && !Store.isActive(ctx)
+            if (Store.isLocProtecting(ctx) != wantProtect) Store.setLocProtecting(ctx, wantProtect)
             // location-unlock session: arrived at the destination? end the session
             checkUnlockArrival(ctx, loc)
             // today's route: record where you went while the location lock watches

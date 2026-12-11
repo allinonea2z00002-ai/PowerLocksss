@@ -567,6 +567,7 @@ object Store {
         SiteBlockService.stopIfRunning(ctx) // lock over: the site-block VPN stops
         LockWidget.refresh(ctx)
         PlaceWatcher.sync(ctx) // no session left: stop watching unless the location lock needs it
+        PlaceWatcher.checkNow(ctx) // build 157: location lock takes over at once if at a place
     }
 
     /** The running session's unlock destination, or null for a time-only session. */
@@ -627,6 +628,7 @@ object Store {
         SiteBlockService.stopIfRunning(ctx) // lock over: the site-block VPN stops
         LockWidget.refresh(ctx)
         PlaceWatcher.sync(ctx) // no session left: stop watching unless the location lock needs it
+        PlaceWatcher.checkNow(ctx) // build 157: location lock takes over at once if at a place
         kickService(ctx) // refresh the notification: the lock is off now
         return true
     }
@@ -648,6 +650,11 @@ object Store {
      */
     fun startSession(ctx: Context, durationMs: Long, src: String, unlock: UnlockTarget?, mode: String, startedInside: Boolean = false): Boolean {
         if (isActive(ctx)) return false
+        // Build 157: one lock at a time (user rule) — while the location
+        // lock is protecting, no session can be given on top of it. The
+        // three systems (time / location / either) all block the same;
+        // only one runs.
+        if (isLocProtecting(ctx)) return false
         val now = System.currentTimeMillis()
         val st = settings(ctx)
         val e = lock(ctx).edit()
@@ -744,6 +751,7 @@ object Store {
         SiteBlockService.stopIfRunning(ctx) // lock over: the site-block VPN stops
         LockWidget.refresh(ctx)
         PlaceWatcher.sync(ctx) // no session left: stop watching unless the location lock needs it
+        PlaceWatcher.checkNow(ctx) // build 157: location lock takes over at once if at a place
         kickService(ctx)
     }
 
