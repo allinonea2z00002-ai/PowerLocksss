@@ -442,7 +442,7 @@ class HomeScreen(private val a: MainActivity) {
             val mode = Store.unlockMode(a)
             val target = Store.unlockTarget(a)
             val armed = target != null && !Store.sessionLocked(a)
-            if (target != null && (mode == UNLOCK_LOC || armed)) {
+            if (target != null && (mode == UNLOCK_LOC || (armed && mode != UNLOCK_EITHER))) {
                 // Build 155: no countdown — the big live distance takes
                 // the timer number's place, with ring, metres left and
                 // how long the lock has been running. Build 159: an
@@ -519,13 +519,20 @@ class HomeScreen(private val a: MainActivity) {
                 } else {
                     ring.dual = false
                 }
-                titleText.setTextAnimated(L.t("Protection is Active", "প্রটেকশন সক্রিয়"))
+                titleText.setTextAnimated(
+                    if (armed) L.t("Lock is Set", "লক দেওয়া আছে")
+                    else L.t("Protection is Active", "প্রটেকশন সক্রিয়")
+                )
                 val endAt = fmtClock(end)
                 if (mode == UNLOCK_EITHER && target != null) {
                     val ruleOutside = Store.sessionRule(a) == PLACE_MODE_OUTSIDE
                     subText.setTextAnimated(
-                        if (strict) L.t("Strict mode · time or location — whichever finishes first opens it", "স্ট্রিক্ট মোড · টাইম বা লোকেশন — যেটা আগে শেষ হবে, খুলবে")
-                        else L.t("Time or location — whichever finishes first opens it", "টাইম বা লোকেশন — যেটা আগে শেষ হবে, খুলবে")
+                        when {
+                            armed && ruleOutside -> L.t("Not locked yet — locks when you arrive at ${target.name}", "এখনো লক হয়নি — ${target.name} পৌঁছালেই লক হবে")
+                            armed -> L.t("Not locked yet — locks when you leave ${target.name}", "এখনো লক হয়নি — ${target.name} ছাড়লেই লক হবে")
+                            strict -> L.t("Strict mode · time or location — whichever finishes first opens it", "স্ট্রিক্ট মোড · টাইম বা লোকেশন — যেটা আগে শেষ হবে, খুলবে")
+                            else -> L.t("Time or location — whichever finishes first opens it", "টাইম বা লোকেশন — যেটা আগে শেষ হবে, খুলবে")
+                        }
                     )
                     // Build 161: stat cards - timer end + metres to open
                     statRow.visibility = View.VISIBLE
@@ -535,14 +542,19 @@ class HomeScreen(private val a: MainActivity) {
                     val d2 = if (PlaceWatcher.targetDistKey == key2) PlaceWatcher.targetDistM else -1f
                     if (d2 >= 0f) {
                         statLocV.text = L.t("in ", "আর ") + fmtDistM(Math.abs(d2 - target.radius))
-                        statLocK.text = if (ruleOutside)
-                            L.t("📍 closer, it opens", "📍 কাছে গেলেই খুলবে")
-                        else L.t("📍 further out, it opens", "📍 বাইরে গেলেই খুলবে")
+                        statLocK.text = when {
+                            armed && ruleOutside -> L.t("📍 closer, lock turns on", "📍 কাছে গেলেই লক হবে")
+                            armed -> L.t("📍 further out, lock turns on", "📍 বাইরে গেলেই লক হবে")
+                            ruleOutside -> L.t("📍 closer, it opens", "📍 কাছে গেলেই খুলবে")
+                            else -> L.t("📍 further out, it opens", "📍 বাইরে গেলেই খুলবে")
+                        }
                     } else {
                         statLocV.text = "—"
                         statLocK.text = L.t("📍 Finding location…", "📍 অবস্থান খুঁজছে…")
                     }
-                    previewText.text = L.t("Session in progress · ", "সেশন চলছে · ") + fmtDur(total) +
+                    previewText.text = if (armed)
+                        L.t("Lock is set · time left ", "লক দেওয়া আছে · সময় বাকি ") + fmtDur(Store.remainingMs(a))
+                    else L.t("Session in progress · ", "সেশন চলছে · ") + fmtDur(total) +
                         if (ruleOutside) L.t(" or at ${target.name}", " অথবা ${target.name} পৌঁছালে")
                         else L.t(" or leaving ${target.name}", " অথবা ${target.name} ছাড়লে")
                 } else {
