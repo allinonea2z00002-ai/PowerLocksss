@@ -745,9 +745,13 @@ class RingView(ctx: Context) : View(ctx) {
         canvas.drawOval(rect, track)
         if (shown2 > 0.002f) {
             glow2.strokeWidth = stroke * 1.9f
+            glow2.shader = null
+            glow2.color = Color.parseColor("#5AC8FA")
             glow2.alpha = 60
             canvas.drawArc(rect, -90f, 360f * shown2, false, glow2)
             arc2.alpha = 255
+            arc2.shader = null
+            arc2.color = Color.parseColor("#5AC8FA")
             arc2.strokeWidth = stroke
             canvas.drawArc(rect, -90f, 360f * shown2, false, arc2)
         }
