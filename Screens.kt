@@ -510,7 +510,9 @@ class HomeScreen(private val a: MainActivity) {
                             "from ${target.name}: ${fmtDistM(d)}",
                             "${target.name} থেকে ${fmtDistM(d)}"
                         )
-                        ring.animateTo2((toBoundary / target.radius.coerceAtLeast(1)).coerceIn(0f, 1f))
+                        // Build 166: inner ring fills up as you get closer -
+                        // complete at the boundary, never goes backwards.
+                        ring.animateTo2((1f - toBoundary / target.radius.coerceAtLeast(1)).coerceIn(0f, 1f))
                     } else {
                         ring.main2 = "—"
                         ring.sub2 = L.t("distance from ${target.name}", "${target.name} থেকে দূরত্ব")
