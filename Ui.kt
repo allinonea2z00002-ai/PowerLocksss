@@ -491,22 +491,6 @@ class IconView(ctx: Context, private val kind: Ic, color: Int) : View(ctx) {
             invalidate()
         }
 
-    /** Inner (location) ring fraction, same smooth sweep as [animateTo]. */
-    fun animateTo2(p: Float) {
-        if (Math.abs(p - target2) < 0.00001f) return
-        target2 = p
-        anim2?.cancel()
-        val a = ValueAnimator.ofFloat(shown2, p)
-        a.duration = 1000
-        a.interpolator = LinearInterpolator()
-        a.addUpdateListener {
-            shown2 = it.animatedValue as Float
-            invalidate()
-        }
-        a.start()
-        anim2 = a
-    }
-
     override fun onDraw(canvas: Canvas) {
         paint.color = color
         val s = Math.min(width, height).toFloat() * 0.86f
@@ -641,6 +625,22 @@ class RingView(ctx: Context) : View(ctx) {
         }
         a.start()
         anim = a
+    }
+
+    /** Inner (location) ring fraction, same smooth sweep as [animateTo]. */
+    fun animateTo2(p: Float) {
+        if (Math.abs(p - target2) < 0.00001f) return
+        target2 = p
+        anim2?.cancel()
+        val a = ValueAnimator.ofFloat(shown2, p)
+        a.duration = 1000
+        a.interpolator = LinearInterpolator()
+        a.addUpdateListener {
+            shown2 = it.animatedValue as Float
+            invalidate()
+        }
+        a.start()
+        anim2 = a
     }
 
     override fun onDraw(canvas: Canvas) {
