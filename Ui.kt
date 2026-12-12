@@ -491,6 +491,22 @@ class IconView(ctx: Context, private val kind: Ic, color: Int) : View(ctx) {
             invalidate()
         }
 
+    /** Inner (location) ring fraction, same smooth sweep as [animateTo]. */
+    fun animateTo2(p: Float) {
+        if (Math.abs(p - target2) < 0.00001f) return
+        target2 = p
+        anim2?.cancel()
+        val a = ValueAnimator.ofFloat(shown2, p)
+        a.duration = 1000
+        a.interpolator = LinearInterpolator()
+        a.addUpdateListener {
+            shown2 = it.animatedValue as Float
+            invalidate()
+        }
+        a.start()
+        anim2 = a
+    }
+
     override fun onDraw(canvas: Canvas) {
         paint.color = color
         val s = Math.min(width, height).toFloat() * 0.86f
@@ -505,12 +521,24 @@ class RingView(ctx: Context) : View(ctx) {
     var active = false
     var mainColor = C.primary
     var icon: Ic = Ic.SHIELD
+    // Build 161: dual ring for the time-or-location lock - outer ring
+    // is the timer, inner blue ring is the location, centre shows both.
+    var dual = false
+    var main2: String = ""
+    var sub2: String = ""
     private var shown = 0f
     private var target = -1f
     private var anim: ValueAnimator? = null
+    private var shown2 = 0f
+    private var target2 = -1f
+    private var anim2: ValueAnimator? = null
     private val track = Paint(Paint.ANTI_ALIAS_FLAG)
     private val arc = Paint(Paint.ANTI_ALIAS_FLAG)
     private val glow = Paint(Paint.ANTI_ALIAS_FLAG)
+    private val arc2 = Paint(Paint.ANTI_ALIAS_FLAG)
+    private val glow2 = Paint(Paint.ANTI_ALIAS_FLAG)
+    private val tickPaint = Paint(Paint.ANTI_ALIAS_FLAG)
+    private val divPaint = Paint(Paint.ANTI_ALIAS_FLAG)
     private val halo = Paint(Paint.ANTI_ALIAS_FLAG)
     private val inner = Paint(Paint.ANTI_ALIAS_FLAG)
     private val iconPaint = Paint(Paint.ANTI_ALIAS_FLAG)
@@ -528,6 +556,12 @@ class RingView(ctx: Context) : View(ctx) {
         arc.strokeCap = Paint.Cap.ROUND
         glow.style = Paint.Style.STROKE
         glow.strokeCap = Paint.Cap.ROUND
+        arc2.style = Paint.Style.STROKE
+        arc2.strokeCap = Paint.Cap.ROUND
+        glow2.style = Paint.Style.STROKE
+        glow2.strokeCap = Paint.Cap.ROUND
+        tickPaint.style = Paint.Style.STROKE
+        divPaint.style = Paint.Style.STROKE
         tMain.textAlign = Paint.Align.CENTER
         tSub.textAlign = Paint.Align.CENTER
         tSub.typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
@@ -576,6 +610,12 @@ class RingView(ctx: Context) : View(ctx) {
         shader.setLocalMatrix(m)
         arc.shader = shader
         glow.shader = shader
+        val blue = Color.parseColor("#5AC8FA")
+        val blueLight = Color.parseColor("#BDE9FF")
+        val shader2 = SweepGradient(w / 2f, h / 2f, intArrayOf(blue, blueLight, blue), null)
+        shader2.setLocalMatrix(m)
+        arc2.shader = shader2
+        glow2.shader = shader2
         // relaxing glow: soft radial halo behind the ring, accent colour fading out
         halo.shader = RadialGradient(
             w / 2f, h / 2f, w / 2f,
@@ -617,6 +657,11 @@ class RingView(ctx: Context) : View(ctx) {
         halo.alpha = (haloMin + (haloMax - haloMin) * breath).toInt()
         canvas.drawCircle(cx, cy, w / 2f, halo)
 
+        if (active && dual) {
+            drawDual(canvas, w, cx, cy)
+            return
+        }
+
         if (active) {
             val stroke = w * 0.055f
             track.strokeWidth = stroke
@@ -657,6 +702,75 @@ class RingView(ctx: Context) : View(ctx) {
             canvas.drawText(sub, cx, cy + w * 0.22f, tSub)
         }
     }
+    /** Build 161: concentric double ring - outer timer, inner location,
+     * tick marks around, both values in the centre. Text elsewhere in
+     * the app is unchanged; only the ring carries both conditions. */
+    private fun drawDual(canvas: Canvas, w: Float, cx: Float, cy: Float) {
+        val stroke = w * 0.052f
+        val padO = w * 0.055f
+        val padI = padO + stroke + w * 0.030f
+        // tick marks, clock style
+        for (i in 0 until 60) {
+            val a = i / 60.0 * Math.PI * 2
+            val long = i % 5 == 0
+            val r1 = w / 2f - if (long) w * 0.028f else w * 0.020f
+            val r2 = w / 2f - w * 0.006f
+            tickPaint.color = if (long) Color.argb(70, 255, 255, 255) else Color.argb(30, 255, 255, 255)
+            tickPaint.strokeWidth = if (long) w * 0.007f else w * 0.004f
+            canvas.drawLine(
+                cx + (Math.cos(a) * r1).toFloat(), cy + (Math.sin(a) * r1).toFloat(),
+                cx + (Math.cos(a) * r2).toFloat(), cy + (Math.sin(a) * r2).toFloat(),
+                tickPaint
+            )
+        }
+        // outer ring: timer
+        rect.set(padO, padO, w - padO, w - padO)
+        track.strokeWidth = stroke
+        track.color = Color.argb(28, 46, 230, 168)
+        canvas.drawOval(rect, track)
+        if (shown > 0.002f) {
+            glow.strokeWidth = stroke * 1.9f
+            glow.alpha = 45
+            canvas.drawArc(rect, -90f, 360f * shown, false, glow)
+            arc.strokeWidth = stroke
+            canvas.drawArc(rect, -90f, 360f * shown, false, arc)
+        }
+        // inner ring: location
+        rect.set(padI, padI, w - padI, w - padI)
+        track.color = Color.argb(28, 90, 200, 250)
+        canvas.drawOval(rect, track)
+        if (shown2 > 0.002f) {
+            glow2.strokeWidth = stroke * 1.9f
+            glow2.alpha = 45
+            canvas.drawArc(rect, -90f, 360f * shown2, false, glow2)
+            arc2.strokeWidth = stroke
+            canvas.drawArc(rect, -90f, 360f * shown2, false, arc2)
+        }
+        // centre: icon, time, divider, distance
+        iconPaint.color = C.primary
+        Icons.draw(canvas, icon, cx, cy - w * 0.245f, w * 0.13f, iconPaint)
+        tMain.color = mainColor
+        tMain.typeface = tfMedium
+        tMain.textSize = w * 0.128f
+        canvas.drawText(main, cx, cy - w * 0.055f, tMain)
+        if (sub.isNotEmpty()) {
+            tSub.color = C.primary
+            tSub.textSize = w * 0.052f
+            canvas.drawText(sub, cx, cy + w * 0.012f, tSub)
+        }
+        divPaint.color = Color.argb(70, 255, 255, 255)
+        divPaint.strokeWidth = w * 0.004f
+        canvas.drawLine(cx - w * 0.09f, cy + w * 0.055f, cx + w * 0.09f, cy + w * 0.055f, divPaint)
+        tMain.color = Color.parseColor("#7FD4FC")
+        tMain.textSize = w * 0.082f
+        canvas.drawText(main2, cx, cy + w * 0.155f, tMain)
+        if (sub2.isNotEmpty()) {
+            tSub.color = Color.parseColor("#5AC8FA")
+            tSub.textSize = w * 0.048f
+            canvas.drawText(sub2, cx, cy + w * 0.215f, tSub)
+        }
+    }
+
 }
 
 /** Seven-day bar chart for the statistics screen. */

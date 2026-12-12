@@ -48,6 +48,11 @@ class HomeScreen(private val a: MainActivity) {
     private var summaryShown = false
     private var lastSummarySig = ""
     private var badgeShown = false
+    private lateinit var statRow: LinearLayout
+    private lateinit var statTimeV: TextView
+    private lateinit var statTimeK: TextView
+    private lateinit var statLocV: TextView
+    private lateinit var statLocK: TextView
     private lateinit var startBtn: LinearLayout
     private lateinit var stopBtn: LinearLayout
     private lateinit var extendBtn: LinearLayout
@@ -104,17 +109,43 @@ class HomeScreen(private val a: MainActivity) {
         lbl.gravity = Gravity.CENTER
         sc.addView(lbl)
         ring = RingView(a)
-        sc.addView(ring, lp(a.dp(170), a.dp(170), t = a.dp(16)))
+        sc.addView(ring, lp(a.dp(205), a.dp(205), t = a.dp(16)))
         titleText = a.tv("", 26f, C.text, 1)
         titleText.gravity = Gravity.CENTER
         sc.addView(titleText, lp(MATCH, WRAP, t = a.dp(16)))
         subText = a.tv("", 15f, C.muted)
         subText.gravity = Gravity.CENTER
         sc.addView(subText, lp(MATCH, WRAP, t = a.dp(6)))
+        // Build 161: two stat cards under the dual ring (time-or-location):
+        // when the timer ends, and how many metres to lock/open.
+        statRow = LinearLayout(a)
+        statRow.orientation = LinearLayout.HORIZONTAL
+        fun statCard(vColor: Int): Triple<LinearLayout, TextView, TextView> {
+            val box = LinearLayout(a)
+            box.orientation = LinearLayout.VERTICAL
+            box.gravity = Gravity.CENTER_HORIZONTAL
+            box.background = rounded(C.card2, a.dp(20).toFloat())
+            box.setPadding(a.dp(8), a.dp(16), a.dp(8), a.dp(14))
+            val v = a.tv("", 20f, vColor, 1)
+            v.gravity = Gravity.CENTER
+            val k = a.tv("", 13.5f, C.textSoft)
+            k.gravity = Gravity.CENTER
+            box.addView(v)
+            box.addView(k, lp(MATCH, WRAP, t = a.dp(6)))
+            return Triple(box, v, k)
+        }
+        val (timeBox, tv1, tk1) = statCard(C.primary)
+        statTimeV = tv1; statTimeK = tk1
+        val (locBox, lv1, lk1) = statCard(Color.parseColor("#5AC8FA"))
+        statLocV = lv1; statLocK = lk1
+        statRow.addView(timeBox, lp(0, WRAP, weight = 1f, r = a.dp(6)))
+        statRow.addView(locBox, lp(0, WRAP, weight = 1f, l = a.dp(6)))
+        statRow.visibility = View.GONE
+        sc.addView(statRow, lp(MATCH, WRAP, t = a.dp(16)))
         startBtn = a.bigButton(Ic.LOCK, L.t("Start Power Lock", "পাওয়ার লক শুরু"), C.primary, C.onPrimary)
         startBtn.setOnClickListener { onStart() }
         sc.addView(startBtn, lp(MATCH, a.dp(60), t = a.dp(20)))
-        stopBtn = a.bigButton(Ic.LOCK, L.t("Stop Power Lock", "পাওয়ার লক বন্ধ"), Color.TRANSPARENT, C.danger, C.danger)
+        stopBtn = a.bigButton(Ic.LOCK, L.t("Stop Power Lock", "পাওয়ার লক বন্ধ"), C.primary, C.onPrimary)
         stopBtn.setOnClickListener { onStop() }
         sc.addView(stopBtn, lp(MATCH, a.dp(60), t = a.dp(20)))
         extendBtn = a.bigButton(Ic.CLOCK, L.t("Add time", "সময় বাড়ান"), C.card2, C.primary, C.primary)
@@ -388,6 +419,7 @@ class HomeScreen(private val a: MainActivity) {
         if (Store.unlockTarget(a) != null) PlaceWatcher.checkUnlockLastKnown(a)
         // Build 160: clears any stale ambient-lock flag from older builds
         PlaceWatcher.sync(a)
+        statRow.visibility = View.GONE
         val active = Store.isActive(a)
         // Build 155: location protection counts as protected on Home too
         // (timer parity) — before, Home showed OFF while the location
@@ -433,6 +465,19 @@ class HomeScreen(private val a: MainActivity) {
                 if (armed && mode == UNLOCK_EITHER) {
                     previewText.text = L.t("Lock is set · time left ", "লক দেওয়া আছে · সময় বাকি ") +
                         fmtDur(Store.remainingMs(a))
+                    // Build 161: stat cards - timer end + metres to lock
+                    statRow.visibility = View.VISIBLE
+                    statTimeV.text = fmtClock(end)
+                    statTimeK.text = L.t("⏱ Timer ends", "⏱ টাইম শেষ হবে")
+                    if (d >= 0f) {
+                        statLocV.text = L.t("in ", "আর ") + fmtDistM(Math.abs(d - target.radius))
+                        statLocK.text = if (ruleOutside)
+                            L.t("📍 closer, lock turns on", "📍 কাছে গেলেই লক হবে")
+                        else L.t("📍 further out, lock turns on", "📍 বাইরে গেলেই লক হবে")
+                    } else {
+                        statLocV.text = "—"
+                        statLocK.text = L.t("📍 Finding location…", "📍 অবস্থান খুঁজছে…")
+                    }
                 }
             } else {
                 // Build 113: the countdown must use the REAL remaining time
@@ -444,23 +489,53 @@ class HomeScreen(private val a: MainActivity) {
                 ring.icon = Ic.LOCK
                 ring.main = fmtHms(left)
                 ring.mainColor = C.text
-                ring.sub = L.t("remaining", "বাকি")
+                ring.sub = if (mode == UNLOCK_EITHER && target != null)
+                    L.t("time left", "টাইম বাকি") else L.t("remaining", "বাকি")
                 var frac = left.toFloat() / total.toFloat()
                 if (frac < 0f) frac = 0f
                 if (frac > 1f) frac = 1f
                 ring.animateTo(frac)
+                // Build 161: time-or-location shows both rings - outer
+                // timer, inner location; all other text unchanged.
+                if (mode == UNLOCK_EITHER && target != null) {
+                    ring.dual = true
+                    val key = "${target.lat},${target.lng}"
+                    val d = if (PlaceWatcher.targetDistKey == key) PlaceWatcher.targetDistM else -1f
+                    if (d >= 0f) {
+                        ring.main2 = fmtDistM(d)
+                        val toBoundary = Math.abs(d - target.radius)
+                        ring.animateTo2((toBoundary / target.radius.coerceAtLeast(1)).coerceIn(0f, 1f))
+                    } else {
+                        ring.main2 = "—"
+                        ring.animateTo2(0f)
+                    }
+                    ring.sub2 = L.t("distance from ${target.name}", "${target.name} থেকে দূরত্ব")
+                } else {
+                    ring.dual = false
+                }
                 titleText.setTextAnimated(L.t("Protection is Active", "প্রটেকশন সক্রিয়"))
                 val endAt = fmtClock(end)
                 if (mode == UNLOCK_EITHER && target != null) {
                     val ruleOutside = Store.sessionRule(a) == PLACE_MODE_OUTSIDE
                     subText.setTextAnimated(
-                        when {
-                            strict && ruleOutside -> L.t("Strict mode · locked until $endAt or arrival at ${target.name}", "স্ট্রিক্ট মোড · $endAt পর্যন্ত অথবা ${target.name} পৌঁছালে")
-                            strict -> L.t("Strict mode · locked until $endAt or leaving ${target.name}", "স্ট্রিক্ট মোড · $endAt পর্যন্ত অথবা ${target.name} ছাড়লে")
-                            ruleOutside -> L.t("Ends at $endAt or at ${target.name}", "শেষ হবে $endAt অথবা ${target.name} পৌঁছালে")
-                            else -> L.t("Ends at $endAt or when you leave ${target.name}", "শেষ হবে $endAt অথবা ${target.name} ছাড়লে")
-                        }
+                        if (strict) L.t("Strict mode · time or location — whichever finishes first opens it", "স্ট্রিক্ট মোড · টাইম বা লোকেশন — যেটা আগে শেষ হবে, খুলবে")
+                        else L.t("Time or location — whichever finishes first opens it", "টাইম বা লোকেশন — যেটা আগে শেষ হবে, খুলবে")
                     )
+                    // Build 161: stat cards - timer end + metres to open
+                    statRow.visibility = View.VISIBLE
+                    statTimeV.text = endAt
+                    statTimeK.text = L.t("⏱ Timer ends", "⏱ টাইম শেষ হবে")
+                    val key2 = "${target.lat},${target.lng}"
+                    val d2 = if (PlaceWatcher.targetDistKey == key2) PlaceWatcher.targetDistM else -1f
+                    if (d2 >= 0f) {
+                        statLocV.text = L.t("in ", "আর ") + fmtDistM(Math.abs(d2 - target.radius))
+                        statLocK.text = if (ruleOutside)
+                            L.t("📍 closer, it opens", "📍 কাছে গেলেই খুলবে")
+                        else L.t("📍 further out, it opens", "📍 বাইরে গেলেই খুলবে")
+                    } else {
+                        statLocV.text = "—"
+                        statLocK.text = L.t("📍 Finding location…", "📍 অবস্থান খুঁজছে…")
+                    }
                     previewText.text = L.t("Session in progress · ", "সেশন চলছে · ") + fmtDur(total) +
                         if (ruleOutside) L.t(" or at ${target.name}", " অথবা ${target.name} পৌঁছালে")
                         else L.t(" or leaving ${target.name}", " অথবা ${target.name} ছাড়লে")
@@ -507,6 +582,7 @@ class HomeScreen(private val a: MainActivity) {
         } else {
             val sel = a.selectedMin * 60_000L
             ring.active = false
+            ring.dual = false
             ring.icon = Ic.SHIELD
             ring.main = if (st == PStatus.COMPLETED) L.t("DONE", "সম্পন্ন") else L.t("OFF", "বন্ধ")
             ring.mainColor = C.primary
@@ -563,6 +639,7 @@ class HomeScreen(private val a: MainActivity) {
         sinceMs: Long, now: Long, armed: Boolean = false
     ) {
         ring.active = true
+        ring.dual = false
         ring.icon = Ic.PIN
         ring.mainColor = C.text
         ring.sub = if (name.length > 14) name.take(13) + "…" else name
