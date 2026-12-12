@@ -807,7 +807,7 @@ class HomeScreen(private val a: MainActivity) {
         // for one cycle. A destination matching a saved place uses
         // that place (centre, radius, mode) live; a plain map pin
         // uses the arrival rule (lock while away from the pin).
-        var target = dest
+        var target: UnlockTarget = dest
         var rule = PLACE_MODE_OUTSIDE
         var bestGap = Float.MAX_VALUE
         for (pl in Extra.places(a)) {
