@@ -502,14 +502,20 @@ class HomeScreen(private val a: MainActivity) {
                     val key = "${target.lat},${target.lng}"
                     val d = if (PlaceWatcher.targetDistKey == key) PlaceWatcher.targetDistM else -1f
                     if (d >= 0f) {
-                        ring.main2 = fmtDistM(d)
+                        // Build 164: ring centre shows metres left to open,
+                        // current distance small underneath.
                         val toBoundary = Math.abs(d - target.radius)
+                        ring.main2 = L.t("in ", "আর ") + fmtDistM(toBoundary)
+                        ring.sub2 = L.t(
+                            "from ${target.name}: ${fmtDistM(d)}",
+                            "${target.name} থেকে ${fmtDistM(d)}"
+                        )
                         ring.animateTo2((toBoundary / target.radius.coerceAtLeast(1)).coerceIn(0f, 1f))
                     } else {
                         ring.main2 = "—"
+                        ring.sub2 = L.t("distance from ${target.name}", "${target.name} থেকে দূরত্ব")
                         ring.animateTo2(0f)
                     }
-                    ring.sub2 = L.t("distance from ${target.name}", "${target.name} থেকে দূরত্ব")
                 } else {
                     ring.dual = false
                 }
