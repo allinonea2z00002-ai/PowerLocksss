@@ -617,6 +617,9 @@ object Store {
      * and ends the first time it opens again (user rule 2026-12-11). */
     fun sessionRule(ctx: Context): Int = lock(ctx).getInt("u_rule", PLACE_MODE_OUTSIDE)
 
+    /** Build 167: side of the boundary the either-lock started on. */
+    fun sessionStartInside(ctx: Context): Boolean = lock(ctx).getBoolean("u_inside_start", true)
+
     /** Build 159: true while the running session is actually locking.
      * An armed location session (given at home, engages when away)
      * is active but not locked yet. Time sessions always lock. */
@@ -700,7 +703,8 @@ object Store {
      */
     fun startSession(
         ctx: Context, durationMs: Long, src: String, unlock: UnlockTarget?, mode: String,
-        rule: Int = PLACE_MODE_OUTSIDE, initiallyLocked: Boolean = true
+        rule: Int = PLACE_MODE_OUTSIDE, initiallyLocked: Boolean = true,
+        startInside: Boolean = true
     ): Boolean {
         if (isActive(ctx)) return false
         // Build 157: one lock at a time (user rule) — while the location
@@ -728,6 +732,7 @@ object Store {
                 .putInt("u_radius", unlock.radius)
                 .putString("u_name", unlock.name)
                 .putInt("u_rule", rule)
+                .putBoolean("u_inside_start", startInside)
                 .putBoolean("u_locked", initiallyLocked)
                 .putLong("u_locked_since", if (initiallyLocked) now else 0)
                 .putLong("u_locked_total", 0)

@@ -91,7 +91,7 @@ object Extra {
 
     /** Build number, bumped on every push — shown in Settings so the user can
      * confirm which build is installed. A String because L.num takes a String. */
-    const val BUILD_ID = "166"
+    const val BUILD_ID = "167"
 
     // ---------- extend time (never reduce) ----------
 
@@ -1196,6 +1196,19 @@ object PlaceWatcher {
         val outside = res[0] > target.radius * 1.3f
         if (!inside && !outside) { arrivalHits = 0; return }
         val ruleOutside = Store.sessionRule(ctx) == PLACE_MODE_OUTSIDE
+        // Build 167 (user rule): time-or-location locks at once, even at
+        // home - 5 minutes or 200 metres, whichever first opens it.
+        // Crossing the boundary from the start side opens and ends it;
+        // staying put, the timer opens it.
+        if (Store.unlockMode(ctx) == UNLOCK_EITHER) {
+            val crossed = if (Store.sessionStartInside(ctx)) outside else inside
+            if (!crossed) { arrivalHits = 0; return }
+            arrivalHits++
+            if (arrivalHits < 2) return
+            arrivalHits = 0
+            if (Store.finalizeByLocation(ctx)) notifyUnlocked(ctx, target, left = Store.sessionStartInside(ctx))
+            return
+        }
         val wantLocked = if (ruleOutside) outside else inside
         if (wantLocked == Store.sessionLocked(ctx)) { arrivalHits = 0; return }
         // Build 147: one jittered fix must not flip the lock — need 2

@@ -544,12 +544,10 @@ class HomeScreen(private val a: MainActivity) {
                     val d2 = if (PlaceWatcher.targetDistKey == key2) PlaceWatcher.targetDistM else -1f
                     if (d2 >= 0f) {
                         statLocV.text = L.t("in ", "আর ") + fmtDistM(Math.abs(d2 - target.radius))
-                        statLocK.text = when {
-                            armed && ruleOutside -> L.t("📍 closer, lock turns on", "📍 কাছে গেলেই লক হবে")
-                            armed -> L.t("📍 further out, lock turns on", "📍 বাইরে গেলেই লক হবে")
-                            ruleOutside -> L.t("📍 closer, it opens", "📍 কাছে গেলেই খুলবে")
-                            else -> L.t("📍 further out, it opens", "📍 বাইরে গেলেই খুলবে")
-                        }
+                        // Build 167: either opens by crossing from the start side
+                        statLocK.text = if (Store.sessionStartInside(a))
+                            L.t("📍 further out, it opens", "📍 বাইরে গেলেই খুলবে")
+                        else L.t("📍 closer, it opens", "📍 কাছে গেলেই খুলবে")
                     } else {
                         statLocV.text = "—"
                         statLocK.text = L.t("📍 Finding location…", "📍 অবস্থান খুঁজছে…")
@@ -972,7 +970,9 @@ class HomeScreen(private val a: MainActivity) {
         // given at home (outside rule) or away from a lock place
         // (inside rule). The lock engages when the rule flips, and
         // the first opening ends it (one cycle).
-        val initiallyLocked = if (ruleOutside) !alreadyThere else alreadyThere
+        // Build 167: either locks at once wherever you are; location-only
+        // keeps the armed place-rule cycle.
+        val initiallyLocked = mode == UNLOCK_EITHER || if (ruleOutside) !alreadyThere else alreadyThere
         val ruleText = when {
             ruleOutside && alreadyThere -> L.t(
                 "The lock will not start yet — it turns on by itself when you go ${fmtDistM(dest.radius.toFloat())} away from ${dest.name}, and opens and ends when you come back.",
@@ -993,9 +993,9 @@ class HomeScreen(private val a: MainActivity) {
         }
         val body = if (mode == UNLOCK_EITHER) {
             L.t(
-                "For $d, until $ends, or until the place rule finishes — whichever comes first.\n\n",
-                "$d ধরে, $ends পর্যন্ত, অথবা জায়গার নিয়ম শেষ হওয়া পর্যন্ত — যেটা আগে হয়।\n\n"
-            ) + ruleText
+                "The lock starts now. It opens after $d (at $ends) or when you cross ${fmtDistM(dest.radius.toFloat())} from ${dest.name} — whichever comes first.",
+                "লক এখনই চালু হবে। $d পর ($ends) অথবা ${dest.name} থেকে ${fmtDistM(dest.radius.toFloat())} পার হলেই খুলবে — যেটা আগে হয়।"
+            )
         } else {
             ruleText
         }
@@ -1014,7 +1014,7 @@ class HomeScreen(private val a: MainActivity) {
             .setPositiveButton(L.t("Start", "শুরু করুন")) { _, _ ->
                 // location-only: the 15-day cap is only a safety valve, the rule ends it
                 val dur = if (mode == UNLOCK_LOC) MAX_MIN * 60_000L else ms
-                Store.startSession(a, dur, "manual", dest, mode, rule = rule, initiallyLocked = initiallyLocked)
+                Store.startSession(a, dur, "manual", dest, mode, rule = rule, initiallyLocked = initiallyLocked, startInside = alreadyThere)
                 PlaceWatcher.sync(a) // start watching the place right away
                 PlaceWatcher.checkUnlockNow(a)
                 a.toast(
