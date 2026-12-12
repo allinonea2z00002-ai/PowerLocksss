@@ -629,6 +629,10 @@ class RingView(ctx: Context) : View(ctx) {
 
     /** Inner (location) ring fraction, same smooth sweep as [animateTo]. */
     fun animateTo2(p: Float) {
+        // Build 162: set the shown value at once too - on the user's
+        // phone the inner ring stayed invisible with animation alone.
+        shown2 = p
+        invalidate()
         if (Math.abs(p - target2) < 0.00001f) return
         target2 = p
         anim2?.cancel()
@@ -737,12 +741,13 @@ class RingView(ctx: Context) : View(ctx) {
         }
         // inner ring: location
         rect.set(padI, padI, w - padI, w - padI)
-        track.color = Color.argb(28, 90, 200, 250)
+        track.color = Color.argb(70, 90, 200, 250)
         canvas.drawOval(rect, track)
         if (shown2 > 0.002f) {
             glow2.strokeWidth = stroke * 1.9f
-            glow2.alpha = 45
+            glow2.alpha = 60
             canvas.drawArc(rect, -90f, 360f * shown2, false, glow2)
+            arc2.alpha = 255
             arc2.strokeWidth = stroke
             canvas.drawArc(rect, -90f, 360f * shown2, false, arc2)
         }
