@@ -91,7 +91,7 @@ object Extra {
 
     /** Build number, bumped on every push — shown in Settings so the user can
      * confirm which build is installed. A String because L.num takes a String. */
-    const val BUILD_ID = "158"
+    const val BUILD_ID = "159"
 
     // ---------- extend time (never reduce) ----------
 
@@ -1187,30 +1187,35 @@ object PlaceWatcher {
         // Build 155: Home reads this for the big distance display.
         targetDistM = res[0]
         targetDistKey = key
-        // Build 156: a session started already at the destination opens
-        // by LEAVING (user correction: not leave-and-come-back). Two
-        // consecutive fixes beyond the hysteresis edge, mirroring the
-        // two-fix arrival below.
-        if (Store.unlockStartedInside(ctx)) {
-            if (res[0] > target.radius * 1.3f) {
-                arrivalHits++
-                if (arrivalHits < 2) return
-                arrivalHits = 0
-                if (Store.finalizeByLocation(ctx)) notifyUnlocked(ctx, target, left = true)
-            } else {
-                arrivalHits = 0
-            }
-            return
-        }
-        if (res[0] <= target.radius) {
-            // Build 147: one jittered fix must not end the session — need
-            // 2 consecutive inside fixes; an outside fix resets the count.
-            arrivalHits++
-            if (arrivalHits < 2) return
-            arrivalHits = 0
-            if (Store.finalizeByLocation(ctx)) notifyUnlocked(ctx, target, left = false)
+        // Build 159: the session follows the destination place's rule
+        // for one cycle (user design 2026-12-11). OUTSIDE rule (home):
+        // open at home, locked away — given at home it waits armed,
+        // engages on leaving, opens on return and ends. INSIDE rule:
+        // locked at the place, open away — given outside it waits
+        // armed, engages on arrival, opens on leaving and ends.
+        // The hysteresis band (radius..radius*1.3) changes nothing.
+        val inside = res[0] <= target.radius
+        val outside = res[0] > target.radius * 1.3f
+        if (!inside && !outside) { arrivalHits = 0; return }
+        val ruleOutside = Store.sessionRule(ctx) == PLACE_MODE_OUTSIDE
+        val wantLocked = if (ruleOutside) outside else inside
+        if (wantLocked == Store.sessionLocked(ctx)) { arrivalHits = 0; return }
+        // Build 147: one jittered fix must not flip the lock — need 2
+        // consecutive fixes agreeing on the change.
+        arrivalHits++
+        if (arrivalHits < 2) return
+        arrivalHits = 0
+        if (wantLocked) {
+            Store.setSessionLocked(ctx, true)
+            Dnd.apply(ctx)
+            FocusSound.sync(ctx)
+            SiteBlockService.sync(ctx)
+            LockWidget.refresh(ctx)
+            Store.kickService(ctx)
+            notifyEngaged(ctx, target, ruleOutside)
         } else {
-            arrivalHits = 0
+            // First opening ends the session (one cycle only).
+            if (Store.finalizeByLocation(ctx)) notifyUnlocked(ctx, target, left = !ruleOutside)
         }
     }
 
@@ -1358,6 +1363,31 @@ object PlaceWatcher {
     }
 
     /** "লক খুলেছে" when a location session ends by arrival or by leaving. */
+    /** Build 159: the armed session just engaged (left home / arrived at the lock place). */
+    private fun notifyEngaged(ctx: Context, target: UnlockTarget, ruleOutside: Boolean) {
+        try {
+            val nm = ctx.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+            val openApp = PendingIntent.getActivity(
+                ctx, 0, Intent(ctx, MainActivity::class.java),
+                PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
+            )
+            val nb = Notification.Builder(ctx, "powerlock_alert")
+                .setSmallIcon(android.R.drawable.ic_menu_mylocation)
+                .setContentTitle(L.t("Lock is now on", "লক চালু হলো"))
+                .setContentText(
+                    L.num(
+                        if (ruleOutside) L.t("You went away from ${target.name}", "${target.name} থেকে দূরে গেছো")
+                        else L.t("You arrived at ${target.name}", "${target.name} পৌঁছেছো")
+                    )
+                )
+                .setAutoCancel(true)
+                .setContentIntent(openApp)
+            nm.notify(2101, nb.build())
+        } catch (e: Exception) {
+            Log.e(TAG, "engage notify failed", e)
+        }
+    }
+
     private fun notifyUnlocked(ctx: Context, target: UnlockTarget, left: Boolean) {
         try {
             val nm = ctx.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager

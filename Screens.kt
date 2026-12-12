@@ -394,7 +394,9 @@ class HomeScreen(private val a: MainActivity) {
         // Build 155: keep the displayed place distance fresh between
         // watcher fixes (last known fix only, no GPS request).
         if (locProtecting) PlaceWatcher.refreshPlaceDistances(a)
-        val st = statusOf(a, active || locProtecting, now)
+        // Build 159: an armed session is given but not locking yet —
+        // the pill must not claim protection.
+        val st = statusOf(a, (active && Store.sessionLocked(a)) || locProtecting, now)
         applyStatus(st)
         updateSchedPill()
         val p = Store.lock(a)
@@ -405,25 +407,31 @@ class HomeScreen(private val a: MainActivity) {
         if (active) {
             val mode = Store.unlockMode(a)
             val target = Store.unlockTarget(a)
-            if (mode == UNLOCK_LOC && target != null) {
+            val armed = target != null && !Store.sessionLocked(a)
+            if (target != null && (mode == UNLOCK_LOC || armed)) {
                 // Build 155: no countdown — the big live distance takes
                 // the timer number's place, with ring, metres left and
-                // how long the lock has been running.
+                // how long the lock has been running. Build 159: an
+                // armed session shows the same ring with "lock is set"
+                // wording until it engages.
                 val key = "${target.lat},${target.lng}"
                 val d = if (PlaceWatcher.targetDistKey == key) PlaceWatcher.targetDistM else -1f
-                // Build 156: started at the destination — leaving opens
-                // it; started outside — arriving opens it.
-                val startedInside = Store.unlockStartedInside(a)
+                val ruleOutside = Store.sessionRule(a) == PLACE_MODE_OUTSIDE
                 showLocationRing(
                     name = target.name,
                     radius = target.radius,
                     distM = if (d >= 0f) d else null,
                     inside = d >= 0f && d <= target.radius,
-                    unlockOnLeave = startedInside,
-                    arriveLabel = !startedInside,
+                    unlockOnLeave = !ruleOutside,
+                    arriveLabel = ruleOutside,
                     sinceMs = p.getLong("start", 0),
-                    now = now
+                    now = now,
+                    armed = armed
                 )
+                if (armed && mode == UNLOCK_EITHER) {
+                    previewText.text = L.t("Lock is set · time left ", "লক দেওয়া আছে · সময় বাকি ") +
+                        fmtDur(Store.remainingMs(a))
+                }
             } else {
                 // Build 113: the countdown must use the REAL remaining time
                 // (elapsed/NTP-corrected), not (end - wall clock) — changing
@@ -442,12 +450,18 @@ class HomeScreen(private val a: MainActivity) {
                 titleText.setTextAnimated(L.t("Protection is Active", "প্রটেকশন সক্রিয়"))
                 val endAt = fmtClock(end)
                 if (mode == UNLOCK_EITHER && target != null) {
+                    val ruleOutside = Store.sessionRule(a) == PLACE_MODE_OUTSIDE
                     subText.setTextAnimated(
-                        if (strict) L.t("Strict mode · locked until $endAt or arrival at ${target.name}", "স্ট্রিক্ট মোড · $endAt পর্যন্ত অথবা ${target.name} পৌঁছালে")
-                        else L.t("Ends at $endAt or at ${target.name}", "শেষ হবে $endAt অথবা ${target.name} পৌঁছালে")
+                        when {
+                            strict && ruleOutside -> L.t("Strict mode · locked until $endAt or arrival at ${target.name}", "স্ট্রিক্ট মোড · $endAt পর্যন্ত অথবা ${target.name} পৌঁছালে")
+                            strict -> L.t("Strict mode · locked until $endAt or leaving ${target.name}", "স্ট্রিক্ট মোড · $endAt পর্যন্ত অথবা ${target.name} ছাড়লে")
+                            ruleOutside -> L.t("Ends at $endAt or at ${target.name}", "শেষ হবে $endAt অথবা ${target.name} পৌঁছালে")
+                            else -> L.t("Ends at $endAt or when you leave ${target.name}", "শেষ হবে $endAt অথবা ${target.name} ছাড়লে")
+                        }
                     )
                     previewText.text = L.t("Session in progress · ", "সেশন চলছে · ") + fmtDur(total) +
-                        L.t(" or at ${target.name}", " অথবা ${target.name} পৌঁছালে")
+                        if (ruleOutside) L.t(" or at ${target.name}", " অথবা ${target.name} পৌঁছালে")
+                        else L.t(" or leaving ${target.name}", " অথবা ${target.name} ছাড়লে")
                 } else {
                     subText.setTextAnimated(
                         if (strict) L.t("Strict mode · locked until $endAt", "স্ট্রিক্ট মোড · $endAt পর্যন্ত লক")
@@ -544,14 +558,20 @@ class HomeScreen(private val a: MainActivity) {
     private fun showLocationRing(
         name: String, radius: Int, distM: Float?, inside: Boolean,
         unlockOnLeave: Boolean, arriveLabel: Boolean,
-        sinceMs: Long, now: Long
+        sinceMs: Long, now: Long, armed: Boolean = false
     ) {
         ring.active = true
         ring.icon = Ic.PIN
         ring.mainColor = C.text
         ring.sub = if (name.length > 14) name.take(13) + "…" else name
-        titleText.setTextAnimated(L.t("Protection is Active", "প্রটেকশন সক্রিয়"))
-        val elapsed = if (sinceMs > 0) {
+        // Build 159: armed = lock given, waiting to engage.
+        titleText.setTextAnimated(
+            if (armed) L.t("Lock is Set", "লক দেওয়া আছে")
+            else L.t("Protection is Active", "প্রটেকশন সক্রিয়")
+        )
+        val elapsed = if (armed) {
+            L.t("Not locked yet — turns on by itself", "এখনো লক হয়নি — নিজে নিজে চালু হবে")
+        } else if (sinceMs > 0) {
             L.t("Locked for ", "লক চলছে ") + fmtDur(now - sinceMs) + L.t("", " ধরে")
         } else {
             L.t("Lock is running", "লক চলছে")
@@ -570,6 +590,15 @@ class HomeScreen(private val a: MainActivity) {
         ring.animateTo(frac.coerceIn(0f, 1f))
         subText.setTextAnimated(
             when {
+                // Build 159: armed wording — where the lock will engage.
+                armed && inside -> L.t(
+                    "At $name · locks ${fmtDistM((r - d).coerceAtLeast(0f))} further out",
+                    "$name-এর ভেতরে আছো · আর ${fmtDistM((r - d).coerceAtLeast(0f))} বাইরে গেলেই লক হবে"
+                )
+                armed -> L.t(
+                    "Away from $name · locks when you arrive · ${fmtDistM((d - r).coerceAtLeast(0f))} to go",
+                    "$name থেকে দূরে আছো · পৌঁছালেই লক হবে · আর ${fmtDistM((d - r).coerceAtLeast(0f))} বাকি"
+                )
                 inside && unlockOnLeave -> L.t(
                     "At $name · opens ${fmtDistM((r - d).coerceAtLeast(0f))} further out",
                     "$name-এর ভেতরে আছো · আর ${fmtDistM((r - d).coerceAtLeast(0f))} বাইরে গেলেই খুলবে"
@@ -774,16 +803,30 @@ class HomeScreen(private val a: MainActivity) {
                 .show()
             return
         }
-        // already at the destination? the confirm dialog says the lock
-        // runs until leaving the place (build 156: no instant open)
+        // Build 159: the session follows the destination place's rule
+        // for one cycle. A destination matching a saved place uses
+        // that place (centre, radius, mode) live; a plain map pin
+        // uses the arrival rule (lock while away from the pin).
+        var target = dest
+        var rule = PLACE_MODE_OUTSIDE
+        var bestGap = Float.MAX_VALUE
+        for (pl in Extra.places(a)) {
+            val res = FloatArray(1)
+            Location.distanceBetween(dest.lat, dest.lng, pl.lat, pl.lng, res)
+            if (res[0] <= dest.radius + pl.radius && res[0] < bestGap) {
+                bestGap = res[0]
+                target = UnlockTarget(pl.lat, pl.lng, pl.radius, pl.name)
+                rule = pl.mode
+            }
+        }
         Extra.currentLocation(a) { loc ->
             var alreadyThere = false
             if (loc != null) {
                 val res = FloatArray(1)
-                Location.distanceBetween(loc.latitude, loc.longitude, dest.lat, dest.lng, res)
-                alreadyThere = res[0] <= dest.radius
+                Location.distanceBetween(loc.latitude, loc.longitude, target.lat, target.lng, res)
+                alreadyThere = res[0] <= target.radius
             }
-            startLocationSession(mode, dest, alreadyThere)
+            startLocationSession(mode, target, rule, alreadyThere)
         }
     }
 
@@ -820,41 +863,65 @@ class HomeScreen(private val a: MainActivity) {
             .show()
     }
 
-    private fun startLocationSession(mode: String, dest: UnlockTarget, alreadyThere: Boolean) {
+    private fun startLocationSession(mode: String, dest: UnlockTarget, rule: Int, alreadyThere: Boolean) {
         val ms = a.selectedMin * 60_000L
         val ends = fmtClock(System.currentTimeMillis() + ms)
         val d = fmtDur(ms)
         val strictOn = Store.settings(a).getBoolean("strict", false)
-        val body = when (mode) {
-            UNLOCK_LOC -> L.t(
+        val ruleOutside = rule == PLACE_MODE_OUTSIDE
+        // Build 159: armed when the place rule says open right now —
+        // given at home (outside rule) or away from a lock place
+        // (inside rule). The lock engages when the rule flips, and
+        // the first opening ends it (one cycle).
+        val initiallyLocked = if (ruleOutside) !alreadyThere else alreadyThere
+        val ruleText = when {
+            ruleOutside && alreadyThere -> L.t(
+                "The lock will not start yet — it turns on by itself when you go ${fmtDistM(dest.radius.toFloat())} away from ${dest.name}, and opens and ends when you come back.",
+                "লকটা এখন চালু হবে না — ${dest.name} থেকে ${fmtDistM(dest.radius.toFloat())} দূরে গেলেই নিজে লক হবে, আবার ফিরলে খুলে লক শেষ হবে।"
+            )
+            ruleOutside -> L.t(
                 "The power menu will stay blocked until you arrive at ${dest.name} (within ${fmtDistM(dest.radius.toFloat())}).",
                 "${dest.name} পৌঁছানো পর্যন্ত (ব্যাসার্ধ ${fmtDistM(dest.radius.toFloat())}) পাওয়ার মেনু ব্লক থাকবে।"
             )
-            else -> L.t(
-                "The power menu will be blocked for $d, until $ends — or it opens early when you arrive at ${dest.name}.",
-                "$d ধরে পাওয়ার মেনু ব্লক থাকবে, $ends পর্যন্ত — অথবা ${dest.name} পৌঁছালে আগেই খুলবে।"
+            alreadyThere -> L.t(
+                "The power menu will stay blocked while you are at ${dest.name} — leaving opens it and ends the lock.",
+                "${dest.name}-এর ভেতরে পাওয়ার মেনু ব্লক থাকবে — বাইরে গেলেই খুলে লক শেষ হবে।"
             )
+            else -> L.t(
+                "The lock will not start yet — it turns on when you arrive at ${dest.name}, and opens and ends when you leave.",
+                "লকটা এখন চালু হবে না — ${dest.name} পৌঁছালে লক হবে, ছেড়ে গেলে খুলে লক শেষ হবে।"
+            )
+        }
+        val body = if (mode == UNLOCK_EITHER) {
+            L.t(
+                "For $d, until $ends, or until the place rule finishes — whichever comes first.\n\n",
+                "$d ধরে, $ends পর্যন্ত, অথবা জায়গার নিয়ম শেষ হওয়া পর্যন্ত — যেটা আগে হয়।\n\n"
+            ) + ruleText
+        } else {
+            ruleText
         }
         val extra = if (strictOn) {
             when (mode) {
-                UNLOCK_LOC -> L.t("\n\nStrict mode is ON: only arriving at ${dest.name} can open it.", "\n\nস্ট্রিক্ট মোড চালু: ${dest.name} পৌঁছানো ছাড়া বন্ধ করা যাবে না।")
-                else -> L.t("\n\nStrict mode is ON: only the timer or arriving at ${dest.name} can open it.", "\n\nস্ট্রিক্ট মোড চালু: সময় শেষ হওয়া বা ${dest.name} পৌঁছানো ছাড়া বন্ধ করা যাবে না।")
+                UNLOCK_LOC -> L.t("\n\nStrict mode is ON: only the place rule can open it.", "\n\nস্ট্রিক্ট মোড চালু: জায়গার নিয়ম পূরণ ছাড়া বন্ধ করা যাবে না।")
+                else -> L.t("\n\nStrict mode is ON: only the timer or the place rule can open it.", "\n\nস্ট্রিক্ট মোড চালু: সময় শেষ হওয়া বা জায়গার নিয়ম পূরণ ছাড়া বন্ধ করা যাবে না।")
             }
         } else {
             L.t("\n\nStopping early needs a confirmation code.", "\n\nআগে বন্ধ করতে কনফার্মেশন কোড লাগবে।")
         }
-        val there = if (alreadyThere) L.t("\n\nYou are already at ${dest.name} — the lock will run until you leave.", "\n\nতুমি ইতিমধ্যে ${dest.name}-এ আছো — লক চলবে, জায়গা ছাড়লেই খুলবে।") else ""
-        val bgWarn = if (!Perm.backgroundLocationOn(a)) L.t("\n\n\"Allow all the time\" is off: arrival may not be detected with the screen off.", "\n\n\"সবসময় অনুমতি\" বন্ধ: স্ক্রিন বন্ধ থাকলে পৌঁছানো ধরা নাও পড়তে পারে।") else ""
+        val bgWarn = if (!Perm.backgroundLocationOn(a)) L.t("\n\n\"Allow all the time\" is off: the place change may not be detected with the screen off.", "\n\n\"সবসময় অনুমতি\" বন্ধ: স্ক্রিন বন্ধ থাকলে জায়গা বদল ধরা নাও পড়তে পারে।") else ""
         a.dlg()
             .setTitle(L.t("Start protection?", "প্রটেকশন শুরু করবেন?"))
-            .setMessage(L.num(body + extra + there + bgWarn))
+            .setMessage(L.num(body + extra + bgWarn))
             .setPositiveButton(L.t("Start", "শুরু করুন")) { _, _ ->
-                // location-only: the 15-day cap is only a safety valve, arrival ends it
+                // location-only: the 15-day cap is only a safety valve, the rule ends it
                 val dur = if (mode == UNLOCK_LOC) MAX_MIN * 60_000L else ms
-                Store.startSession(a, dur, "manual", dest, mode, startedInside = alreadyThere)
-                PlaceWatcher.sync(a) // start watching for the arrival right away
+                Store.startSession(a, dur, "manual", dest, mode, rule = rule, initiallyLocked = initiallyLocked)
+                PlaceWatcher.sync(a) // start watching the place right away
                 PlaceWatcher.checkUnlockNow(a)
-                a.toast(L.t("Protection started", "প্রটেকশন শুরু হয়েছে"))
+                a.toast(
+                    if (initiallyLocked) L.t("Protection started", "প্রটেকশন শুরু হয়েছে")
+                    else L.t("Lock is set — it will turn on by itself", "লক দেওয়া হয়েছে — নিজে নিজে চালু হবে")
+                )
                 tick()
             }
             .setNegativeButton(L.t("Cancel", "বাতিল"), null)
@@ -868,8 +935,8 @@ class HomeScreen(private val a: MainActivity) {
             val target = Store.unlockTarget(a)
             a.toast(
                 when {
-                    mode == UNLOCK_LOC && target != null -> L.t("Strict mode: only arriving at ${target.name} can open it", "স্ট্রিক্ট মোড: ${target.name} পৌঁছানো ছাড়া বন্ধ করা যাবে না")
-                    mode == UNLOCK_EITHER && target != null -> L.t("Strict mode: only the timer or arriving at ${target.name} can open it", "স্ট্রিক্ট মোড: সময় শেষ হওয়া বা ${target.name} পৌঁছানো ছাড়া বন্ধ করা যাবে না")
+                    mode == UNLOCK_LOC && target != null -> L.t("Strict mode: only the place rule can open it", "স্ট্রিক্ট মোড: জায়গার নিয়ম পূরণ ছাড়া বন্ধ করা যাবে না")
+                    mode == UNLOCK_EITHER && target != null -> L.t("Strict mode: only the timer or the place rule can open it", "স্ট্রিক্ট মোড: সময় শেষ হওয়া বা জায়গার নিয়ম পূরণ ছাড়া বন্ধ করা যাবে না")
                     else -> L.t("Strict mode: cannot stop before the timer ends", "স্ট্রিক্ট মোড: সময় শেষ না হওয়া পর্যন্ত বন্ধ করা যাবে না")
                 }
             )

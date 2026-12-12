@@ -222,14 +222,39 @@ class KeepAliveService : Service() {
         if (active) {
             val mode = Store.unlockMode(this)
             val target = Store.unlockTarget(this)
-            b.setContentTitle(L.t("Protection active", "প্রটেকশন সক্রিয়"))
+            // Build 159: armed session — lock given, not yet engaged.
+            val armed = target != null && !Store.sessionLocked(this)
+            val ruleOutside = Store.sessionRule(this) == PLACE_MODE_OUTSIDE
+            b.setContentTitle(
+                if (armed) L.t("Lock is set", "লক দেওয়া আছে")
+                else L.t("Protection active", "প্রটেকশন সক্রিয়")
+            )
             when {
+                armed && target != null -> {
+                    b.setContentText(
+                        if (ruleOutside) L.t("Locks when you go away from ${target.name}", "${target.name} থেকে দূরে গেলেই লক হবে")
+                        else L.t("Locks when you arrive at ${target.name}", "${target.name} পৌঁছালেই লক হবে")
+                    )
+                    if (mode == UNLOCK_EITHER) {
+                        b.setUsesChronometer(true)
+                            .setChronometerCountDown(true)
+                            .setShowWhen(true)
+                            .setWhen(realEnd)
+                    }
+                }
                 mode == UNLOCK_LOC && target != null -> {
-                    // no countdown: arrival ends it (the 15-day end is only a safety cap)
-                    b.setContentText(L.t("Opens at ${target.name}", "${target.name} পৌঁছালে খুলবে"))
+                    // no countdown: the place rule ends it (the 15-day end is only a safety cap)
+                    b.setContentText(
+                        if (ruleOutside) L.t("Opens at ${target.name}", "${target.name} পৌঁছালে খুলবে")
+                        else L.t("Opens when you leave ${target.name}", "${target.name} ছাড়লেই খুলবে")
+                    )
                 }
                 mode == UNLOCK_EITHER && target != null -> {
-                    b.setContentText(L.t("Ends at ", "শেষ হবে ") + fmtClock(realEnd) + L.t(" or at ${target.name}", " অথবা ${target.name} পৌঁছালে"))
+                    b.setContentText(
+                        L.t("Ends at ", "শেষ হবে ") + fmtClock(realEnd) +
+                            if (ruleOutside) L.t(" or at ${target.name}", " অথবা ${target.name} পৌঁছালে")
+                            else L.t(" or when you leave ${target.name}", " অথবা ${target.name} ছাড়লে")
+                    )
                         .setUsesChronometer(true)
                         .setChronometerCountDown(true)
                         .setShowWhen(true)

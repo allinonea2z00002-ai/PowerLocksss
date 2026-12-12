@@ -105,6 +105,9 @@ class PowerBlockService : AccessibilityService() {
     private var locProtecting = false // location lock: blocked while at a saved place, no session
 
     @Volatile
+    private var sessionLocked = true // build 159: false while a location session is only armed
+
+    @Volatile
     private var guardOn = true
 
     @Volatile
@@ -241,6 +244,7 @@ class PowerBlockService : AccessibilityService() {
     // must still be caught; no navigation event fires for it).
     private var lastLockActive = false
     private var lastLockStart = 0L
+    private var lastSessionLocked = true
     // Keyword block on typing: typed text is checked INSTANTLY on
     // every keystroke — no debounce, no throttle. The match is an
     // Aho-Corasick scan over the built-in + custom keywords (linear in
@@ -542,6 +546,7 @@ class PowerBlockService : AccessibilityService() {
         endElapsedAt = p.getLong("endElapsed", 0)
         startElapsedAt = p.getLong("startElapsed", 0)
         locProtecting = p.getBoolean("loc_protecting", false)
+        sessionLocked = p.getBoolean("u_locked", true)
         // the guard follows the session while one runs (locked at its start); otherwise it
         // follows the live "App settings protection" switch in Settings
         val sessionOn = active && sessionTimeLeft()
@@ -574,9 +579,12 @@ class PowerBlockService : AccessibilityService() {
         // prefs listener can fire off-thread, and the scan needs the
         // service's window access.
         val start = p.getLong("start", 0)
-        val lockStarted = active && (!lastLockActive || start != lastLockStart)
+        // Build 159: an armed session engaging counts as a lock start too.
+        val lockStarted = active && sessionLocked &&
+            (!lastLockActive || start != lastLockStart || !lastSessionLocked)
         lastLockActive = active
         lastLockStart = start
+        lastSessionLocked = sessionLocked
         if (lockStarted) {
             // a new lock: re-discover the browsers on this phone first
             // (a browser installed since the service started must be
@@ -611,7 +619,7 @@ class PowerBlockService : AccessibilityService() {
         return Store.realNow(this) < endAt
     }
 
-    private fun protecting(): Boolean = (active && sessionTimeLeft()) || locProtecting
+    private fun protecting(): Boolean = (active && sessionTimeLeft() && sessionLocked) || locProtecting
 
     /**
      * The system re-binds this service after the process dies, so it is the one

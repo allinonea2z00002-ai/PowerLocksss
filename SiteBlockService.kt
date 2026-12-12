@@ -223,7 +223,8 @@ class SiteBlockService : VpnService() {
          */
         fun sync(ctx: Context) {
             try {
-                val want = Extra.siteOn(ctx) && Store.isActive(ctx) && vpnGranted(ctx)
+                // Build 159: an armed session is not locking yet — no VPN until it engages.
+                val want = Extra.siteOn(ctx) && Store.isSessionProtecting(ctx) && vpnGranted(ctx)
                 if (want) {
                     ctx.startForegroundService(Intent(ctx, SiteBlockService::class.java))
                 } else {
@@ -275,7 +276,7 @@ class SiteBlockService : VpnService() {
             ensureBlocklistLoaded(this) // background thread; the VPN never waits for it
             KeywordBlock.preload(this) // built-in keywords load the same way
             if (running.get()) return START_STICKY // already up: the list is refreshed, nothing else to do
-            if (!Extra.siteOn(this) || !Store.isActive(this)) {
+            if (!Extra.siteOn(this) || !Store.isSessionProtecting(this)) {
                 stopSelf()
                 return START_NOT_STICKY
             }

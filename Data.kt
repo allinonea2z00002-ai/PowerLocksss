@@ -558,7 +558,14 @@ object Store {
         }
         if (sessionTimeLeft(ctx)) return
         val src = p.getString("src", "manual") ?: "manual"
-        addSession(ctx, Session(p.getLong("start", end), end, p.getLong("total", 0), true, src))
+        if (unlockMode(ctx) != UNLOCK_TIME) {
+            // Build 159: a location session that never engaged (armed
+            // wait, timer ran out) is not a completed lock.
+            val lockedMs = lockedTotalMs(ctx)
+            addSession(ctx, Session(p.getLong("start", end), end, lockedMs, lockedMs > 0, src))
+        } else {
+            addSession(ctx, Session(p.getLong("start", end), end, p.getLong("total", 0), true, src))
+        }
         val e = p.edit().putBoolean("active", false).putLong("lastDone", end)
         clearUnlock(e)
         e.apply()
@@ -602,9 +609,48 @@ object Store {
     /** The running session's unlock mode: "time", "loc" or "either". */
     fun unlockMode(ctx: Context): String = lock(ctx).getString("u_mode", UNLOCK_TIME) ?: UNLOCK_TIME
 
-    /** Build 156: true when the running location session started already
-     * at its destination — then leaving opens it, not arriving. */
-    fun unlockStartedInside(ctx: Context): Boolean = lock(ctx).getBoolean("u_inside_start", false)
+    /** Build 159: the running location session's place rule —
+     * PLACE_MODE_OUTSIDE locks while outside the place (home: free at
+     * home, locked away), PLACE_MODE_INSIDE locks while inside it.
+     * The session follows the rule for one cycle: it may start armed
+     * (given but not yet locked), engages when the rule says lock,
+     * and ends the first time it opens again (user rule 2026-12-11). */
+    fun sessionRule(ctx: Context): Int = lock(ctx).getInt("u_rule", PLACE_MODE_OUTSIDE)
+
+    /** Build 159: true while the running session is actually locking.
+     * An armed location session (given at home, engages when away)
+     * is active but not locked yet. Time sessions always lock. */
+    fun sessionLocked(ctx: Context): Boolean = lock(ctx).getBoolean("u_locked", true)
+
+    fun isSessionProtecting(ctx: Context): Boolean = isActive(ctx) && sessionLocked(ctx)
+
+    /** Total time the running location session has actually been locked. */
+    fun lockedTotalMs(ctx: Context): Long {
+        val p = lock(ctx)
+        var total = p.getLong("u_locked_total", 0)
+        val since = p.getLong("u_locked_since", 0)
+        if (p.getBoolean("u_locked", true) && since > 0) {
+            total += (System.currentTimeMillis() - since).coerceAtLeast(0)
+        }
+        return total
+    }
+
+    /** Build 159: engage/release the running location session's lock. */
+    fun setSessionLocked(ctx: Context, locked: Boolean) {
+        val p = lock(ctx)
+        val now = System.currentTimeMillis()
+        val e = p.edit().putBoolean("u_locked", locked)
+        if (locked) {
+            e.putLong("u_locked_since", now)
+        } else {
+            val since = p.getLong("u_locked_since", 0)
+            if (since > 0) {
+                e.putLong("u_locked_total", p.getLong("u_locked_total", 0) + (now - since).coerceAtLeast(0))
+            }
+            e.putLong("u_locked_since", 0)
+        }
+        e.apply()
+    }
 
     /**
      * Ends the running session because the device arrived at its unlock destination.
@@ -619,7 +665,9 @@ object Store {
         val now = System.currentTimeMillis()
         val start = p.getLong("start", now)
         val src = p.getString("src", "manual") ?: "manual"
-        addSession(ctx, Session(start, now, now - start, true, src))
+        // Build 159: history counts only the time actually locked —
+        // an armed wait at home is not focus time.
+        addSession(ctx, Session(start, now, lockedTotalMs(ctx), true, src))
         val e = p.edit().putBoolean("active", false).putLong("lastDone", now).putLong("end", now)
         clearUnlock(e)
         e.apply()
@@ -636,19 +684,24 @@ object Store {
     private fun clearUnlock(e: SharedPreferences.Editor) {
         e.remove("u_mode").remove("u_lat").remove("u_lng").remove("u_radius").remove("u_name")
             .remove("u_inside_start").remove("u_need_exit")
+            .remove("u_rule").remove("u_locked").remove("u_locked_since").remove("u_locked_total")
     }
 
     fun startSession(ctx: Context, durationMs: Long, src: String): Boolean =
         startSession(ctx, durationMs, src, null, UNLOCK_TIME)
 
     /**
-     * Starts a session. [unlock] + [mode] make it a location session: "loc" ends only on
-     * arrival (durationMs is then just the 15-day safety cap), "either" ends on arrival
-     * or when the time runs out, whichever comes first. [startedInside] (build 156):
-     * the session starts already at the destination, so leaving opens it instead of
-     * arriving — turning the lock on always locks, like the timer.
+     * Starts a session. [unlock] + [mode] make it a location session: "loc" ends only
+     * by the place rule (durationMs is then just the 15-day safety cap), "either" ends
+     * by the rule or when the time runs out, whichever comes first. Build 159: the
+     * session follows the destination place's rule ([rule]) for one cycle — it may
+     * start armed ([initiallyLocked] false: given at home, engages when away) and
+     * ends the first time it opens again.
      */
-    fun startSession(ctx: Context, durationMs: Long, src: String, unlock: UnlockTarget?, mode: String, startedInside: Boolean = false): Boolean {
+    fun startSession(
+        ctx: Context, durationMs: Long, src: String, unlock: UnlockTarget?, mode: String,
+        rule: Int = PLACE_MODE_OUTSIDE, initiallyLocked: Boolean = true
+    ): Boolean {
         if (isActive(ctx)) return false
         // Build 157: one lock at a time (user rule) — while the location
         // lock is protecting, no session can be given on top of it. The
@@ -674,7 +727,10 @@ object Store {
                 .putLong("u_lng", unlock.lng.toRawBits())
                 .putInt("u_radius", unlock.radius)
                 .putString("u_name", unlock.name)
-                .putBoolean("u_inside_start", startedInside)
+                .putInt("u_rule", rule)
+                .putBoolean("u_locked", initiallyLocked)
+                .putLong("u_locked_since", if (initiallyLocked) now else 0)
+                .putLong("u_locked_total", 0)
         } else {
             clearUnlock(e)
         }
@@ -693,9 +749,13 @@ object Store {
             }
         }
         NtpTime.sync(ctx) // fresh network-time offset for this lock (build 111)
-        Dnd.apply(ctx) // lock started: silence notifications if the user wants it
-        FocusSound.sync(ctx) // lock started: play the chosen focus sound, if any
-        SiteBlockService.sync(ctx) // lock started: start the site-block VPN, if enabled
+        // Build 159: an armed session is not locking yet — DND, focus
+        // sound and the site VPN start when the lock engages, not now.
+        if (unlock == null || initiallyLocked) {
+            Dnd.apply(ctx) // lock started: silence notifications if the user wants it
+            FocusSound.sync(ctx) // lock started: play the chosen focus sound, if any
+            SiteBlockService.sync(ctx) // lock started: start the site-block VPN, if enabled
+        }
         LockWidget.refresh(ctx)
         kickService(ctx)
         return true
@@ -740,7 +800,8 @@ object Store {
         val now = System.currentTimeMillis()
         val start = p.getLong("start", now)
         val src = p.getString("src", "manual") ?: "manual"
-        addSession(ctx, Session(start, now, now - start, false, src))
+        val durMs = if (unlockMode(ctx) != UNLOCK_TIME) lockedTotalMs(ctx) else now - start
+        addSession(ctx, Session(start, now, durMs, false, src))
         val w = Scheduler.activeWindowEnd(ctx, now)
         val e = p.edit().putBoolean("active", false).putLong("end", now)
         if (w != null) e.putLong("suppress", w)
