@@ -441,15 +441,15 @@ class MapActivity : Activity() {
     }
 
     private fun updatePanel() {
-        val locOn = Store.settings(this).getBoolean("loc_on", false)
-        if (!locOn) {
-            bannerTv.text = L.t("Location lock is OFF — turn it on in Settings.", "লোকেশন লক বন্ধ আছে — Settings থেকে চালু করুন।")
-            bannerTv.setTextColor(C.warn)
-        } else if (Store.isLocProtecting(this)) {
+        // Build 160: no ambient switch lock - only Home-given sessions.
+        if (Store.isSessionProtecting(this)) {
             bannerTv.text = "🔒 " + L.t("LOCK ACTIVE — power menu is blocked", "লক সক্রিয় — পাওয়ার মেনু ব্লক")
             bannerTv.setTextColor(C.primary)
+        } else if (Store.isActive(this) && Store.unlockTarget(this) != null) {
+            bannerTv.text = L.t("Lock is set — it turns on by itself at the place rule", "লক দেওয়া আছে — জায়গার নিয়মে নিজে চালু হবে")
+            bannerTv.setTextColor(C.warn)
         } else {
-            bannerTv.text = "🔓 " + L.t("Open — power menu works", "খোলা — পাওয়ার মেনু খোলা")
+            bannerTv.text = "🔓 " + L.t("Open — places are destinations for the Home lock", "খোলা — জায়গাগুলো হোমের লকের গন্তব্য")
             bannerTv.setTextColor(C.muted)
         }
 

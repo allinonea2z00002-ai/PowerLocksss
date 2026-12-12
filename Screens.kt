@@ -386,6 +386,8 @@ class HomeScreen(private val a: MainActivity) {
         }
         // backup arrival check (the service listener is the main path)
         if (Store.unlockTarget(a) != null) PlaceWatcher.checkUnlockLastKnown(a)
+        // Build 160: clears any stale ambient-lock flag from older builds
+        PlaceWatcher.sync(a)
         val active = Store.isActive(a)
         // Build 155: location protection counts as protected on Home too
         // (timer parity) — before, Home showed OFF while the location

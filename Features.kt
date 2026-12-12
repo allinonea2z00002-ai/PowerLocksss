@@ -91,7 +91,7 @@ object Extra {
 
     /** Build number, bumped on every push — shown in Settings so the user can
      * confirm which build is installed. A String because L.num takes a String. */
-    const val BUILD_ID = "159"
+    const val BUILD_ID = "160"
 
     // ---------- extend time (never reduce) ----------
 
@@ -1066,21 +1066,19 @@ object PlaceWatcher {
     fun sync(ctx: Context) {
         val app = ctx.applicationContext
         appCtx = app
-        val placeWatch = Store.settings(app).getBoolean("loc_on", false) &&
-                Extra.places(app).any { it.enabled }
-        // a location-unlock session also needs watching, even when the location lock is off
-        val unlockWatch = Store.unlockTarget(app) != null && Store.isActive(app)
-        val wantWatch = placeWatch || unlockWatch
+        // Build 160: only the three lock systems exist (user rule
+        // 2026-12-13) - time, location, time-or-location, given from
+        // Home. The ambient master switch is gone: it re-locked the
+        // phone after a Home lock opened, so a 5-minute lock never
+        // opened. Places remain as destinations with their rules.
+        if (Store.settings(app).getBoolean("loc_on", false)) {
+            Store.settings(app).edit().putBoolean("loc_on", false).apply()
+        }
+        if (Store.isLocProtecting(app)) Store.setLocProtecting(app, false)
+        // a location session needs watching while it runs (armed or locked)
+        val wantWatch = Store.unlockTarget(app) != null && Store.isActive(app)
         val canWatch = wantWatch && Perm.locationOn(app)
         if (canWatch && !on) start(app) else if (!canWatch && on) stop()
-        // Build 144: only stop protecting when watching is no longer wanted at
-        // all (master off, no enabled place, no unlock target). A merely
-        // switched-off location provider must NOT clear an active lock — the
-        // last known protection is held until location returns and handle()
-        // re-evaluates from a fresh fix (exit needs d > r*1.3), so turning
-        // GPS off can no longer defeat the location lock. A lock that was
-        // never on stays off: no lock is ever invented without a fix.
-        if (!wantWatch && Store.isLocProtecting(app)) Store.setLocProtecting(app, false)
     }
 
     /** One-shot check right now (used when the master switch or a place is turned on). */
@@ -1332,13 +1330,21 @@ object PlaceWatcher {
                 val movingIn = prevD != null && d < prevD
                 val movingOut = prevD != null && d > prevD
                 val speed = if (loc.hasSpeed()) loc.speed else 0f
-                if (aboutEnter && movingIn) {
+                // Build 160: boundary alerts only for the running
+                // session's destination place - no ambient lock.
+                val sessTarget = if (Store.isActive(ctx)) Store.unlockTarget(ctx) else null
+                val alertPlace = sessTarget != null && run {
+                    val rr = FloatArray(1)
+                    Location.distanceBetween(sessTarget.lat, sessTarget.lng, pl.lat, pl.lng, rr)
+                    rr[0] <= sessTarget.radius + pl.radius
+                }
+                if (alertPlace && aboutEnter && movingIn) {
                     if (lastAlert[pl.id] != "enter") {
                         lastAlert[pl.id] = "enter"
                         val eta = if (speed > 0.5f) ((d - pl.radius) / speed / 60f).toInt().coerceAtLeast(1) else null
                         notifyBoundary(ctx, pl, entering = true, turningOn = pl.mode != PLACE_MODE_OUTSIDE, etaMin = eta)
                     }
-                } else if (aboutLeave && movingOut) {
+                } else if (alertPlace && aboutLeave && movingOut) {
                     if (lastAlert[pl.id] != "leave") {
                         lastAlert[pl.id] = "leave"
                         val eta = if (speed > 0.5f) ((pl.radius - d) / speed / 60f).toInt().coerceAtLeast(1) else null
@@ -1348,11 +1354,9 @@ object PlaceWatcher {
                     lastAlert.remove(pl.id) // away from the edge: arm the alert again
                 }
             }
-            // Build 157: one lock at a time — location protection does
-            // not engage while a session runs; it takes over when the
-            // session ends (finalize/stop re-checks immediately).
-            val wantProtect = protect && !Store.isActive(ctx)
-            if (Store.isLocProtecting(ctx) != wantProtect) Store.setLocProtecting(ctx, wantProtect)
+            // Build 160: no ambient protection — only the three Home
+            // lock systems lock the phone. Clear any stale flag.
+            if (Store.isLocProtecting(ctx)) Store.setLocProtecting(ctx, false)
             // location-unlock session: arrived at the destination? end the session
             checkUnlockArrival(ctx, loc)
             // today's route: record where you went while the location lock watches
@@ -3557,45 +3561,18 @@ private fun MainActivity.ifPlaceNotLocking(pl: Place, block: () -> Unit) {
  * or deleted — Settings by default, Home passes its own rebuild. */
 fun MainActivity.locationCard(onPlaceChanged: () -> Unit = { go(3) }): View {
     val c = card()
-    val st = Store.settings(this)
-    // header first: title on the left, master on/off on the right
-    lateinit var sw: PremiumSwitch
-    sw = toggle(st.getBoolean("loc_on", false)) { v ->
-        if (!v && Store.isLocProtecting(this)) {
-            // locked right now: only leaving the place turns it off
-            PlaceWatcher.isAnyPlaceActiveNow(this) { active ->
-                if (active == true) {
-                    toast(L.t("You are at a saved place — the lock turns off when you leave.", "সেভ করা জায়গায় আছেন — জায়গা ছেড়ে গেলে লক নিজে নিজে বন্ধ হবে।"))
-                    sw.setCheckedImmediate(true)
-                } else if (active == false) {
-                    st.edit().putBoolean("loc_on", false).apply()
-                    PlaceWatcher.sync(this)
-                    PlaceWatcher.checkNow(this)
-                } else {
-                    toast(L.t("Location unavailable — turn on GPS and try again.", "অবস্থান পাওয়া যাচ্ছে না — GPS চালু করে আবার চেষ্টা করুন।"))
-                    sw.setCheckedImmediate(true)
-                }
-            }
-            return@toggle
-        }
-        st.edit().putBoolean("loc_on", v).apply()
-        PlaceWatcher.sync(this)
-        if (v) {
-            if (!Perm.locationOn(this)) requestLocationPerm()
-            PlaceWatcher.checkNow(this)
-        }
-    }
+    // Build 160: no master switch - locks are given from Home in the
+    // three systems only. Places here are destinations with rules.
     val head = LinearLayout(this)
     head.orientation = LinearLayout.HORIZONTAL
     head.gravity = Gravity.CENTER_VERTICAL
-    head.addView(section(L.t("Location lock", "লোকেশন লক")), lp(0, WRAP, weight = 1f))
-    head.addView(sw)
+    head.addView(section(L.t("Saved places", "সেভ করা জায়গা")), lp(0, WRAP, weight = 1f))
     c.addView(head)
     c.addView(
         tv(
             L.t(
-                "Only this switch. While you are at a saved place the power menu is blocked; when you leave, it opens again. The Home lock does not need to be on.",
-                "শুধু এই একটাই সুইচ। সেভ করা জায়গায় থাকলেই পাওয়ার মেনু ব্লক হবে; বাইরে গেলে আবার খুলে যাবে। হোমের লক অন করতে হবে না।"
+                "Places are destinations for the Home lock. Each place has its rule: lock when away, or lock when here. No lock runs by itself - you give it from Home.",
+                "জায়গাগুলো হোমের লকের গন্তব্য। প্রতিটা জায়গার নিজের নিয়ম আছে: বাইরে গেলে লক, অথবা এখানে থাকলে লক। নিজে নিজে কোনো লক চলবে না - হোম থেকে দিলেই চলবে।"
             ),
             12f, C.muted
         ),
@@ -3604,29 +3581,6 @@ fun MainActivity.locationCard(onPlaceChanged: () -> Unit = { go(3) }): View {
 
     val places = Extra.places(this)
     for (pl in places) {
-        lateinit var rowSw: PremiumSwitch
-        rowSw = toggle(pl.enabled) { v ->
-            if (!v && Store.isLocProtecting(this)) {
-                // this place may be locking right now: only leaving turns it off
-                PlaceWatcher.isPlaceActiveNow(this, pl) { active ->
-                    if (active == true) {
-                        toast(L.t("This place is locking right now — it turns off when you leave.", "এই জায়গায় এখন লক চলছে — জায়গা ছেড়ে গেলে নিজে নিজে বন্ধ হবে।"))
-                        rowSw.setCheckedImmediate(true)
-                    } else if (active == false) {
-                        Extra.savePlaces(this, Extra.places(this).map { if (it.id == pl.id) it.copy(enabled = false) else it })
-                        PlaceWatcher.sync(this)
-                        PlaceWatcher.checkNow(this)
-                    } else {
-                        toast(L.t("Location unavailable — turn on GPS and try again.", "অবস্থান পাওয়া যাচ্ছে না — GPS চালু করে আবার চেষ্টা করুন।"))
-                        rowSw.setCheckedImmediate(true)
-                    }
-                }
-                return@toggle
-            }
-            Extra.savePlaces(this, Extra.places(this).map { if (it.id == pl.id) it.copy(enabled = v) else it })
-            PlaceWatcher.sync(this)
-            PlaceWatcher.checkNow(this)
-        }
         val modeTxt = if (pl.mode == PLACE_MODE_OUTSIDE) L.t("Lock when away", "বাইরে গেলে লক") else L.t("Lock when here", "এখানে থাকলে লক")
         val sub = L.num("${pl.radius} " + L.t("m radius", "মি. ব্যাসার্ধ")) + " · " + modeTxt
         val r = LinearLayout(this)
@@ -3645,7 +3599,6 @@ fun MainActivity.locationCard(onPlaceChanged: () -> Unit = { go(3) }): View {
         del.pressFeedback()
         del.setOnClickListener { ifPlaceNotLocking(pl) { deletePlaceDialog(pl) { onPlaceChanged() } } }
         r.addView(del, lp(dp(36), dp(36), r = dp(10)))
-        r.addView(rowSw)
         r.setOnLongClickListener {
             ifPlaceNotLocking(pl) { deletePlaceDialog(pl) { onPlaceChanged() } }
             true
