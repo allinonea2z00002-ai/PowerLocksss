@@ -1121,10 +1121,31 @@ object Store {
     private fun recordFocus(ctx: Context, s: Session) {
         try {
             val p = lock(ctx)
-            val day = dayKeyFor(s.end)
             val min = (s.dur / 60000L).toInt().coerceAtLeast(1)
             val obj = JSONObject(p.getString("focus_days", "{}"))
-            obj.put(day, obj.optInt(day, 0) + min)
+            // Build 172: a lock crossing midnight splits its minutes
+            // across the two days instead of dumping them all on the
+            // end day (streak/last-7 now match when the time was spent)
+            var remainingMin = min
+            var cursor = s.end - s.dur
+            var guard = 0
+            while (remainingMin > 0 && guard < 16) {
+                guard++
+                val dayEnd = dayStart(cursor, 1)
+                val minsThisDay = ((minOf(dayEnd, s.end) - cursor) / 60000L).toInt()
+                val put = if (dayEnd >= s.end) remainingMin else minsThisDay.coerceIn(0, remainingMin)
+                if (put > 0) {
+                    val day = dayKeyFor(cursor)
+                    obj.put(day, obj.optInt(day, 0) + put)
+                    remainingMin -= put
+                }
+                if (dayEnd >= s.end) break
+                cursor = dayEnd
+            }
+            if (remainingMin > 0) {
+                val day = dayKeyFor(s.end)
+                obj.put(day, obj.optInt(day, 0) + remainingMin)
+            }
             val keep = (0 until 90).map { dayKey(it) }.toSet()
             val keys = obj.keys()
             val drop = ArrayList<String>()

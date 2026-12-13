@@ -2517,6 +2517,16 @@ class SettingsScreen(private val a: MainActivity) {
             val req = Accents.requirement(ac)
             if (req != null && !unlocked) {
                 cell.addView(a.tv(req, 11f, C.muted), lp(WRAP, WRAP))
+                // Build 172: show how close they are, not just the target
+                val fs = Store.focusStats(a)
+                val progress = when (ac.unlock) {
+                    "streak7" -> L.num(fs.streak.toString()) + "/" + L.num("7") + " " + L.t("days", "দিন")
+                    "locks25" -> L.num(fs.completed.toString()) + "/" + L.num("25") + " " + L.t("locks", "লক")
+                    else -> null
+                }
+                if (progress != null) {
+                    cell.addView(a.tv(progress, 11f, C.primary), lp(WRAP, WRAP))
+                }
             }
             if (!unlocked) cell.alpha = 0.75f
             cell.pressFeedback()

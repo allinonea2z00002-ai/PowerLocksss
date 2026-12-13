@@ -97,7 +97,7 @@ object Extra {
 
     /** Build number, bumped on every push — shown in Settings so the user can
      * confirm which build is installed. A String because L.num takes a String. */
-    const val BUILD_ID = "171"
+    const val BUILD_ID = "172"
 
     // ---------- extend time (never reduce) ----------
 
@@ -3872,6 +3872,13 @@ fun MainActivity.locationCard(onPlaceChanged: () -> Unit = { go(3) }): View {
 fun MainActivity.historyCard(): View {
     val c = card()
     c.addView(section(L.t("Route & history (30 days)", "রুট ও হিস্ট্রি (৩০ দিন)")))
+    c.addView(
+        tv(
+            L.t("Route is recorded while a location/either lock runs.", "লোকেশন/যেকোনো লক চলাকালীন রুট রেকর্ড হয়।"),
+            12f, C.muted
+        ),
+        lp(MATCH, WRAP, t = dp(4))
+    )
     // today's route: total distance + open the map
     val distM = Store.todayDistanceM(this)
     val pts = Store.todayRoute(this).size
@@ -3886,7 +3893,8 @@ fun MainActivity.historyCard(): View {
     // this month's total distance (all stored days)
     c.addView(
         row(
-            L.t("This month in total", "এই মাসে মোট"),
+            // Build 172: it is the stored 30 days, not the calendar month
+            L.t("Last 30 days in total", "শেষ ৩০ দিনে মোট"),
             fmtDistM(Store.monthDistanceM(this)),
             tv("🗓", 18f, C.primary, 1)
         ),
@@ -4164,6 +4172,7 @@ fun MainActivity.attemptsCard(): View {
 private fun diagReasonLabel(kind: String): String = when (kind) {
     "power" -> L.t("Power menu block", "পাওয়ার মেনু ব্লক")
     "settings" -> L.t("Settings block", "সেটিংস ব্লক")
+    "accessibility" -> L.t("Accessibility page block", "অ্যাক্সেসিবিলিটি পাতা ব্লক")
     "focus" -> L.t("Focus app block", "ফোকাস অ্যাপ ব্লক")
     "appblock" -> L.t("App block", "অ্যাপ ব্লক")
     "limit" -> L.t("Daily limit", "দৈনিক লিমিট")
@@ -4226,6 +4235,15 @@ fun MainActivity.diagCard(): View {
     c.addView(section(L.t("Diagnostics", "ডায়াগনস্টিক")))
     c.addView(
         tv(L.t("Why each block fired — tap for the full log.", "প্রতিটি ব্লক কেন হলো — পুরো লগ দেখতে ট্যাপ করুন।"), 12f, C.muted),
+        lp(MATCH, WRAP, t = dp(4))
+    )
+    // Build 172: lifetime total (the log list itself keeps the last 1000)
+    c.addView(
+        row(
+            L.t("Total blocks so far", "এ পর্যন্ত মোট ব্লক"),
+            null,
+            tv(L.num(Store.totalBlocks(this).toString()), 18f, C.primary, 1)
+        ),
         lp(MATCH, WRAP, t = dp(4))
     )
     val list = Extra.attemptsFull(this).takeLast(30).reversed()

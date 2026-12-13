@@ -1339,6 +1339,24 @@ private class PdfReader(private val act: MainActivity, private val book: PdfBook
         }
     }
 
+    /** Build 172: bookmark list for this book - tap a page to jump to it. */
+    private fun showBookmarks() {
+        val pages = (bookmarks[book.id] ?: emptySet()).sorted()
+        if (pages.isEmpty()) {
+            act.toast(L.t("No bookmarks in this book yet — tap ☆ to add one", "এই বইয়ে এখনো বুকমার্ক নেই — ☆ চেপে যোগ করুন"))
+            return
+        }
+        val items = pages.map {
+            L.t("Page ", "পৃষ্ঠা ") + L.num((it + 1).toString()) +
+                if (it == pageIndex) L.t(" (current)", " (এখন এখানে)") else ""
+        }.toTypedArray()
+        act.dlg()
+            .setTitle(L.t("Bookmarks", "বুকমার্ক"))
+            .setItems(items) { _, which -> goToPage(pages[which]) }
+            .setNegativeButton(L.t("Close", "বন্ধ করুন"), null)
+            .show()
+    }
+
     private fun toggleBookmark() {
         val set = bookmarks.getOrPut(book.id) { HashSet() }
         if (set.contains(pageIndex)) {
@@ -1467,6 +1485,8 @@ private class PdfReader(private val act: MainActivity, private val book: PdfBook
         bookmarkTv = act.tv("☆", 20f, ink)
         bookmarkTv.setPadding(act.dp(6), act.dp(2), act.dp(6), act.dp(2))
         bookmarkTv.setOnClickListener { toggleBookmark(); scheduleHide() }
+        // Build 172: long-press the star for the bookmark list
+        bookmarkTv.setOnLongClickListener { showBookmarks(); true }
         topBar.addView(bookmarkTv, lp(WRAP, WRAP))
         val zoomMinus = act.tv("−", 18f, ink, 1)
         zoomMinus.setPadding(act.dp(8), act.dp(2), act.dp(8), act.dp(2))
@@ -1583,6 +1603,11 @@ private class PdfReader(private val act: MainActivity, private val book: PdfBook
             modeRow.addView(ch, lp(0, WRAP, r = if (i < 1) act.dp(8) else 0, t = act.dp(8), weight = 1f))
         }
         sheet.addView(modeRow, lp(MATCH, WRAP))
+
+        // Build 172: bookmarks list/jump from the sheet too
+        val bmBtn = act.outlineBtn(L.t("★ Bookmarks", "★ বুকমার্ক"), C.primary)
+        bmBtn.setOnClickListener { showBookmarks() }
+        sheet.addView(bmBtn, lp(MATCH, act.dp(48), t = act.dp(14)))
 
         // Zoom: − / SeekBar / + with % label.
         val zoomHead = LinearLayout(act)
