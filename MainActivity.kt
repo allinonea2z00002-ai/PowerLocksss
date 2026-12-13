@@ -132,8 +132,12 @@ class MainActivity : Activity() {
                 Extra.setSiteOn(this, true)
                 toast(L.t("Site block stays on while a lock is running — grant VPN permission to activate it", "লক চলাকালীন সাইট ব্লক চালু থাকবে — সক্রিয় করতে VPN অনুমতি দিন"))
             } else {
-                // consent denied: turn the switch back off so the UI stays honest
-                Extra.setSiteOn(this, false)
+                // Consent denied: restore the state from before the
+                // dialog - never silently switch an ON site block off
+                // (permission-row path), and a first-enable attempt
+                // returns to OFF (its previous state).
+                val prev = Store.settings(this).getBoolean("vpn_consent_prev_site", false)
+                Extra.setSiteOn(this, prev)
                 toast(L.t("Site block needs VPN permission", "সাইট ব্লকের জন্য VPN অনুমতি দরকার"))
             }
             if (tab == 3) go(3, false)

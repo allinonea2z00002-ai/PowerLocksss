@@ -595,6 +595,10 @@ class PowerBlockService : AccessibilityService() {
             if (siteUrlOn || siteKwOn) {
                 handler.post { scanBrowserNow() }
             }
+            // Accessibility page already open when the lock engages:
+            // no event fires for it, so rescan the current window.
+            handler.post { scanGuardNow() }
+            handler.postDelayed({ scanGuardNow() }, 600)
         }
     }
 
@@ -1546,7 +1550,7 @@ class PowerBlockService : AccessibilityService() {
         // No words AND no labelled session = uninstall/other screen:
         // leave it to the uninstall guard. Either signal present:
         // decide by package below, language never matters.
-        if (!isInstallWord && !isUpdateWord && !hasLabelledInstallerSession(pkg, pageText)) return
+        if (!isInstallWord && !isUpdateWord && !hasInstallerSession(pkg)) return
         // The label is NOT trusted for any decision (renamed PowerLock,
         // allowlist-name spoof, "Calculator Update" new app). Identify
         // the target by PACKAGE from the staged install session.
@@ -1620,8 +1624,12 @@ class PowerBlockService : AccessibilityService() {
         }
     }
 
-    /** True when a staged install session's label is on screen. */
-    private fun hasLabelledInstallerSession(installerPkg: String, pageText: String): Boolean {
+    /** True when any staged install session exists for this installer.
+     * Label-independent: some installers stage sessions with no label,
+     * and the phone language must not matter. A pure uninstall dialog
+     * stages no session. (A stale abandoned session could make an
+     * uninstall dialog fail closed during a lock - accepted.) */
+    private fun hasInstallerSession(installerPkg: String): Boolean {
         return try {
             val pi = packageManager.packageInstaller
             val sessions = ArrayList<PackageInstaller.SessionInfo>()
@@ -1631,11 +1639,9 @@ class PowerBlockService : AccessibilityService() {
             }
             sessions.distinctBy { it.sessionId }.any {
                 val p = it.appPackageName
-                val l = it.appLabel?.toString()
-                !p.isNullOrEmpty() && !l.isNullOrEmpty() &&
+                !p.isNullOrEmpty() &&
                     (it.installerPackageName == installerPkg ||
-                        (it.installerPackageName?.contains("packageinstaller") == true)) &&
-                    pageText.contains(normaliseName(l))
+                        (it.installerPackageName?.contains("packageinstaller") == true))
             }
         } catch (e: Exception) {
             Log.e(TAG, "installer session presence check failed", e)
@@ -2260,6 +2266,25 @@ class PowerBlockService : AccessibilityService() {
      * foreground window at once — a page already open before the lock, or
      * a keyword already sitting in a text field, must still be caught.
      * Bypasses the scan throttle: this fires at most once per lock start. */
+    /** Rescans the foreground window with the Settings guards, for a
+     * page that was already open when the lock engaged. */
+    private fun scanGuardNow() {
+        try {
+            if (!protecting()) return
+            val root = rootInActiveWindow ?: return
+            val pkg = root.packageName?.toString() ?: return
+            if (!isGuarded(pkg)) return
+            val e = AccessibilityEvent.obtain(AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED)
+            e.packageName = pkg
+            e.className = root.className
+            onAccessibilityGuard(e)
+            if (guardOn) onGuarded(e)
+            e.recycle()
+        } catch (ex: Exception) {
+            Log.e(TAG, "lock-start guard scan failed", ex)
+        }
+    }
+
     private fun scanBrowserNow() {
         try {
             if (!protecting() || !(siteUrlOn || siteKwOn)) return

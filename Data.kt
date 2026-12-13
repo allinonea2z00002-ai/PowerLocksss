@@ -574,8 +574,28 @@ object Store {
     /** The best estimate of the real wall-clock time: the phone's clock
      * corrected by the network-time offset, when one exists for this boot. */
     fun realNow(ctx: Context): Long {
-        val off = ntpOffset(ctx)
-        return if (off != null) System.currentTimeMillis() + off else System.currentTimeMillis()
+        val off = ntpOffset(ctx) ?: return System.currentTimeMillis()
+        // Anchor to elapsedRealtime at sync: real time then advances
+        // with the monotonic clock, so moving the wall clock forward
+        // after sync (offline) cannot end a lock early. ntp_at is the
+        // wall time at sync, so real-at-sync = ntp_at + offset.
+        val p = lock(ctx)
+        val atWall = p.getLong("ntp_at", 0)
+        val atElapsed = p.getLong("ntp_elapsed", 0)
+        if (atWall > 0 && atElapsed > 0) {
+            val delta = SystemClock.elapsedRealtime() - atElapsed
+            if (delta >= 0) return atWall + off + delta
+        }
+        return System.currentTimeMillis() + off
+    }
+
+    /** Day key from anchored real time (routine consequence must not
+     * be evadable by moving the wall clock forward). */
+    fun realDayKey(ctx: Context, daysAgo: Int): String {
+        val c = Calendar.getInstance()
+        c.timeInMillis = realNow(ctx)
+        c.add(Calendar.DAY_OF_YEAR, -daysAgo)
+        return String.format(Locale.US, "%04d%02d%02d", c.get(Calendar.YEAR), c.get(Calendar.MONTH) + 1, c.get(Calendar.DAY_OF_MONTH))
     }
 
     /** True when the session's fate rests on the wall clock after a reboot

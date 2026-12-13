@@ -97,11 +97,27 @@ class SiteBlockService : VpnService() {
             "dns.switch.ch", "doh.dnscrypt.info", "dns.dnscrypt.info",
             "doh.ffmuc.net", "dns.ffmuc.net", "doh.libredns.gr",
             "dns.libredns.gr", "doh.tiar.app", "dns.tiar.app",
-            "use-application-dns.net"
+            "use-application-dns.net",
+            "dns.mullvad.net", "doh.mullvad.net", "adblock.dns.mullvad.net",
+            "dns.aa.net.uk", "doh.aa.net.uk", "dns.njal.la", "doh.njal.la",
+            "dns.rabbitdns.org", "doh.rabbitdns.org", "dns.digitale-gesellschaft.ch",
+            "doh.digitale-gesellschaft.ch", "dns.quad9.net", "doh.quad9.net",
+            "dns.controld.com", "doh.controld.com", "dns.cira.ca", "doh.cira.ca",
+            "dns.surfshark.com", "doh.surfshark.com", "dns.nordvpn.com",
+            "doh.nordvpn.com", "dns.protonvpn.net", "doh.protonvpn.net",
+            "dns.windscribe.com", "doh.windscribe.com", "dns.pia.com",
+            "doh.pia.com", "dns.tunnelbear.com", "doh.tunnelbear.com",
+            "dns.centurylink.com", "doh.centurylink.com", "dns.comodo.com",
+            "doh.comodo.com", "dns.verisign.com", "doh.verisign.com",
+            "dns.yandex.net", "doh.yandex.net", "dns.safedns.com",
+            "doh.safedns.com", "dns.umbrella.com", "doh.umbrella.com"
         )
 
         /** Built-in adult-domain blocklist asset (one domain per line). */
         private const val BLOCKLIST_ASSET = "adult_blocklist.txt"
+
+        /** Minimum plausible built-in list size (asset holds ~100k). */
+        private const val MIN_BLOCKLIST_DOMAINS = 50000
 
         /** The built-in blocklist, loaded once per process on a background thread. */
         @Volatile
@@ -149,33 +165,33 @@ class SiteBlockService : VpnService() {
 
         /** Starts the one-time background load of the built-in blocklist. */
         private fun ensureBlocklistLoaded(ctx: Context) {
-            if (blocklist.isNotEmpty()) return
+            if (blocklistReady()) return
             if (!blocklistLoadStarted.compareAndSet(false, true)) return
             val appCtx = ctx.applicationContext
             val t = Thread({
                 loadBlocklistSync(appCtx)
                 // a failed load must not poison the process: allow retry
-                if (blocklist.isEmpty()) blocklistLoadStarted.set(false)
+                if (!blocklistReady()) blocklistLoadStarted.set(false)
             }, "siteblock-list-load")
             t.isDaemon = true
             t.start()
         }
 
         /** True once the built-in blocklist is actually in memory. */
-        fun blocklistReady(): Boolean = blocklist.isNotEmpty()
+        fun blocklistReady(): Boolean = blocklist.size >= MIN_BLOCKLIST_DOMAINS
 
         /** Blocking load with retries; true when the list is ready.
          * Callers must be off the main thread. */
         fun loadBlocklistBlocking(ctx: Context): Boolean {
             var attempt = 0
-            while (blocklist.isEmpty() && attempt < 3) {
+            while (!blocklistReady() && attempt < 3) {
                 loadBlocklistSync(ctx.applicationContext)
-                if (blocklist.isEmpty()) {
+                if (!blocklistReady()) {
                     attempt++
                     try { Thread.sleep(200) } catch (_: Exception) { }
                 }
             }
-            return blocklist.isNotEmpty()
+            return blocklistReady()
         }
 
         /**
@@ -186,7 +202,7 @@ class SiteBlockService : VpnService() {
         private fun loadBlocklistSync(ctx: Context): Set<String> {
             synchronized(blocklistLock) {
                 val loaded = blocklist
-                if (loaded.isNotEmpty()) return loaded
+                if (loaded.size >= MIN_BLOCKLIST_DOMAINS) return loaded
                 blocklistLoadStarted.set(true)
                 val set = HashSet<String>(110000)
                 try {
@@ -196,8 +212,15 @@ class SiteBlockService : VpnService() {
                             if (d.isNotEmpty() && !d.startsWith("#")) set.add(d)
                         }
                     }
-                    blocklist = set
-                    blocklistCachedCount = set.size
+                    // A truncated asset must not count as ready: only
+                    // publish a plausibly complete list, else retry.
+                    if (set.size >= MIN_BLOCKLIST_DOMAINS) {
+                        blocklist = set
+                        blocklistCachedCount = set.size
+                    } else {
+                        Log.e(TAG, "blocklist too small: ${set.size} domains, not ready")
+                        blocklistLoadStarted.set(false)
+                    }
                     Log.i(TAG, "blocklist loaded: ${set.size} domains")
                 } catch (e: Exception) {
                     Log.e(TAG, "blocklist load failed", e)
@@ -888,6 +911,9 @@ object KeywordBlock {
     /** Built-in keyword blocklist asset (one keyword per line, lowercase). */
     private const val KEYWORD_ASSET = "keyword_blocklist.txt"
 
+    /** Minimum plausible built-in keyword count (asset holds ~840). */
+    private const val MIN_KEYWORDS = 400
+
     /** The built-in list, once loaded (null = not loaded yet). */
     @Volatile
     private var assetKeywords: List<String>? = null
@@ -995,7 +1021,7 @@ object KeywordBlock {
     fun preload(ctx: Context) = ensureAssetLoaded(ctx)
 
     /** True once the built-in keywords are in the live matcher. */
-    fun ready(): Boolean = assetKeywords != null && matcherHasAsset && matcher != null
+    fun ready(): Boolean = (assetKeywords?.size ?: 0) >= MIN_KEYWORDS && matcherHasAsset && matcher != null
 
     /**
      * Cleans one raw line from the built-in keyword asset: trimmed,
@@ -1065,6 +1091,11 @@ object KeywordBlock {
                 }
             }
             val list = seen.toList()
+            if (list.size < MIN_KEYWORDS) {
+                Log.e(TAG, "keyword blocklist too small: " + list.size + ", not ready")
+                assetLoadStarted.set(false)
+                return
+            }
             assetKeywords = list
             Log.i(TAG, "keyword blocklist loaded: " + list.size + " keywords")
             val custom = Extra.siteKeywords(appCtx)

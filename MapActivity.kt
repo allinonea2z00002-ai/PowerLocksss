@@ -654,7 +654,7 @@ class MapActivity : Activity() {
         if (idx < 0) return
         // Build 174: destination is frozen while a lock runs, and the
         // session place cannot be edited through this button either
-        if (Store.isActive(this)) {
+        if (Store.isActive(this) || Store.isLocProtecting(this)) {
             toast(L.t("Cannot change the destination while a lock is running", "লক চলাকালীন গন্তব্য বদলানো যাবে না"))
             return
         }

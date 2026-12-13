@@ -98,7 +98,7 @@ object Extra {
 
     /** Build number, bumped on every push — shown in Settings so the user can
      * confirm which build is installed. A String because L.num takes a String. */
-    const val BUILD_ID = "188"
+    const val BUILD_ID = "189"
 
     // ---------- extend time (never reduce) ----------
 
@@ -1910,6 +1910,7 @@ fun MainActivity.siteBlockCard(): View {
                 // first enable: Android asks once for VPN permission
                 val pi = SiteBlockService.prepareIntent(this)
                 if (pi != null) {
+                    Store.settings(this).edit().putBoolean("vpn_consent_prev_site", false).apply()
                     try {
                         startActivityForResult(pi, REQ_VPN_CONSENT)
                     } catch (e: Exception) {

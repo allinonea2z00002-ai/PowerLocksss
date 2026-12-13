@@ -85,7 +85,7 @@ object Routine {
         // settling it as "off" here (before checkDayEnd ever ran) would
         // erase a completed day from the full-days count.
         if (!on) {
-            val yday = Store.dayKey(1)
+            val yday = Store.realDayKey(ctx, 1)
             if (!settled(ctx).containsKey(yday)) {
                 val snap = snapshotFor(ctx, yday)
                 val full = !snap.isNullOrEmpty() && snap.all { it in doneIds(ctx, yday) }
@@ -166,7 +166,7 @@ object Routine {
 
     // ----- per-day maps (day key -> task ids), pruned to 90 days -----
 
-    private fun keep90(): Set<String> = (0 until 90).map { Store.dayKey(it) }.toSet()
+    private fun keep90(ctx: Context): Set<String> = (0 until 90).map { Store.realDayKey(ctx, it) }.toSet()
 
     private fun readIdMap(ctx: Context, key: String): MutableMap<String, MutableList<Long>> {
         val out = HashMap<String, MutableList<Long>>()
@@ -193,7 +193,7 @@ object Routine {
 
     private fun saveIdMap(ctx: Context, key: String, map: Map<String, List<Long>>) {
         try {
-            val keep = keep90()
+            val keep = keep90(ctx)
             val obj = JSONObject()
             for ((k, v) in map) {
                 if (k !in keep) continue
@@ -211,14 +211,14 @@ object Routine {
     fun doneIds(ctx: Context, day: String): Set<Long> =
         readIdMap(ctx, KEY_DONE)[day]?.toSet() ?: emptySet()
 
-    fun doneToday(ctx: Context): Set<Long> = doneIds(ctx, Store.dayKey(0))
+    fun doneToday(ctx: Context): Set<Long> = doneIds(ctx, Store.realDayKey(ctx, 0))
 
     /** Toggles one task's done state for today. False when refused:
      * ticking done while a lock runs would avert tomorrow's
      * consequence lock from inside a lock (future-lock weakening).
      * Unticking (strengthening) stays allowed. */
     fun toggleDone(ctx: Context, id: Long): Boolean {
-        val day = Store.dayKey(0)
+        val day = Store.realDayKey(ctx, 0)
         val map = readIdMap(ctx, KEY_DONE)
         val cur = map[day]?.toMutableList() ?: ArrayList()
         if (id in cur) cur.remove(id) else {
@@ -237,7 +237,7 @@ object Routine {
      * the check every 15 minutes). Writes only when the list changed.
      */
     fun snapshotToday(ctx: Context, tasks: List<RoutineTask> = list(ctx)) {
-        val day = Store.dayKey(0)
+        val day = Store.realDayKey(ctx, 0)
         val map = readIdMap(ctx, KEY_SNAP)
         val ids = tasks.map { it.id }
         if (map[day] == ids) return
@@ -274,7 +274,7 @@ object Routine {
         try {
             val map = settled(ctx).toMutableMap()
             map[day] = how
-            val keep = keep90()
+            val keep = keep90(ctx)
             val obj = JSONObject()
             for ((k, v) in map) if (k in keep) obj.put(k, v)
             Store.settings(ctx).edit().putString(KEY_SETTLED, obj.toString()).apply()
@@ -286,7 +286,7 @@ object Routine {
     /** Full-routine days in the last 7 days (today included). */
     fun fullDaysLast7(ctx: Context): Int {
         val s = settled(ctx)
-        return (0 until 7).count { s[Store.dayKey(it)] == "full" }
+        return (0 until 7).count { s[Store.realDayKey(ctx, it)] == "full" }
     }
 
     // ----- the day-end check -----
@@ -304,15 +304,15 @@ object Routine {
             if (!isOn(ctx)) return
             val tasks = list(ctx)
             snapshotToday(ctx, tasks)
-            val now = System.currentTimeMillis()
+            val now = Store.realNow(ctx)
             val morning = now - Store.dayStart(now, 0) <= FIRE_WINDOW_MS
             // settle every past snapshot day (app closed for days must
             // not lose accounting); only yesterday can still fire
             val settledMap = settled(ctx)
             val snapMap = readIdMap(ctx, KEY_SNAP)
             for (day in snapMap.keys.sorted()) {
-                if (day >= Store.dayKey(0) || settledMap.containsKey(day)) continue
-                if (day == Store.dayKey(1)) continue // handled below (may fire)
+                if (day >= Store.realDayKey(ctx, 0) || settledMap.containsKey(day)) continue
+                if (day == Store.realDayKey(ctx, 1)) continue // handled below (may fire)
                 val snapOld = snapMap[day]
                 if (snapOld.isNullOrEmpty()) markSettled(ctx, day, "off")
                 else {
@@ -320,7 +320,7 @@ object Routine {
                     markSettled(ctx, day, if (snapOld.all { it in doneOld }) "full" else "missed")
                 }
             }
-            val yday = Store.dayKey(1)
+            val yday = Store.realDayKey(ctx, 1)
             if (settled(ctx).containsKey(yday)) return
             // No snapshot for yesterday means we cannot prove tasks existed
             // then (routine was off, or no tasks yet): never fire on a guess.
@@ -588,8 +588,8 @@ object Journey {
                 }
             }
             // Count each stored day once; only today can still grow.
-            val today = Store.dayKey(0)
-            val yesterday = Store.dayKey(1)
+            val today = Store.realDayKey(ctx, 0)
+            val yesterday = Store.realDayKey(ctx, 1)
             for (d in days) {
                 // Build 175: yesterday may have been counted mid-day and
                 // then frozen partial - recount it once complete

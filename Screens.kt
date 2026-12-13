@@ -3062,6 +3062,7 @@ class SettingsScreen(private val a: MainActivity) {
         permRow(L.t("VPN (site block)", "VPN (সাইট ব্লক)"), SiteBlockService.vpnGranted(a)) {
             val pi = SiteBlockService.prepareIntent(a)
             if (pi != null) {
+                Store.settings(a).edit().putBoolean("vpn_consent_prev_site", Extra.siteOn(a)).apply()
                 try { a.startActivityForResult(pi, REQ_VPN_CONSENT) } catch (e: Exception) {
                     a.toast(L.t("Could not open the VPN permission screen", "VPN অনুমতির স্ক্রিন খোলা যায়নি"))
                 }
