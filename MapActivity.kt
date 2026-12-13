@@ -532,6 +532,7 @@ class MapActivity : Activity() {
         selectedId = id
         pendingLat = null
         pendingLng = null
+        eval("clearPending();")
         editRadius = pl.radius
         editMode = pl.mode
         syncEditControls()
@@ -724,6 +725,7 @@ class MapActivity : Activity() {
                 PlaceWatcher.checkNow(this)
                 pendingLat = null
                 pendingLng = null
+                eval("clearPending();")
                 d.dismiss()
                 selectPlace(id)
                 toast(L.t("Saved", "সংরক্ষণ হয়েছে"))
@@ -912,6 +914,7 @@ function placeTap(id){lastPlaceTapMs=Date.now();Android.onPlaceTap(id);}
 function setData(json,sid){placesData=json;selId=sid;renderAll();}
 function setMe(lat,lng){mePos=[lat,lng];renderAll();}
 function setPending(lat,lng){pendingPos=[lat,lng];pendingRadiusShown=pendingRadius;renderAll();}
+function clearPending(){pendingPos=null;if(pendingMarker){pendingMarker.remove();pendingMarker=null;}if(map&&map.getSource('pending-circle'))map.getSource('pending-circle').setData({type:'FeatureCollection',features:[]});}
 // Build 145 smooth: the preview circle eases toward the slider value
 // (requestAnimationFrame, ~35% per frame) instead of snapping, and only
 // the pending-circle source is redrawn — no full renderAll per tick.
@@ -945,7 +948,7 @@ function renderRoute(){
 }
 function updateCircle(id,radius,active){
   for(var i=0;i<placesData.length;i++){if(placesData[i].id===id){placesData[i].r=radius;placesData[i].active=active;}}
-  pendingRadius=radius;renderAll();
+  renderAll();
 }
 function recenter(lat,lng){if(map) map.flyTo({center:[lng,lat],zoom:16});}
 function fitCircle(lat,lng,radius){

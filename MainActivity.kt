@@ -74,6 +74,12 @@ class MainActivity : Activity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        // Build 175: a crash/force-stop while the art section was open
+        // must not leave it revealed on the next start
+        try {
+            Extra.setArtRevealed(this, false)
+            Store.settings(this).edit().putBoolean("art_changing", false).apply()
+        } catch (_: Exception) { }
         L.load(this)
         C.load(this)
         tab = savedInstanceState?.getInt("tab") ?: 0

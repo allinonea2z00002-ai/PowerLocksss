@@ -97,7 +97,7 @@ object Extra {
 
     /** Build number, bumped on every push — shown in Settings so the user can
      * confirm which build is installed. A String because L.num takes a String. */
-    const val BUILD_ID = "174"
+    const val BUILD_ID = "175"
 
     // ---------- extend time (never reduce) ----------
 
@@ -1125,6 +1125,16 @@ object PlaceWatcher {
             if (!on) return
             val ctx = appCtx
             if (ctx != null) {
+                // Build 175: GPS was off at start, so no provider was
+                // registered - re-register once it is turned on
+                try {
+                    val m = ctx.getSystemService(Context.LOCATION_SERVICE) as LocationManager
+                    if (m.isProviderEnabled(LocationManager.GPS_PROVIDER) ||
+                        m.isProviderEnabled(LocationManager.NETWORK_PROVIDER)
+                    ) {
+                        start(ctx)
+                    }
+                } catch (_: Exception) { }
                 Extra.currentLocation(ctx) { loc ->
                     if (loc != null && loc.time > lastHandledFixTime) handle(ctx, loc)
                 }
@@ -1298,7 +1308,9 @@ object PlaceWatcher {
             arrivalHits++
             if (arrivalHits < 2) return
             arrivalHits = 0
-            if (Store.finalizeByLocation(ctx)) notifyUnlocked(ctx, target, left = Store.sessionStartInside(ctx))
+            if (Store.finalizeByLocation(ctx) && !Store.isActive(ctx)) {
+                notifyUnlocked(ctx, target, left = Store.sessionStartInside(ctx))
+            }
             return
         }
         val wantLocked = if (ruleOutside) outside else inside
@@ -1320,8 +1332,11 @@ object PlaceWatcher {
             Store.kickService(ctx)
             notifyEngaged(ctx, target, ruleOutside)
         } else {
-            // First opening ends the session (one cycle only).
-            if (Store.finalizeByLocation(ctx)) notifyUnlocked(ctx, target, left = !ruleOutside)
+            // First opening ends the session (one cycle only). Build
+            // 175: no "unlocked" note if a schedule lock just started.
+            if (Store.finalizeByLocation(ctx) && !Store.isActive(ctx)) {
+                notifyUnlocked(ctx, target, left = !ruleOutside)
+            }
         }
     }
 
@@ -2133,8 +2148,11 @@ fun MainActivity.artPadCard(): View {
                 if (secretPts.size == ART_POINTS && artMatchScore(drawn, secretPts) < ART_MATCH_DIST) {
                     Extra.setArtRevealed(this, true)
                     go(3)
+                } else {
+                    // Build 175: wrong art clears after a moment so the
+                    // next try starts clean (still looks like a doodle)
+                    pad.postDelayed({ pad.clear() }, 600)
                 }
-                // wrong art: nothing happens — it just looks like a doodle
             }
         }
     }
@@ -2923,6 +2941,10 @@ fun MainActivity.installAllowCard(): View {
             .setPositiveButton(L.t("Add", "যোগ করুন")) { _, _ ->
                 val pkg = input.text.toString().trim().lowercase()
                 if (pkg.isEmpty()) { toast(L.t("Type a package name", "প্যাকেজ নাম লিখুন")); return@setPositiveButton }
+                if (!pkg.matches(Regex("^[a-z][a-z0-9_]*(\\.[a-z0-9_]+)+$"))) {
+                    toast(L.t("Not a valid package name", "সঠিক প্যাকেজ নাম নয়"))
+                    return@setPositiveButton
+                }
                 if (pkg == packageName) { toast(L.t("PowerLock itself cannot be added", "PowerLock নিজেকে অ্যাড করা যাবে না")); return@setPositiveButton }
                 val newSet = Extra.installAllowApps(this).toMutableSet()
                 newSet.add(pkg)
@@ -2933,7 +2955,13 @@ fun MainActivity.installAllowCard(): View {
                         label = packageManager.getApplicationLabel(packageManager.getApplicationInfo(pkg, 0)).toString()
                     } catch (_: Exception) { }
                 }
-                if (label.isNotEmpty()) Extra.setInstallAllowLabel(this, pkg, label)
+                if (label.isNotEmpty()) {
+                    Extra.setInstallAllowLabel(this, pkg, label)
+                } else {
+                    // no name and not installed: the installer screen
+                    // cannot recognise it - say so instead of fake success
+                    toast(L.t("Added, but without the app name it may not be recognised — add the name too", "যোগ হয়েছে, কিন্তু অ্যাপের নাম ছাড়া চেনা নাও যেতে পারে — নামটাও দিন"))
+                }
                 go(4)
             }
             .setNegativeButton(L.t("Cancel", "বাতিল করুন"), null)
@@ -3061,6 +3089,7 @@ private fun MainActivity.showAppBlockPicker(
             else -> Extra.appBlockReels(this)
         }
     )
+    val initiallyChosen = HashSet(chosen)
     var query = ""
     // rows are built once; the search filter only toggles visibility (fast typing)
     val list = LinearLayout(this)
@@ -3258,6 +3287,13 @@ private fun MainActivity.showAppBlockPicker(
             // the search list is independent (an app can block both its feed and its search),
             // manually added package names (not installed, so not in the picker)
             // are kept — saving must not wipe them
+            // Build 175: unticking an installed manual package removes
+            // its manual mark too, otherwise save re-added it forever
+            val pickerPkgs = apps.map { it.first }.toSet()
+            val unticked = (initiallyChosen intersect pickerPkgs) - chosen
+            if (unticked.isNotEmpty() && !protectingAtSave) {
+                Extra.setManualPackages(this, Extra.manualPackages(this) - unticked)
+            }
             val manual = Extra.manualPackages(this)
             when (mode) {
                 "full" -> {
@@ -4176,6 +4212,7 @@ fun MainActivity.attemptsCard(): View {
     var nLimit = 0
     var nSite = 0
     var nUninstall = 0
+    var nOther = 0
     for ((t, k) in list) {
         if (t >= today) nToday++
         if (t >= week) nWeek++
@@ -4188,7 +4225,8 @@ fun MainActivity.attemptsCard(): View {
             "limit" -> nLimit++
             "uninstall" -> nUninstall++
             "site", "url", "kw_url", "kw_typed", "kw_visible" -> nSite++
-            else -> nFocus++
+            "focus" -> nFocus++
+            else -> nOther++
         }
     }
     val nums = LinearLayout(this)
@@ -4225,8 +4263,8 @@ fun MainActivity.attemptsCard(): View {
     c.addView(
         tv(
             L.t(
-                "Power menu: $nPower · App settings: $nSettings · Focus apps: $nFocus · App block: $nAppBlock · Reels block: $nReels · Search block: $nMsgSearch · Daily limit: $nLimit · Site block: $nSite · Uninstall block: $nUninstall",
-                "পাওয়ার মেনু: $nPower · অ্যাপ সেটিংস: $nSettings · ফোকাস অ্যাপ: $nFocus · অ্যাপ ব্লক: $nAppBlock · রিলস ব্লক: $nReels · সার্চ ব্লক: $nMsgSearch · দৈনিক লিমিট: $nLimit · সাইট ব্লক: $nSite · আনইনস্টল ব্লক: $nUninstall"
+                "Power menu: $nPower · App settings: $nSettings · Focus apps: $nFocus · App block: $nAppBlock · Reels block: $nReels · Search block: $nMsgSearch · Daily limit: $nLimit · Site block: $nSite · Uninstall block: $nUninstall · Other: $nOther",
+                "পাওয়ার মেনু: $nPower · অ্যাপ সেটিংস: $nSettings · ফোকাস অ্যাপ: $nFocus · অ্যাপ ব্লক: $nAppBlock · রিলস ব্লক: $nReels · সার্চ ব্লক: $nMsgSearch · দৈনিক লিমিট: $nLimit · সাইট ব্লক: $nSite · আনইনস্টল ব্লক: $nUninstall · অন্যান্য: $nOther"
             ),
             12f, C.muted
         ),

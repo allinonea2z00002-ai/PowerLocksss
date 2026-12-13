@@ -270,6 +270,10 @@ class SiteBlockService : VpnService() {
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         try {
             L.load(this)
+            // Build 175: startForegroundService demands startForeground
+            // within seconds on EVERY start - the already-running and
+            // not-needed early returns below crashed the app
+            startAsForeground()
             blocked = Extra.siteDomains(this)
             keywords = Extra.siteKeywords(this)
             kwOn = Extra.siteKwOn(this)
@@ -280,7 +284,6 @@ class SiteBlockService : VpnService() {
                 stopSelf()
                 return START_NOT_STICKY
             }
-            startAsForeground()
             if (!establishTunnel()) {
                 stopSelf()
                 return START_NOT_STICKY

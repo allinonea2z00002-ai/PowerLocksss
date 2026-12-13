@@ -771,6 +771,7 @@ object Store {
      * start armed ([initiallyLocked] false: given at home, engages when away) and
      * ends the first time it opens again.
      */
+    @Synchronized
     fun startSession(
         ctx: Context, durationMs: Long, src: String, unlock: UnlockTarget?, mode: String,
         rule: Int = PLACE_MODE_OUTSIDE, initiallyLocked: Boolean = true,
@@ -876,6 +877,7 @@ object Store {
      * [force] is only for the location lock: leaving/arriving ends the session even in strict
      * mode, because the lock follows presence. The manual Stop button never passes force.
      */
+    @Synchronized
     fun stopSession(ctx: Context, force: Boolean = false) {
         if (!isActive(ctx)) return
         if (!force && lock(ctx).getBoolean("s_strict", false)) return
@@ -969,6 +971,9 @@ object Store {
         var total = 0f
         val pts = routeForDay(ctx, day)
         for (i in 1 until pts.size) {
+            // Build 175: a long time gap means recording was off (no
+            // lock) - the straight line across it is not travelled route
+            if (pts[i].t - pts[i - 1].t > 10 * 60_000L) continue
             val res = FloatArray(1)
             android.location.Location.distanceBetween(pts[i - 1].lat, pts[i - 1].lng, pts[i].lat, pts[i].lng, res)
             total += res[0]

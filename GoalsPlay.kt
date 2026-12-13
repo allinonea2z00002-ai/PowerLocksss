@@ -71,6 +71,12 @@ object Routine {
 
     fun setOn(ctx: Context, on: Boolean) {
         Store.settings(ctx).edit().putBoolean(KEY_ON, on).apply()
+        // Build 175: turning routine off settles today/yesterday, so
+        // turning it back on tomorrow cannot fire yesterday's penalty
+        if (!on) {
+            if (!settled(ctx).containsKey(Store.dayKey(0))) markSettled(ctx, Store.dayKey(0), "off")
+            if (!settled(ctx).containsKey(Store.dayKey(1))) markSettled(ctx, Store.dayKey(1), "off")
+        }
         // Enabling starts the record today, so the first day is covered
         // from the moment the user opts in.
         if (on) snapshotToday(ctx)
@@ -521,8 +527,11 @@ object Journey {
             }
             // Count each stored day once; only today can still grow.
             val today = Store.dayKey(0)
+            val yesterday = Store.dayKey(1)
             for (d in days) {
-                if (d != today && obj.has(d)) continue
+                // Build 175: yesterday may have been counted mid-day and
+                // then frozen partial - recount it once complete
+                if (d != today && d != yesterday && obj.has(d)) continue
                 val m = Store.distanceForDay(ctx, d).toLong()
                 if (obj.optLong(d, -1L) != m) {
                     obj.put(d, m)

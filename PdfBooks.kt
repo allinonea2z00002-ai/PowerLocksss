@@ -515,7 +515,10 @@ fun MainActivity.showPdfFolderDialog(pending: PendingPdf) {
                 finishAddBook(pending, folders[which])
             }
         }
-        .setNegativeButton(L.t("Cancel", "বাতিল"), null)
+        .setNegativeButton(L.t("Cancel", "বাতিল")) { _, _ ->
+            // Build 175: cancelled add must not leave the copied file
+            try { java.io.File(PdfBooks.booksDir(this), pending.fileName).delete() } catch (_: Exception) { }
+        }
         .show()
 }
 

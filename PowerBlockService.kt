@@ -1558,14 +1558,18 @@ class PowerBlockService : AccessibilityService() {
         val allowed = Extra.installAllowApps(this)
         if (allowed.isEmpty()) return false
         for (pkg in allowed) {
-            if (pageText.contains(normaliseName(pkg))) return true
+            // Build 175: too-short names match almost any installer page
+            val np = normaliseName(pkg)
+            if (np.length >= 8 && pageText.contains(np)) return true
             // Build 170: the remembered app name - works even when the
             // app is not installed yet and its label cannot be looked up
             val savedLabel = Extra.installAllowLabel(this, pkg)
-            if (!savedLabel.isNullOrBlank() && pageText.contains(normaliseName(savedLabel))) return true
+            val nl = if (savedLabel.isNullOrBlank()) "" else normaliseName(savedLabel)
+            if (nl.length >= 4 && pageText.contains(nl)) return true
             try {
                 val label = packageManager.getApplicationLabel(packageManager.getApplicationInfo(pkg, 0)).toString()
-                if (label.isNotBlank() && pageText.contains(normaliseName(label))) return true
+                val nlab = normaliseName(label)
+                if (nlab.length >= 4 && pageText.contains(nlab)) return true
             } catch (_: Exception) { }
         }
         return false
