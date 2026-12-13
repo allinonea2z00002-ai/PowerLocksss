@@ -629,6 +629,13 @@ class MapActivity : Activity() {
         val id = selectedId ?: return
         val idx = places.indexOfFirst { it.id == id }
         if (idx < 0) return
+        // Build 174: destination is frozen while a lock runs, and the
+        // session place cannot be edited through this button either
+        if (Store.isActive(this)) {
+            toast(L.t("Cannot change the destination while a lock is running", "লক চলাকালীন গন্তব্য বদলানো যাবে না"))
+            return
+        }
+        if (sessionPlaceFrozen(places[idx])) return
         // persist any radius/mode edits first, so the target matches the place
         places[idx] = places[idx].copy(radius = editRadius, mode = editMode)
         Extra.savePlaces(this, places)

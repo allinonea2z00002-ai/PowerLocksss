@@ -1058,8 +1058,13 @@ private class PdfReader(private val act: MainActivity, private val book: PdfBook
                 val r = renderer ?: return null
                 val page = r.openPage(i)
                 try {
-                    val w = (screenW * 2 * zoomPct / 100).coerceIn(1, 3000)
-                    val h = (w * page.height / page.width).coerceAtLeast(1)
+                    var w = (screenW * 2 * zoomPct / 100).coerceIn(1, 3000)
+                    var h = (w * page.height / page.width).coerceAtLeast(1)
+                    // Build 174: very tall pages OOM-crashed; cap height
+                    if (h > 6000) {
+                        w = (w * 6000 / h).coerceAtLeast(1)
+                        h = 6000
+                    }
                     val bmp = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
                     page.render(bmp, null, null, PdfRenderer.Page.RENDER_MODE_FOR_DISPLAY)
                     bmp
@@ -1793,11 +1798,14 @@ private class PdfReader(private val act: MainActivity, private val book: PdfBook
             uiHandler.removeCallbacksAndMessages(null)
         } catch (_: Exception) {
         }
-        // Save the last-read page on dismiss.
-        try {
-            lastPage[book.id] = pageIndex
-            saveIntMap("pdf_lastpage_v1", lastPage)
-        } catch (_: Exception) {
+        // Save the last-read page on dismiss. Build 174: only when the
+        // book actually opened - a failed open must not erase it to 0
+        if (pageCount > 0) {
+            try {
+                lastPage[book.id] = pageIndex
+                saveIntMap("pdf_lastpage_v1", lastPage)
+            } catch (_: Exception) {
+            }
         }
         synchronized(renderLock) {
             try {

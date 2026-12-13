@@ -911,7 +911,9 @@ class HomeScreen(private val a: MainActivity) {
         for (pl in Extra.places(a)) {
             val res = FloatArray(1)
             Location.distanceBetween(dest.lat, dest.lng, pl.lat, pl.lng, res)
-            if (res[0] <= dest.radius + pl.radius && res[0] < bestGap) {
+            // Build 174: only the destination place itself (same centre)
+            // lends its rule - a nearby place must not hijack it
+            if (res[0] <= 100f && res[0] < bestGap) {
                 if (!pl.enabled) {
                     // Build 173: a switched-off place must not silently
                     // become the destination with its rule
@@ -2485,7 +2487,9 @@ class SettingsScreen(private val a: MainActivity) {
             a.animateChip(bnChip, code == "bn")
             a.animateChip(enChip, code == "en")
             Store.settings(a).edit().putString("lang", code).apply()
-            lr.postDelayed({
+            // Build 174: main handler, not view.postDelayed - switching
+            // tab detaches the view and the delayed change never ran
+            Handler(Looper.getMainLooper()).postDelayed({
                 a.crossfade {
                     L.load(a)
                     Store.kickService(a)
@@ -2511,7 +2515,7 @@ class SettingsScreen(private val a: MainActivity) {
             a.animateChip(t0, i == 0)
             a.animateChip(t1, i == 1)
             Store.settings(a).edit().putInt("theme", i).apply()
-            tr.postDelayed({ a.crossfade { C.load(a) } }, 240)
+            Handler(Looper.getMainLooper()).postDelayed({ a.crossfade { C.load(a) } }, 240)
         }
         t0.setOnClickListener { pickTheme(0) }
         t1.setOnClickListener { pickTheme(1) }

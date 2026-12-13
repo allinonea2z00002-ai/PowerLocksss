@@ -97,7 +97,7 @@ object Extra {
 
     /** Build number, bumped on every push — shown in Settings so the user can
      * confirm which build is installed. A String because L.num takes a String. */
-    const val BUILD_ID = "173"
+    const val BUILD_ID = "174"
 
     // ---------- extend time (never reduce) ----------
 
@@ -815,7 +815,8 @@ object Extra {
      * then). The unlock destination is untouched — it stays the global one.
      */
     fun applyLockProfile(ctx: Context, p: LockProfile): Boolean {
-        if (Store.isActive(ctx)) return false
+        // Build 174: any running lock (incl. location) freezes setup
+        if (Store.isActive(ctx) || Store.isLocProtecting(ctx)) return false
         val st = Store.settings(ctx)
         st.edit()
             .putInt("sel_min", p.minutes)
@@ -826,6 +827,11 @@ object Extra {
         // If that place was deleted since, do not resurrect it - clear
         // the destination so the user picks again instead of locking
         // against a place that no longer exists.
+        if (p.mode != UNLOCK_TIME && p.destName == null) {
+            // Build 174: profile says "no destination" - clear the old
+            // one instead of silently keeping it
+            Store.saveUnlockDest(ctx, null)
+        }
         if (p.mode != UNLOCK_TIME && p.destName != null) {
             val stillThere = places(ctx).any {
                 kotlin.math.abs(it.lat - p.destLat) < 0.001 &&
@@ -3361,7 +3367,9 @@ fun MainActivity.lockedAppsCard(mode: String): View {
             true
         }
     }.toSet()
-    if (missing.isNotEmpty()) {
+    // Build 174: never prune while a lock runs - uninstall+reinstall
+    // mid-lock would otherwise drop the block
+    if (missing.isNotEmpty() && !Store.isActive(this) && !Store.isLocProtecting(this)) {
         pkgs -= missing
         when (mode) {
             "full" -> Extra.setAppBlockFull(this, pkgs)

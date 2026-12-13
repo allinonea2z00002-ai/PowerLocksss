@@ -38,6 +38,9 @@ class KeepAliveService : Service() {
             Store.lock(this).edit().putLong("kas_heartbeat", System.currentTimeMillis()).apply()
             // backup arrival check for a location-unlock session (cheap, last known fix only)
             PlaceWatcher.checkUnlockLastKnown(this)
+            // Build 174: revive the site-block VPN if the system killed
+            // it mid-lock (sync is a no-op when it should not run)
+            SiteBlockService.sync(this)
             LockWidget.refresh(this) // keep the widget countdown fresh while the app is closed
         } catch (e: Exception) {
             Log.e(TAG, "heartbeat failed", e)
