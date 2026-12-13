@@ -418,12 +418,17 @@ object NtpTime {
             try {
                 val res = queryOffset()
                 if (res != null) {
+                    // res = (real millis at res.second elapsed, elapsed, host)
+                    val elapsedNow = SystemClock.elapsedRealtime()
+                    val wallNow = System.currentTimeMillis()
+                    val realNow = res.first + (elapsedNow - res.second)
                     Store.lock(ctx).edit()
-                        .putLong("ntp_offset", res.first)
-                        .putLong("ntp_elapsed", SystemClock.elapsedRealtime())
+                        .putLong("ntp_offset", realNow - wallNow)
+                        .putLong("ntp_elapsed", elapsedNow)
                         .putInt("ntp_boot", Store.currentBootCount(ctx))
-                        .putLong("ntp_at", System.currentTimeMillis())
-                        .putString("ntp_last_host", res.second)
+                        .putLong("ntp_at", wallNow)
+                        .putLong("real_floor", realNow)
+                        .putString("ntp_last_host", res.third)
                         .apply()
                 }
             } catch (_: Exception) {
@@ -449,25 +454,32 @@ object NtpTime {
      * within 2 s - the median of the agreeing answers is used. The offset
      * itself is never bounded against the wall clock: a tampered clock is
      * exactly the case this exists for. */
-    private fun queryOffset(): Pair<Long, String>? {
-        val answers = ArrayList<Pair<Long, String>>()
+    private fun queryOffset(): Triple<Long, Long, String>? {
+        val answers = ArrayList<Triple<Long, Long, String>>()
         for (host in NTP_HOSTS) {
             try {
-                queryHost(host)?.let { answers.add(it to host) }
+                queryHost(host)?.let { answers.add(Triple(it.first, it.second, host)) }
             } catch (_: Exception) {
             }
         }
         if (answers.isEmpty()) return null
         if (answers.size == 1) return answers[0]
-        val sorted = answers.sortedBy { it.first }
-        val median = sorted[sorted.size / 2].first
-        val agreeing = sorted.filter { kotlin.math.abs(it.first - median) <= 2000 }
+        // Compare real time projected to a common elapsed instant: a
+        // wall-clock change between hosts then shows as disagreement.
+        val refElapsed = answers.maxOf { it.second }
+        fun projected(a: Triple<Long, Long, String>) = a.first + (refElapsed - a.second)
+        val sorted = answers.sortedBy { projected(it) }
+        val median = projected(sorted[sorted.size / 2])
+        val agreeing = sorted.filter { kotlin.math.abs(projected(it) - median) <= 2000 }
         if (agreeing.size < 2) return null
         return agreeing[agreeing.size / 2]
     }
 
-    /** One SNTP query to one host — null when it fails or times out. */
-    private fun queryHost(host: String): Long? {
+    /** One SNTP query: (real millis, elapsedRealtime at that instant),
+     * null on failure. Wall vs elapsed consistency is checked, so
+     * changing the clock DURING the query poisons nothing - the
+     * answer is rejected instead of anchoring a wrong real time. */
+    private fun queryHost(host: String): Pair<Long, Long>? {
         val buffer = ByteArray(48)
         buffer[0] = 0x1B // SNTP v3, client mode
         val address = InetAddress.getByName(host)
@@ -475,6 +487,7 @@ object NtpTime {
         socket.soTimeout = TIMEOUT_MS
         try {
             val sentAt = System.currentTimeMillis()
+            val sentElapsed = SystemClock.elapsedRealtime()
             // Build 169: stamp our transmit time into the request; a real
             // server echoes it back as the originate timestamp, a blind
             // fake reply cannot know it.
@@ -483,6 +496,7 @@ object NtpTime {
             val response = DatagramPacket(buffer, buffer.size)
             socket.receive(response)
             val receivedAt = System.currentTimeMillis()
+            val receivedElapsed = SystemClock.elapsedRealtime()
             if (response.length < 48) return null
             // packet validation: leap indicator not "alarm" (3), mode is
             // server (4) or broadcast (5), stratum 1..15 (0 = kiss-of-death)
@@ -495,7 +509,10 @@ object NtpTime {
             writeNtpTimestamp(stamp, 0, sentAt)
             for (i in 0 until 8) if (buffer[24 + i] != stamp[i]) return null
             // a reply that took absurdly long cannot time anything
-            if (receivedAt - sentAt > TIMEOUT_MS) return null
+            if (receivedElapsed - sentElapsed > TIMEOUT_MS) return null
+            // clock changed during the query: wall delta must match
+            // the monotonic delta, else the anchor would be poisoned
+            if (kotlin.math.abs((receivedAt - sentAt) - (receivedElapsed - sentElapsed)) > 2000) return null
             // transmit timestamp: bytes 40-47 (seconds + fraction since 1900)
             val seconds = ((buffer[40].toLong() and 0xFF) shl 24) or
                 ((buffer[41].toLong() and 0xFF) shl 16) or
@@ -510,7 +527,9 @@ object NtpTime {
             // sanity: the claimed time must be in a plausible era
             // (2024..2100), whatever the phone clock says
             if (ntpMillis < 1704067200000L || ntpMillis > 4102444800000L) return null
-            return ntpMillis - (sentAt + receivedAt) / 2
+            // real time at the receive instant (half RTT back)
+            val rtt = receivedElapsed - sentElapsed
+            return (ntpMillis + rtt / 2) to receivedElapsed
         } finally {
             socket.close()
         }
@@ -573,8 +592,19 @@ object Store {
 
     /** The best estimate of the real wall-clock time: the phone's clock
      * corrected by the network-time offset, when one exists for this boot. */
+    /** True when real time is anchored this boot (or NTP is off by
+     * the user's own choice, so the wall clock is the chosen clock). */
+    fun realTimeTrusted(ctx: Context): Boolean =
+        !settings(ctx).getBoolean("ntp_on", true) || ntpOffset(ctx) != null
+
     fun realNow(ctx: Context): Long {
-        val off = ntpOffset(ctx) ?: return System.currentTimeMillis()
+        val off = ntpOffset(ctx) ?: run {
+            // No anchor this boot: real time never goes backwards, so
+            // the last synced real time is a floor. A clock set back
+            // before giving a lock cannot make its end lie in the past.
+            val floor = lock(ctx).getLong("real_floor", 0)
+            return maxOf(System.currentTimeMillis(), floor)
+        }
         // Anchor to elapsedRealtime at sync: real time then advances
         // with the monotonic clock, so moving the wall clock forward
         // after sync (offline) cannot end a lock early. ntp_at is the
@@ -886,7 +916,7 @@ object Store {
         // three systems (time / location / either) all block the same;
         // only one runs.
         if (isLocProtecting(ctx)) return false
-        val now = System.currentTimeMillis()
+        val now = realNow(ctx)
         val st = settings(ctx)
         val e = lock(ctx).edit()
             .putBoolean("s_strict", st.getBoolean("strict", false))

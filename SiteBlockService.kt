@@ -117,7 +117,7 @@ class SiteBlockService : VpnService() {
         private const val BLOCKLIST_ASSET = "adult_blocklist.txt"
 
         /** Minimum plausible built-in list size (asset holds ~100k). */
-        private const val MIN_BLOCKLIST_DOMAINS = 50000
+        private const val MIN_BLOCKLIST_DOMAINS = 90000
 
         /** The built-in blocklist, loaded once per process on a background thread. */
         @Volatile
@@ -636,6 +636,17 @@ class SiteBlockService : VpnService() {
         for (d in DOH_DOMAINS) {
             if (domain == d || domain.endsWith(".$d")) return true
         }
+        // Generic provider pattern: a dns./doh. host label is, in
+        // practice, a resolver endpoint (custom DoH hostnames included).
+        // Only that hostname is NXDOMAINed, during a lock, silently.
+        // IP-literal DoH still cannot be stopped by DNS alone.
+        val labels = domain.split('.')
+        if (labels.size >= 3) {
+            val first = labels[0]
+            if (first == "doh" || first == "dns" || first.startsWith("doh-") ||
+                first == "dns-over-https" || labels.contains("dns-over-https")
+            ) return true
+        }
         return false
     }
 
@@ -912,7 +923,7 @@ object KeywordBlock {
     private const val KEYWORD_ASSET = "keyword_blocklist.txt"
 
     /** Minimum plausible built-in keyword count (asset holds ~840). */
-    private const val MIN_KEYWORDS = 400
+    private const val MIN_KEYWORDS = 700
 
     /** The built-in list, once loaded (null = not loaded yet). */
     @Volatile

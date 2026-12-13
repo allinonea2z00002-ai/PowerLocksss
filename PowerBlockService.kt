@@ -823,7 +823,7 @@ class PowerBlockService : AccessibilityService() {
         return hasPowerMenu(e.source) || scanWindows(true)
     }
 
-    private fun onGuarded(e: AccessibilityEvent) {
+    private fun onGuarded(e: AccessibilityEvent, rootOverride: AccessibilityNodeInfo? = null) {
         val now = SystemClock.uptimeMillis()
         if (e.eventType == AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED) {
             if (now - lastGuardScan < 120) return
@@ -834,7 +834,7 @@ class PowerBlockService : AccessibilityService() {
         // "PowerLock" in results without opening any protected page
         val cls = e.className?.toString() ?: ""
         if (cls.contains("search", ignoreCase = true)) return
-        val root = rootInActiveWindow ?: return
+        val root = rootOverride ?: rootInActiveWindow ?: return
         if (hasEditableNode(root)) return
         if (root.findAccessibilityNodeInfosByText("PowerLock").isNotEmpty() && now - lastAction >= 300) {
             lastAction = now
@@ -869,7 +869,7 @@ class PowerBlockService : AccessibilityService() {
      * (volume keys) toggles the service without opening Settings at
      * all, and only a Device Owner closes every route.
      */
-    private fun onAccessibilityGuard(e: AccessibilityEvent) {
+    private fun onAccessibilityGuard(e: AccessibilityEvent, rootOverride: AccessibilityNodeInfo? = null) {
         val type = e.eventType
         if (type != AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED &&
             type != AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED
@@ -886,22 +886,36 @@ class PowerBlockService : AccessibilityService() {
         // real Accessibility details page has no editable field.
         val clsEarly = e.className?.toString() ?: ""
         if (clsEarly.contains("search", ignoreCase = true)) return
-        val root = rootInActiveWindow ?: return
+        val root = rootOverride ?: rootInActiveWindow ?: return
         if (hasEditableNode(root)) return
         val sb = StringBuilder()
         collectVisibleText(root, sb)
         if (sb.isEmpty()) return
         val text = normaliseName(sb.toString())
-        if (!text.contains("powerlock")) return
+        val a11yWordEarly = text.contains("accessibility") ||
+            text.contains(normaliseName("অ্যাক্সেসিবিলিটি"))
+        // Confirmation dialog pre-opened before the lock engaged: it may
+        // not name PowerLock or Accessibility ("Turn off this service?"
+        // + Cancel/Turn off buttons). During a lock, a guarded-package
+        // dialog offering to turn a service off is blocked either way.
+        val turnOffWord = text.contains("turnoff") || text.contains("disable") ||
+            text.contains(normaliseName("বন্ধ করুন")) || text.contains(normaliseName("বন্ধ করো"))
+        if (!text.contains("powerlock")) {
+            if (!(turnOffWord && (a11yWordEarly || clsEarly.contains("accessibility", ignoreCase = true) ||
+                    clsEarly.contains("dialog", ignoreCase = true) || clsEarly.contains("alert", ignoreCase = true)))) return
+        }
         // App info page, not the Accessibility page: it carries its own
         // dangerous-action words and must stay open when the guard is off.
         if (text.contains("forcestop") || text.contains("clearstorage") ||
             text.contains("cleardata") || text.contains("clearcache")
         ) return
-        val a11yWord = text.contains("accessibility") || text.contains("অ্যাক্সেসিবিলিটি")
+        val a11yWord = a11yWordEarly
         val cls = e.className?.toString() ?: ""
         val a11yClass = cls.contains("accessibility", ignoreCase = true)
-        if (!a11yWord && !a11yClass && !hasSwitchNode(root)) return
+        val dialogClass = cls.contains("dialog", ignoreCase = true) ||
+            cls.contains("alert", ignoreCase = true)
+        if (!a11yWord && !a11yClass && !hasSwitchNode(root) &&
+            !(turnOffWord && (dialogClass || text.contains("powerlock")))) return
         if (now - lastA11yAction < 100) return
         lastA11yAction = now
         Extra.logAttempt(this, "accessibility", e.packageName?.toString() ?: "")
@@ -1523,15 +1537,26 @@ class PowerBlockService : AccessibilityService() {
         if (!installGuardOn) return
         if (!protecting()) return
         val pkg = e.packageName?.toString() ?: return
-        if (!pkg.contains("packageinstaller")) return
         if (pkg == packageName) return
+        // Not only the system installer: Aurora/F-Droid-style stores
+        // stage their own sessions and show their own screens. Any
+        // package may trigger, but the session relevance check below
+        // decides - ordinary apps with no install session are ignored.
         val type = e.eventType
         if (type != AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED &&
             type != AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED
         ) return
         val now = SystemClock.uptimeMillis()
-        if (type == AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED && now - lastInstallScan < 10) return
+        val installerPkg = pkg.contains("packageinstaller")
+        if (type == AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED &&
+            now - lastInstallScan < if (installerPkg) 10 else 500) return
         lastInstallScan = now
+        // Ordinary apps: only a window change, or a session this very
+        // package staged, is worth scanning (no per-scroll IPC/text).
+        val sessions = installSessions()
+        val ownSession = sessions.filter { it.installerPackageName == pkg }
+        if (!installerPkg && ownSession.isEmpty() &&
+            type != AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED) return
         val root = rootInActiveWindow ?: return
         val sb = StringBuilder()
         collectVisibleText(root, sb)
@@ -1550,11 +1575,33 @@ class PowerBlockService : AccessibilityService() {
         // No words AND no labelled session = uninstall/other screen:
         // leave it to the uninstall guard. Either signal present:
         // decide by package below, language never matters.
-        if (!isInstallWord && !isUpdateWord && !hasInstallerSession(pkg)) return
+        val labelled = sessions.filter {
+            val l = it.appLabel?.toString()
+            !l.isNullOrEmpty() && pageText.contains(normaliseName(l))
+        }
+        val relevant = installerPkg || ownSession.isNotEmpty() ||
+            (labelled.isNotEmpty() && (isInstallWord || isUpdateWord))
+        if (!relevant) return
+        if (!isInstallWord && !isUpdateWord && sessions.isEmpty()) return
+        // Pure uninstall dialog (any language signal absent, or the
+        // uninstall word with no install/update word): leave it to the
+        // uninstall guard unless the labelled target is PowerLock or a
+        // not-yet-installed app (that is an install screen in disguise).
+        val uninstallWord = pageText.contains("uninstall") ||
+            pageText.contains(normaliseName("আনইনস্টল"))
+        if (uninstallWord && !isInstallWord && !isUpdateWord) {
+            val lt = labelled.firstOrNull()?.appPackageName
+            if (lt == null || lt != packageName) {
+                val installed = lt != null && try {
+                    packageManager.getApplicationInfo(lt, 0); true
+                } catch (_: Exception) { false }
+                if (lt == null || installed) return
+            }
+        }
         // The label is NOT trusted for any decision (renamed PowerLock,
         // allowlist-name spoof, "Calculator Update" new app). Identify
         // the target by PACKAGE from the staged install session.
-        val targetPkg = installerTargetPackage(pkg, pageText)
+        val targetPkg = installerTargetPackage(pkg, pageText, sessions, labelled)
         val isPowerLock = pageText.contains("powerlock") ||
             pageText.contains(normaliseName(packageName)) ||
             targetPkg == packageName
@@ -1587,7 +1634,10 @@ class PowerBlockService : AccessibilityService() {
      * installers are ignored; when several match, the one whose label
      * is on screen wins.
      */
-    private fun installerTargetPackage(installerPkg: String, pageText: String): String? {
+    /** All staged install sessions, whoever staged them (system
+     * installer, Aurora, F-Droid, ...). QUERY_ALL_PACKAGES makes other
+     * packages' sessions visible. */
+    private fun installSessions(): List<PackageInstaller.SessionInfo> {
         return try {
             val pi = packageManager.packageInstaller
             val sessions = ArrayList<PackageInstaller.SessionInfo>()
@@ -1595,58 +1645,39 @@ class PowerBlockService : AccessibilityService() {
             if (Build.VERSION.SDK_INT >= 29) {
                 try { sessions.addAll(pi.stagedSessions) } catch (_: Exception) { }
             }
-            val byId = sessions.distinctBy { it.sessionId }
-            val mine = byId.filter {
-                val p = it.appPackageName
-                !p.isNullOrEmpty() &&
-                    (it.installerPackageName == installerPkg ||
-                        (it.installerPackageName?.contains("packageinstaller") == true))
-            }
-            val labelled = mine.filter {
-                val l = it.appLabel?.toString()
-                !l.isNullOrEmpty() && pageText.contains(normaliseName(l))
-            }
-            // Label-on-screen first: a stale abandoned session for our
-            // own package must not block another app's update, but a
-            // renamed PowerLock's label matches its own session.
-            if (labelled.any { it.appPackageName == packageName }) return packageName
-            val pick = when {
-                labelled.size == 1 -> labelled[0]
-                labelled.isNotEmpty() -> return null // ambiguous: fail closed
-                mine.any { it.appPackageName == packageName } -> return packageName
-                mine.size == 1 -> mine[0]
-                else -> return null
-            }
-            pick.appPackageName
+            sessions.distinctBy { it.sessionId }
+                .filter { !it.appPackageName.isNullOrEmpty() }
         } catch (e: Exception) {
-            Log.e(TAG, "installer session check failed", e)
-            null
+            Log.e(TAG, "installer session list failed", e)
+            emptyList()
         }
     }
 
-    /** True when any staged install session exists for this installer.
-     * Label-independent: some installers stage sessions with no label,
-     * and the phone language must not matter. A pure uninstall dialog
-     * stages no session. (A stale abandoned session could make an
-     * uninstall dialog fail closed during a lock - accepted.) */
-    private fun hasInstallerSession(installerPkg: String): Boolean {
-        return try {
-            val pi = packageManager.packageInstaller
-            val sessions = ArrayList<PackageInstaller.SessionInfo>()
-            try { sessions.addAll(pi.allSessions) } catch (_: Exception) { }
-            if (Build.VERSION.SDK_INT >= 29) {
-                try { sessions.addAll(pi.stagedSessions) } catch (_: Exception) { }
-            }
-            sessions.distinctBy { it.sessionId }.any {
-                val p = it.appPackageName
-                !p.isNullOrEmpty() &&
-                    (it.installerPackageName == installerPkg ||
-                        (it.installerPackageName?.contains("packageinstaller") == true))
-            }
-        } catch (e: Exception) {
-            Log.e(TAG, "installer session presence check failed", e)
-            false
-        }
+    /**
+     * Package being installed/updated, from staged sessions
+     * (SessionInfo.appPackageName - the real package, whatever label
+     * or language). Owner does not matter: a store-staged session
+     * counts exactly like a system-installer one. Label-on-screen
+     * wins; then sessions staged by the foreground package; then our
+     * own package; then a single session. Ambiguous = null (fail
+     * closed in the caller).
+     */
+    private fun installerTargetPackage(
+        foregroundPkg: String,
+        pageText: String,
+        sessions: List<PackageInstaller.SessionInfo>,
+        labelled: List<PackageInstaller.SessionInfo>
+    ): String? {
+        if (labelled.any { it.appPackageName == packageName }) return packageName
+        if (labelled.size == 1) return labelled[0].appPackageName
+        if (labelled.isNotEmpty()) return null
+        val own = sessions.filter { it.installerPackageName == foregroundPkg }
+        if (own.any { it.appPackageName == packageName }) return packageName
+        if (own.size == 1) return own[0].appPackageName
+        if (own.isNotEmpty()) return null
+        if (sessions.any { it.appPackageName == packageName }) return packageName
+        if (sessions.size == 1) return sessions[0].appPackageName
+        return null
     }
 
     private fun blockInstall(pkg: String, detail: String) {
@@ -2271,15 +2302,29 @@ class PowerBlockService : AccessibilityService() {
     private fun scanGuardNow() {
         try {
             if (!protecting()) return
-            val root = rootInActiveWindow ?: return
-            val pkg = root.packageName?.toString() ?: return
-            if (!isGuarded(pkg)) return
-            val e = AccessibilityEvent.obtain(AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED)
-            e.packageName = pkg
-            e.className = root.className
-            onAccessibilityGuard(e)
-            if (guardOn) onGuarded(e)
-            e.recycle()
+            // Every window, not just the focused one: in split-screen
+            // the Settings pane may not be the active window.
+            val roots = ArrayList<AccessibilityNodeInfo>()
+            try {
+                for (w in windows ?: emptyList()) {
+                    try { w.root?.let { roots.add(it) } } catch (_: Exception) { }
+                }
+            } catch (_: Exception) { }
+            if (roots.isEmpty()) rootInActiveWindow?.let { roots.add(it) }
+            for (root in roots) {
+                try {
+                    val pkg = root.packageName?.toString() ?: continue
+                    if (!isGuarded(pkg)) continue
+                    val e = AccessibilityEvent.obtain(AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED)
+                    e.packageName = pkg
+                    e.className = root.className
+                    onAccessibilityGuard(e, root)
+                    if (guardOn) onGuarded(e, root)
+                    e.recycle()
+                } finally {
+                    try { root.recycle() } catch (_: Exception) { }
+                }
+            }
         } catch (ex: Exception) {
             Log.e(TAG, "lock-start guard scan failed", ex)
         }
@@ -2409,9 +2454,21 @@ class PowerBlockService : AccessibilityService() {
             KeywordBlock.findMatch(applicationContext, text, Extra.siteKeywords(applicationContext))
         } catch (ex: Exception) {
             Log.e(TAG, "keyword check failed", ex)
+            null
+        }
+        if (kw != null) {
+            if (protecting()) onSiteBlocked(L.t("Keyword: $kw", "কিওয়ার্ড: $kw"), pkg, reason = "kw_url", detail = kw)
             return
-        } ?: return
-        if (protecting()) onSiteBlocked(L.t("Keyword: $kw", "কিওয়ার্ড: $kw"), pkg, reason = "kw_url", detail = kw)
+        }
+        // Fail closed: built-in keyword list not loaded/usable yet -
+        // a URL must not slip through on the custom list alone.
+        if (!KeywordBlock.ready()) {
+            KeywordBlock.preload(applicationContext)
+            if (protecting()) onSiteBlocked(
+                L.t("Keyword list loading", "কিওয়ার্ড তালিকা লোড হচ্ছে"), pkg,
+                reason = "kw_not_ready", detail = "keyword list not ready"
+            )
+        }
     }
 
     /**
@@ -2454,6 +2511,9 @@ class PowerBlockService : AccessibilityService() {
                     if (host == d || host.endsWith(".$d") || normalized.contains(d)) { blocked = true; break }
                 }
                 if (!blocked) blocked = SiteBlockService.isBlockedByBuiltInList(appCtx, host)
+                // Fail closed: built-in list missing/truncated must not
+                // silently pass every site on this path either.
+                if (!blocked && !SiteBlockService.blocklistReady()) blocked = true
                 if (blocked) {
                     handler.post {
                         try {

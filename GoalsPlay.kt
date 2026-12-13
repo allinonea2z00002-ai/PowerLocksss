@@ -61,6 +61,7 @@ object Routine {
     private const val KEY_DONE = "routine_done"
     private const val KEY_SNAP = "routine_snap"
     private const val KEY_SETTLED = "routine_settled"
+    private const val KEY_TIME_UNKNOWN = "routine_time_unknown"
     private const val NOTIF_ID = 6
     private const val CHANNEL_ID = "powerlock_routine"
     /** The consequence may only fire in the first 12 hours of the new day:
@@ -84,7 +85,7 @@ object Routine {
         // But a yesterday that was fully done keeps its "full" credit:
         // settling it as "off" here (before checkDayEnd ever ran) would
         // erase a completed day from the full-days count.
-        if (!on) {
+        if (!on && Store.realTimeTrusted(ctx)) {
             val yday = Store.realDayKey(ctx, 1)
             if (!settled(ctx).containsKey(yday)) {
                 val snap = snapshotFor(ctx, yday)
@@ -166,7 +167,12 @@ object Routine {
 
     // ----- per-day maps (day key -> task ids), pruned to 90 days -----
 
-    private fun keep90(ctx: Context): Set<String> = (0 until 90).map { Store.realDayKey(ctx, it) }.toSet()
+    /** Days to keep, or null = keep everything. While real time is
+     * untrusted (no NTP anchor this boot) the wall clock may be days
+     * ahead: pruning against it would erase the proof of missed days. */
+    private fun keep90(ctx: Context): Set<String>? =
+        if (!Store.realTimeTrusted(ctx)) null
+        else (0 until 90).map { Store.realDayKey(ctx, it) }.toSet()
 
     private fun readIdMap(ctx: Context, key: String): MutableMap<String, MutableList<Long>> {
         val out = HashMap<String, MutableList<Long>>()
@@ -196,7 +202,7 @@ object Routine {
             val keep = keep90(ctx)
             val obj = JSONObject()
             for ((k, v) in map) {
-                if (k !in keep) continue
+                if (keep != null && k !in keep) continue
                 val arr = JSONArray()
                 for (x in v) arr.put(x)
                 obj.put(k, arr)
@@ -237,6 +243,9 @@ object Routine {
      * the check every 15 minutes). Writes only when the list changed.
      */
     fun snapshotToday(ctx: Context, tasks: List<RoutineTask> = list(ctx)) {
+        // Untrusted clock: a future-dated snapshot would corrupt the
+        // accounting. Deferred until the next trusted check pass.
+        if (!Store.realTimeTrusted(ctx)) return
         val day = Store.realDayKey(ctx, 0)
         val map = readIdMap(ctx, KEY_SNAP)
         val ids = tasks.map { it.id }
@@ -276,7 +285,7 @@ object Routine {
             map[day] = how
             val keep = keep90(ctx)
             val obj = JSONObject()
-            for ((k, v) in map) if (k in keep) obj.put(k, v)
+            for ((k, v) in map) if (keep == null || k in keep) obj.put(k, v)
             Store.settings(ctx).edit().putString(KEY_SETTLED, obj.toString()).apply()
         } catch (e: Exception) {
             Log.e(TAG, "routine settled save failed", e)
@@ -302,6 +311,17 @@ object Routine {
     fun checkDayEnd(ctx: Context) {
         try {
             if (!isOn(ctx)) return
+            if (!Store.realTimeTrusted(ctx)) {
+                // No NTP anchor this boot: the wall clock may be moved
+                // forward to skip the consequence. Settle nothing,
+                // prune nothing, remember the unknown period, and ask
+                // for network time. The missed day is judged (and can
+                // still fire) once real time is known again.
+                Store.settings(ctx).edit().putBoolean(KEY_TIME_UNKNOWN, true).apply()
+                NtpTime.sync(ctx)
+                return
+            }
+            val timeWasUnknown = Store.settings(ctx).getBoolean(KEY_TIME_UNKNOWN, false)
             val tasks = list(ctx)
             snapshotToday(ctx, tasks)
             val now = Store.realNow(ctx)
@@ -317,7 +337,23 @@ object Routine {
                 if (snapOld.isNullOrEmpty()) markSettled(ctx, day, "off")
                 else {
                     val doneOld = doneIds(ctx, day)
-                    markSettled(ctx, day, if (snapOld.all { it in doneOld }) "full" else "missed")
+                    val missedOld = !snapOld.all { it in doneOld }
+                    // A missed day hidden by an unknown-clock period
+                    // still fires once (within a week), instead of
+                    // being settled away by the clock jump.
+                    if (missedOld && timeWasUnknown && morning &&
+                        day >= Store.realDayKey(ctx, 7) && !Store.isActive(ctx)
+                    ) {
+                        markSettled(ctx, day, "fired")
+                        Store.settings(ctx).edit().putBoolean(KEY_TIME_UNKNOWN, false).apply()
+                        val missedCount = snapOld.count { it !in doneOld }
+                        if (Store.startSession(ctx, CONSEQUENCE_MIN * 60_000L, "routine")) {
+                            Store.lock(ctx).edit().putBoolean("s_strict", true).apply()
+                            notifyConsequence(ctx, missedCount)
+                        }
+                        return
+                    }
+                    markSettled(ctx, day, if (!missedOld) "full" else "missed")
                 }
             }
             val yday = Store.realDayKey(ctx, 1)
@@ -343,6 +379,7 @@ object Routine {
             }
             // A lock is already running: wait for a later pass (still morning).
             if (Store.isActive(ctx)) return
+            Store.settings(ctx).edit().putBoolean(KEY_TIME_UNKNOWN, false).apply()
             // Fire, exactly once: record the decision BEFORE starting the lock.
             markSettled(ctx, yday, "fired")
             val missed = snap.count { it !in done }
