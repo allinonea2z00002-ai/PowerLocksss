@@ -1313,9 +1313,13 @@ private class PdfReader(private val act: MainActivity, private val book: PdfBook
     }
 
     private fun applyBrightness() {
+        // Build 171: the slider now runs the normal way - right is
+        // brighter. [bright] keeps its stored meaning (dim amount
+        // 0..70), so old saved values look exactly as before; only the
+        // slider position and the % label are flipped.
         brightOverlay.alpha = bright / 100f
-        brightTv.text = L.num(bright.toString()) + "%"
-        if (brightSeek.progress != bright) brightSeek.progress = bright
+        brightTv.text = L.num((100 - bright).toString()) + "%"
+        if (brightSeek.progress != 70 - bright) brightSeek.progress = 70 - bright
     }
 
     private fun applyZoom(pct: Int, rerender: Boolean) {
@@ -1628,18 +1632,18 @@ private class PdfReader(private val act: MainActivity, private val book: PdfBook
         brightHead.orientation = LinearLayout.HORIZONTAL
         brightHead.gravity = Gravity.CENTER_VERTICAL
         brightHead.addView(act.tv(L.t("Brightness", "উজ্জ্বলতা"), 13f, C.muted), lp(0, WRAP, weight = 1f))
-        brightTv = act.tv(L.num(bright.toString()) + "%", 14f, C.primary, 1)
+        brightTv = act.tv(L.num((100 - bright).toString()) + "%", 14f, C.primary, 1)
         brightHead.addView(brightTv, lp(WRAP, WRAP))
         sheet.addView(brightHead, lp(MATCH, WRAP, t = act.dp(12)))
         brightSeek = SeekBar(act)
         brightSeek.max = 70
-        brightSeek.progress = bright
+        brightSeek.progress = 70 - bright
         brightSeek.progressTintList = ColorStateList.valueOf(C.primary)
         brightSeek.progressBackgroundTintList = ColorStateList.valueOf(C.card2)
         brightSeek.thumbTintList = ColorStateList.valueOf(C.mint)
         brightSeek.setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
             override fun onProgressChanged(s: SeekBar?, p: Int, fromUser: Boolean) {
-                bright = p
+                bright = 70 - p
                 applyBrightness()
             }
 

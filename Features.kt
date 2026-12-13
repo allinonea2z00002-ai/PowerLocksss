@@ -97,7 +97,7 @@ object Extra {
 
     /** Build number, bumped on every push — shown in Settings so the user can
      * confirm which build is installed. A String because L.num takes a String. */
-    const val BUILD_ID = "170"
+    const val BUILD_ID = "171"
 
     // ---------- extend time (never reduce) ----------
 
@@ -3741,6 +3741,17 @@ fun MainActivity.requestLocationPerm() {
 
 /** Runs [block] only when this place is not locking right now; otherwise explains why. */
 private fun MainActivity.ifPlaceNotLocking(pl: Place, block: () -> Unit) {
+    // Build 171: the place the running session depends on cannot be
+    // deleted/disabled/edited mid-lock (armed or locked) - that would
+    // break the lock. Other places stay editable.
+    val target = Store.unlockTarget(this)
+    if (Store.isActive(this) && target != null &&
+        kotlin.math.abs(pl.lat - target.lat) < 0.001 &&
+        kotlin.math.abs(pl.lng - target.lng) < 0.001
+    ) {
+        toast(L.t("This place is in use by the running lock — it can be changed after the lock ends", "এই জায়গা দিয়ে এখন লক চলছে — লক শেষ হলে বদলানো যাবে"))
+        return
+    }
     if (!Store.isLocProtecting(this)) { block(); return }
     PlaceWatcher.isPlaceActiveNow(this, pl) { active ->
         when (active) {
@@ -3778,7 +3789,8 @@ fun MainActivity.locationCard(onPlaceChanged: () -> Unit = { go(3) }): View {
     val places = Extra.places(this)
     for (pl in places) {
         val modeTxt = if (pl.mode == PLACE_MODE_OUTSIDE) L.t("Lock when away", "বাইরে গেলে লক") else L.t("Lock when here", "এখানে থাকলে লক")
-        val sub = L.num("${pl.radius} " + L.t("m radius", "মি. ব্যাসার্ধ")) + " · " + modeTxt
+        val sub = L.num("${pl.radius} " + L.t("m radius", "মি. ব্যাসার্ধ")) + " · " + modeTxt +
+            if (pl.enabled) "" else " · " + L.t("off", "বন্ধ")
         val r = LinearLayout(this)
         r.orientation = LinearLayout.HORIZONTAL
         r.gravity = Gravity.CENTER_VERTICAL
@@ -3788,6 +3800,22 @@ fun MainActivity.locationCard(onPlaceChanged: () -> Unit = { go(3) }): View {
         col.addView(tv(pl.name, 15f, C.text, 1))
         col.addView(tv(sub, 12f, C.muted))
         r.addView(col, lp(0, WRAP, weight = 1f))
+        // Build 171: the place on/off switch finally has a UI. Off =
+        // the place is kept but not used as a lock destination.
+        lateinit var placeSw: PremiumSwitch
+        placeSw = toggle(pl.enabled) { v ->
+            ifPlaceNotLocking(pl) {
+                Extra.savePlaces(this, Extra.places(this).map {
+                    if (it.id == pl.id) it.copy(enabled = v) else it
+                })
+                PlaceWatcher.sync(this)
+                onPlaceChanged()
+            }
+            // if the guard refused, put the switch back
+            val nowOn = Extra.places(this).firstOrNull { it.id == pl.id }?.enabled ?: pl.enabled
+            if (nowOn != v) placeSw.setCheckedImmediate(nowOn)
+        }
+        r.addView(placeSw, lp(WRAP, WRAP, r = dp(6)))
         // visible delete button (long-press still works too)
         val del = tv("✕", 16f, C.danger, 1)
         del.gravity = Gravity.CENTER

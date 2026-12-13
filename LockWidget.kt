@@ -44,20 +44,44 @@ class LockWidget : AppWidgetProvider() {
                 L.load(ctx)
                 // raw prefs only — never finalize here (Store already refreshes
                 // the widget when a session actually ends)
-                val p = Store.lock(ctx)
-                val now = System.currentTimeMillis()
-                val end = p.getLong("end", 0)
-                val active = p.getBoolean("active", false) && now < end
+                // Build 171: real remaining time (elapsed/NTP based, like
+                // the app itself) - the wall clock made the widget lie
+                // after a clock change. Armed waits say so instead of
+                // pretending the lock is already running.
+                val active = Store.isActive(ctx)
                 val views = RemoteViews(ctx.packageName, R.layout.lock_widget)
                 if (active) {
                     val mode = Store.unlockMode(ctx)
                     val target = Store.unlockTarget(ctx)
-                    if (mode == UNLOCK_LOC && target != null) {
-                        views.setTextViewText(R.id.widget_status, L.t("On the way", "যাত্রায়"))
-                        views.setTextViewText(R.id.widget_sub, target.name)
-                    } else {
-                        views.setTextViewText(R.id.widget_status, L.t("Left ", "বাকি ") + fmtHms(end - now))
-                        views.setTextViewText(R.id.widget_sub, L.t("Ends at ", "শেষ হবে ") + fmtClock(end))
+                    val armed = target != null && !Store.sessionLocked(ctx)
+                    when {
+                        armed && target != null -> {
+                            views.setTextViewText(R.id.widget_status, L.t("Lock is set", "লক দেওয়া আছে"))
+                            views.setTextViewText(
+                                R.id.widget_sub,
+                                if (Store.sessionRule(ctx) == PLACE_MODE_OUTSIDE)
+                                    L.t("Locks away from ", "দূরে গেলেই লক — ") + target.name
+                                else L.t("Locks at ", "পৌঁছালেই লক — ") + target.name
+                            )
+                        }
+                        mode == UNLOCK_LOC && target != null -> {
+                            views.setTextViewText(R.id.widget_status, L.t("Locked", "লক চলছে"))
+                            views.setTextViewText(
+                                R.id.widget_sub,
+                                if (Store.sessionRule(ctx) == PLACE_MODE_OUTSIDE)
+                                    L.t("Opens at ", "পৌঁছালে খুলবে — ") + target.name
+                                else L.t("Opens away from ", "ছাড়লেই খুলবে — ") + target.name
+                            )
+                        }
+                        else -> {
+                            val remaining = Store.remainingMs(ctx)
+                            views.setTextViewText(R.id.widget_status, L.t("Left ", "বাকি ") + fmtHms(remaining))
+                            views.setTextViewText(
+                                R.id.widget_sub,
+                                L.t("Ends at ", "শেষ হবে ") + fmtClock(Store.realNow(ctx) + remaining) +
+                                    if (mode == UNLOCK_EITHER && target != null) " · " + target.name else ""
+                            )
+                        }
                     }
                 } else {
                     views.setTextViewText(R.id.widget_status, L.t("OFF", "বন্ধ"))

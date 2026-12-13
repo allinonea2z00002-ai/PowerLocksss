@@ -250,10 +250,13 @@ class KeepAliveService : Service() {
                     )
                 }
                 mode == UNLOCK_EITHER && target != null -> {
+                    // Build 171: either opens by crossing the boundary from
+                    // the side it started on (build 167 rule), not by the
+                    // place rule - the wording now follows the start side
                     b.setContentText(
                         L.t("Ends at ", "শেষ হবে ") + fmtClock(realEnd) +
-                            if (ruleOutside) L.t(" or at ${target.name}", " অথবা ${target.name} পৌঁছালে")
-                            else L.t(" or when you leave ${target.name}", " অথবা ${target.name} ছাড়লে")
+                            if (Store.sessionStartInside(this)) L.t(" or when you go away from ${target.name}", " অথবা ${target.name} থেকে দূরে গেলে")
+                            else L.t(" or when you reach ${target.name}", " অথবা ${target.name} পৌঁছালে")
                     )
                         .setUsesChronometer(true)
                         .setChronometerCountDown(true)

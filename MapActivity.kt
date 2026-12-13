@@ -109,6 +109,20 @@ class MapActivity : Activity() {
         fun onPlaceTap(id: Long) {
             runOnUiThread { selectPlace(id) }
         }
+
+        /** Build 171: remember the map style across visits. */
+        @JavascriptInterface
+        fun onStyleChanged(mode: String) {
+            try {
+                Store.settings(this@MapActivity).edit().putString("map_style", mode).apply()
+                satOn = mode == "satellite"
+                runOnUiThread {
+                    satBtn.text = if (satOn) "🗺 " + L.t("Map", "ম্যাপ") else "🛰 " + L.t("Satellite", "স্যাটেলাইট")
+                }
+            } catch (e: Exception) {
+                Log.e(TAG, "map style save failed", e)
+            }
+        }
     }
 
     // ---- lifecycle ------------------------------------------------------
@@ -137,7 +151,11 @@ class MapActivity : Activity() {
         val myLoc = outlineBtn("◎ " + L.t("My place", "আমার জায়গা"), C.primary)
         myLoc.setOnClickListener { recenterOnMe() }
         head.addView(myLoc)
-        satBtn = outlineBtn("🛰 " + L.t("Satellite", "স্যাটেলাইট"), C.primary)
+        satOn = Store.settings(this).getString("map_style", "positron") == "satellite"
+        satBtn = outlineBtn(
+            if (satOn) "🗺 " + L.t("Map", "ম্যাপ") else "🛰 " + L.t("Satellite", "স্যাটেলাইট"),
+            C.primary
+        )
         satBtn.setOnClickListener { toggleSat() }
         head.addView(satBtn)
         root.addView(head)
@@ -150,6 +168,11 @@ class MapActivity : Activity() {
         web.webViewClient = object : WebViewClient() {
             override fun onPageFinished(view: WebView?, url: String?) {
                 pageReady = true
+                // Build 171: restore the remembered map style
+                val savedStyle = Store.settings(this@MapActivity).getString("map_style", "positron")
+                if (savedStyle != null && savedStyle != "positron") {
+                    try { web.evaluateJavascript("setStyleMode('$savedStyle');", null) } catch (_: Exception) { }
+                }
                 for (js in pendingJs) {
                     try {
                         web.evaluateJavascript(js, null)
@@ -571,10 +594,26 @@ class MapActivity : Activity() {
         pushDataJs()
     }
 
+    /** Build 171: true (with a toast) when the selected place is the
+     * running session's destination - editing/deleting it mid-lock
+     * would break the lock. */
+    private fun sessionPlaceFrozen(pl: Place): Boolean {
+        val target = Store.unlockTarget(this)
+        if (Store.isActive(this) && target != null &&
+            kotlin.math.abs(pl.lat - target.lat) < 0.001 &&
+            kotlin.math.abs(pl.lng - target.lng) < 0.001
+        ) {
+            toast(L.t("This place is in use by the running lock — it can be changed after the lock ends", "এই জায়গা দিয়ে এখন লক চলছে — লক শেষ হলে বদলানো যাবে"))
+            return true
+        }
+        return false
+    }
+
     private fun saveSelected() {
         val id = selectedId ?: return
         val idx = places.indexOfFirst { it.id == id }
         if (idx < 0) return
+        if (sessionPlaceFrozen(places[idx])) return
         places[idx] = places[idx].copy(radius = editRadius, mode = editMode)
         Extra.savePlaces(this, places)
         PlaceWatcher.sync(this)
@@ -610,6 +649,7 @@ class MapActivity : Activity() {
             .setPositiveButton(L.t("Delete", "মুছুন")) { _, _ ->
                 // a place that is locking right now cannot be deleted while you are there:
                 // the watcher only clears the flag when you leave, so refuse while active
+                if (sessionPlaceFrozen(pl)) return@setPositiveButton
                 if (Store.isLocProtecting(this) && placeActive(pl) == true) {
                     toast(L.t("This place is locking right now — it turns off when you leave.", "এই জায়গায় এখন লক চলছে — জায়গা ছেড়ে গেলে নিজে নিজে বন্ধ হবে।"))
                     return@setPositiveButton
@@ -633,6 +673,23 @@ class MapActivity : Activity() {
         val nameEt = edit(L.t("Place name (e.g. Office)", "জায়গার নাম (যেমন অফিস)"), false)
         box.addView(nameEt)
         box.addView(tv(L.num(String.format(java.util.Locale.US, "%.5f, %.5f", lat, lng)), 13f, C.muted), lp(MATCH, WRAP, t = dp(8)))
+        // Build 171: the new place's rule is chosen here, out loud - it
+        // used to silently copy the last edited place's rule.
+        box.addView(tv(L.t("When to lock", "কখন লক হবে"), 13f, C.muted), lp(WRAP, WRAP, t = dp(14)))
+        var newMode = PLACE_MODE_OUTSIDE
+        val newModeChips = ArrayList<TextView>()
+        val nmr = LinearLayout(this)
+        val newModeLabels = arrayOf(L.t("While I'm here", "এখানে থাকলে"), L.t("While I'm away", "বাইরে গেলে"))
+        for ((i, ml) in newModeLabels.withIndex()) {
+            val ch = chip(ml, i == newMode)
+            ch.setOnClickListener {
+                newMode = i
+                for (j in newModeChips.indices) styleChip(newModeChips[j], j == newMode)
+            }
+            newModeChips.add(ch)
+            nmr.addView(ch, lp(0, WRAP, r = if (i < newModeLabels.size - 1) dp(8) else 0, t = dp(8), weight = 1f))
+        }
+        box.addView(nmr)
         val d = dlg()
             .setTitle(L.t("Save this place", "এই জায়গা সেভ করুন"))
             .setView(box)
@@ -648,7 +705,7 @@ class MapActivity : Activity() {
                 val id = System.currentTimeMillis()
                 // Build 145: the new place takes the radius set on the map
                 // slider (pendingRadius), not the last edited place's radius.
-                val pl = Place(id, name, lat, lng, pendingRadius, 0, true, editMode)
+                val pl = Place(id, name, lat, lng, pendingRadius, 0, true, newMode)
                 places.add(pl)
                 Extra.savePlaces(this, places)
                 PlaceWatcher.sync(this)
@@ -886,6 +943,7 @@ function fitCircle(lat,lng,radius){
 }
 function setStyleMode(mode){
   curStyle=mode;
+  try{ if(window.Android&&Android.onStyleChanged) Android.onStyleChanged(mode); }catch(e){}
   var b1=document.getElementById('sw-map'),b2=document.getElementById('sw-sat'),b3=document.getElementById('sw-osm');
   if(b1)b1.className=(mode==='positron')?'on':'';
   if(b2)b2.className=(mode==='satellite')?'on':'';

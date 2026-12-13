@@ -616,6 +616,12 @@ object Store {
         LockWidget.refresh(ctx)
         PlaceWatcher.sync(ctx) // no session left: stop watching unless the location lock needs it
         PlaceWatcher.checkNow(ctx) // build 157: location lock takes over at once if at a place
+        // Build 171: if a schedule window is running now, its lock starts
+        // at once instead of being silently skipped for the day (it used
+        // to be missed when another lock was running at the window start
+        // and ended inside the window). Manual stop sets "suppress", so
+        // stopping a schedule lock by code does not restart it.
+        try { Scheduler.onAlarm(ctx) } catch (e: Exception) { Log.e(TAG, "schedule catch-up failed", e) }
     }
 
     /** The running session's unlock destination, or null for a time-only session. */
@@ -722,6 +728,8 @@ object Store {
         PlaceWatcher.sync(ctx) // no session left: stop watching unless the location lock needs it
         PlaceWatcher.checkNow(ctx) // build 157: location lock takes over at once if at a place
         kickService(ctx) // refresh the notification: the lock is off now
+        // Build 171: schedule catch-up, same as finalizeIfExpired
+        try { Scheduler.onAlarm(ctx) } catch (e: Exception) { Log.e(TAG, "schedule catch-up failed", e) }
         return true
     }
 
