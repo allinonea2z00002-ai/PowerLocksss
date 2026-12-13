@@ -98,7 +98,7 @@ object Extra {
 
     /** Build number, bumped on every push — shown in Settings so the user can
      * confirm which build is installed. A String because L.num takes a String. */
-    const val BUILD_ID = "181"
+    const val BUILD_ID = "182"
 
     // ---------- extend time (never reduce) ----------
 
@@ -1446,8 +1446,11 @@ object PlaceWatcher {
             arrivalHits++
             if (arrivalHits < 2) return
             arrivalHits = 0
+            // capture before finalize clears u_inside_start (default
+            // true afterwards made every either-unlock say "left")
+            val startedInside = Store.sessionStartInside(ctx)
             if (Store.finalizeByLocation(ctx) && !Store.isActive(ctx)) {
-                notifyUnlocked(ctx, target, left = Store.sessionStartInside(ctx))
+                notifyUnlocked(ctx, target, left = startedInside)
             }
             return
         }

@@ -60,6 +60,7 @@ class SiteBlockService : VpnService() {
         var isRunning = false
         @Volatile var failCount = 0
         @Volatile var lastFailAt = 0L
+        @Volatile private var backoffSessionStart = 0L
             private set
 
         /** Virtual DNS server: the only address routed into the tunnel. */
@@ -230,6 +231,12 @@ class SiteBlockService : VpnService() {
                 // returns, the heartbeat sync starts us again. The lock
                 // itself is never touched here.
                 val want = Extra.siteOn(ctx) && Store.isSessionProtecting(ctx) && vpnGranted(ctx)
+                // a NEW lock never inherits the old lock's backoff
+                val sessStart = Store.lock(ctx).getLong("start", 0L)
+                if (sessStart != backoffSessionStart) {
+                    backoffSessionStart = sessStart
+                    failCount = 0; lastFailAt = 0L
+                }
                 // Permanent establish failure: back off heartbeat retries
                 // (max 1 per 5 min after 3 fails; reload/user action bypasses).
                 if (want && !reload && failCount >= 3 &&
