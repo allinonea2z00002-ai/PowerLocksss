@@ -533,6 +533,18 @@ class RingView(ctx: Context) : View(ctx) {
     private val tfMedium = Typeface.create("sans-serif-medium", Typeface.NORMAL)
     private var breath = 0f
     private var breathAnim: ValueAnimator? = null
+    private val breathHandler = android.os.Handler(android.os.Looper.getMainLooper())
+    private var breathPhase = 0.0
+    private val breathTick = object : Runnable {
+        override fun run() {
+            // Build 168: ~8 redraws/sec instead of every frame - the
+            // full-screen ring redraw at 60fps made the app feel slow.
+            breathPhase += 0.19
+            breath = ((Math.sin(breathPhase) + 1.0) / 2.0).toFloat()
+            invalidate()
+            breathHandler.postDelayed(this, 120)
+        }
+    }
 
     init {
         track.style = Paint.Style.STROKE
@@ -552,23 +564,14 @@ class RingView(ctx: Context) : View(ctx) {
     }
 
     private fun startBreath() {
-        if (breathAnim != null) return
-        val an = ValueAnimator.ofFloat(0f, 1f)
-        // 2 s out + 2 s back = one slow ~4 s breath; drives the halo glow too
-        an.duration = 2000
-        an.repeatCount = ValueAnimator.INFINITE
-        an.repeatMode = ValueAnimator.REVERSE
-        an.addUpdateListener {
-            breath = it.animatedValue as Float
-            invalidate()
-        }
-        an.start()
-        breathAnim = an
+        breathHandler.removeCallbacks(breathTick)
+        breathHandler.post(breathTick)
     }
 
     private fun stopBreath() {
         breathAnim?.cancel()
         breathAnim = null
+        breathHandler.removeCallbacks(breathTick)
     }
 
     override fun onAttachedToWindow() {
