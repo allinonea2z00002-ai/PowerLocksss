@@ -85,13 +85,19 @@ data class AppGroup(val id: Long, val name: String, val pkgs: List<String>)
  * storage key and no chips row on Home. The unlock destination is not part
  * of a profile — it stays the global destination picked on the map.
  */
-data class LockProfile(val id: Long, val name: String, val minutes: Int, val strict: Boolean, val mode: String)
+data class LockProfile(
+    val id: Long, val name: String, val minutes: Int, val strict: Boolean, val mode: String,
+    // Build 170: the destination place snapshot for loc/either profiles
+    // (null for time profiles and for profiles saved before build 170)
+    val destName: String? = null, val destLat: Double = 0.0,
+    val destLng: Double = 0.0, val destRadius: Int = 0
+)
 
 object Extra {
 
     /** Build number, bumped on every push — shown in Settings so the user can
      * confirm which build is installed. A String because L.num takes a String. */
-    const val BUILD_ID = "169"
+    const val BUILD_ID = "170"
 
     // ---------- extend time (never reduce) ----------
 
@@ -289,6 +295,29 @@ object Extra {
 
     fun setInstallAllowApps(ctx: Context, apps: Set<String>) {
         Store.settings(ctx).edit().putString("install_allow_apps", apps.joinToString(",")).apply()
+    }
+
+    /** Build 170: remembered app names for allowlisted packages. The
+     * installer screen shows the app NAME, not the package - for an app
+     * that is not installed yet (or was uninstalled) the label cannot be
+     * looked up, so the name the user typed / saw is stored and matched. */
+    fun installAllowLabel(ctx: Context, pkg: String): String? {
+        return try {
+            val o = JSONObject(Store.settings(ctx).getString("install_allow_labels", "{}"))
+            if (o.has(pkg)) o.optString(pkg).ifBlank { null } else null
+        } catch (e: Exception) {
+            null
+        }
+    }
+
+    fun setInstallAllowLabel(ctx: Context, pkg: String, label: String) {
+        try {
+            val o = JSONObject(Store.settings(ctx).getString("install_allow_labels", "{}"))
+            if (label.isBlank()) o.remove(pkg) else o.put(pkg, label)
+            Store.settings(ctx).edit().putString("install_allow_labels", o.toString()).apply()
+        } catch (e: Exception) {
+            Log.e(TAG, "install allow label save failed", e)
+        }
     }
 
     /** Packages added by typing the package name (not from the picker): they
@@ -716,7 +745,11 @@ object Extra {
                         o.getString("n"),
                         o.getInt("min").coerceIn(1, MAX_MIN),
                         o.getBoolean("s"),
-                        if (mode == UNLOCK_LOC || mode == UNLOCK_EITHER) mode else UNLOCK_TIME
+                        if (mode == UNLOCK_LOC || mode == UNLOCK_EITHER) mode else UNLOCK_TIME,
+                        if (o.has("dn")) o.optString("dn") else null,
+                        o.optDouble("dla", 0.0),
+                        o.optDouble("dlo", 0.0),
+                        o.optInt("dr", 0)
                     )
                 )
             }
@@ -735,26 +768,39 @@ object Extra {
             o.put("min", x.minutes)
             o.put("s", x.strict)
             o.put("m", x.mode)
+            if (x.destName != null) {
+                o.put("dn", x.destName)
+                o.put("dla", x.destLat)
+                o.put("dlo", x.destLng)
+                o.put("dr", x.destRadius)
+            }
             arr.put(o)
         }
         Store.settings(ctx).edit().putString("lock_profiles", arr.toString()).apply()
     }
 
     /** Adds a profile; returns null when the list is full. */
-    fun addLockProfile(ctx: Context, name: String, minutes: Int, strict: Boolean, mode: String): LockProfile? {
+    fun addLockProfile(ctx: Context, name: String, minutes: Int, strict: Boolean, mode: String, dest: Place? = null): LockProfile? {
         val list = lockProfiles(ctx).toMutableList()
         if (list.size >= MAX_PROFILES) return null
-        val p = LockProfile(System.currentTimeMillis(), name, minutes.coerceIn(1, MAX_MIN), strict, mode)
+        val p = LockProfile(
+            System.currentTimeMillis(), name, minutes.coerceIn(1, MAX_MIN), strict, mode,
+            dest?.name, dest?.lat ?: 0.0, dest?.lng ?: 0.0, dest?.radius ?: 0
+        )
         list.add(p)
         saveLockProfiles(ctx, list)
         return p
     }
 
-    fun updateLockProfile(ctx: Context, id: Long, name: String, minutes: Int, strict: Boolean, mode: String) {
+    fun updateLockProfile(ctx: Context, id: Long, name: String, minutes: Int, strict: Boolean, mode: String, dest: Place? = null) {
         saveLockProfiles(
             ctx,
             lockProfiles(ctx).map {
-                if (it.id == id) it.copy(name = name, minutes = minutes.coerceIn(1, MAX_MIN), strict = strict, mode = mode) else it
+                if (it.id == id) it.copy(
+                    name = name, minutes = minutes.coerceIn(1, MAX_MIN), strict = strict, mode = mode,
+                    destName = dest?.name, destLat = dest?.lat ?: 0.0,
+                    destLng = dest?.lng ?: 0.0, destRadius = dest?.radius ?: 0
+                ) else it
             }
         )
     }
@@ -776,6 +822,21 @@ object Extra {
             .putBoolean("strict", p.strict)
             .putString("unlock_mode", p.mode)
             .apply()
+        // Build 170: a loc/either profile carries its own destination.
+        // If that place was deleted since, do not resurrect it - clear
+        // the destination so the user picks again instead of locking
+        // against a place that no longer exists.
+        if (p.mode != UNLOCK_TIME && p.destName != null) {
+            val stillThere = places(ctx).any {
+                kotlin.math.abs(it.lat - p.destLat) < 0.001 &&
+                    kotlin.math.abs(it.lng - p.destLng) < 0.001
+            }
+            if (stillThere) {
+                Store.saveUnlockDest(ctx, UnlockTarget(p.destLat, p.destLng, p.destRadius, p.destName))
+            } else {
+                Store.saveUnlockDest(ctx, null)
+            }
+        }
         return true
     }
 
@@ -855,6 +916,25 @@ object Extra {
     }
 
     fun savePlaces(ctx: Context, list: List<Place>) {
+        // Build 170: if the saved unlock destination was one of the
+        // places and that place is being deleted, clear the destination
+        // too - otherwise the next lock silently uses a deleted place.
+        // Matched by coordinates (renaming a place keeps its destination;
+        // a plain map-pin destination matches no place and is untouched).
+        try {
+            val rawDest = Store.settings(ctx).getString("unlock_dest", null)
+            if (rawDest != null) {
+                val o = JSONObject(rawDest)
+                val dLat = o.getDouble("la"); val dLng = o.getDouble("lo")
+                fun matches(p: Place) =
+                    kotlin.math.abs(p.lat - dLat) < 0.001 && kotlin.math.abs(p.lng - dLng) < 0.001
+                if (places(ctx).any { matches(it) } && list.none { matches(it) }) {
+                    Store.saveUnlockDest(ctx, null)
+                }
+            }
+        } catch (e: Exception) {
+            Log.e(TAG, "dest cleanup on place save failed", e)
+        }
         val arr = JSONArray()
         for (x in list) {
             val o = JSONObject()
@@ -2323,7 +2403,7 @@ fun MainActivity.lockProfilesCard(): View {
         col.orientation = LinearLayout.VERTICAL
         col.addView(tv(p.name, 15f, C.text, 1))
         val strictTxt = if (p.strict) L.t("Strict", "স্ট্রিক্ট") else L.t("Not strict", "স্ট্রিক্ট নয়")
-        col.addView(tv(fmtDur(p.minutes * 60_000L) + " · " + strictTxt + " · " + profileModeLabel(p.mode), 12f, C.muted))
+        col.addView(tv(fmtDur(p.minutes * 60_000L) + " · " + strictTxt + " · " + profileModeLabel(p.mode) + (if (p.destName != null) " · " + p.destName else ""), 12f, C.muted))
         r.addView(col, lp(0, WRAP, weight = 1f))
         val edit = tv(L.t("Edit", "এডিট"), 13f, C.muted)
         edit.setPadding(dp(8), dp(8), dp(8), dp(8))
@@ -2397,6 +2477,33 @@ private fun MainActivity.profileEditorDialog(existing: LockProfile?) {
         modeRow.addView(ch, lp(0, WRAP, r = if (i < 2) dp(8) else 0, t = dp(8), weight = 1f))
     }
     body.addView(modeRow)
+    // Build 170: destination place for loc/either profiles - tap to cycle
+    // through the saved places. Time profiles ignore it.
+    val savedPlaces = Extra.places(this)
+    var destPlace: Place? = savedPlaces.firstOrNull {
+        existing?.destName != null &&
+            kotlin.math.abs(it.lat - existing.destLat) < 0.001 &&
+            kotlin.math.abs(it.lng - existing.destLng) < 0.001
+    }
+    val destRow = LinearLayout(this)
+    destRow.orientation = LinearLayout.HORIZONTAL
+    destRow.gravity = Gravity.CENTER_VERTICAL
+    destRow.setPadding(0, dp(14), 0, dp(6))
+    destRow.addView(tv(L.t("Destination place", "গন্তব্য জায়গা"), 15f, C.text, 1), lp(0, WRAP, weight = 1f))
+    val destVal = tv(destPlace?.name ?: L.t("None", "নেই"), 15f, C.primary, 1)
+    destVal.setPadding(dp(8), dp(8), dp(8), dp(8))
+    destVal.pressFeedback()
+    destVal.setOnClickListener {
+        if (savedPlaces.isEmpty()) {
+            toast(L.t("Save a place on the map first", "আগে ম্যাপে জায়গা সেভ করুন"))
+            return@setOnClickListener
+        }
+        val idx = savedPlaces.indexOfFirst { it.id == destPlace?.id }
+        destPlace = if (idx + 1 >= savedPlaces.size) null else savedPlaces[idx + 1]
+        destVal.text = destPlace?.name ?: L.t("None", "নেই")
+    }
+    destRow.addView(destVal)
+    body.addView(destRow)
     val d = dlg()
         .setTitle(if (existing == null) L.t("New profile", "নতুন প্রোফাইল") else L.t("Edit profile", "প্রোফাইল এডিট"))
         .setView(body)
@@ -2422,12 +2529,12 @@ private fun MainActivity.profileEditorDialog(existing: LockProfile?) {
             return@setOnClickListener
         }
         if (existing == null) {
-            if (Extra.addLockProfile(this, name, min, strictVal, modeVal) == null) {
+            if (Extra.addLockProfile(this, name, min, strictVal, modeVal, if (modeVal == UNLOCK_TIME) null else destPlace) == null) {
                 toast(L.t("At most ${Extra.MAX_PROFILES} profiles", "সর্বোচ্চ ${Extra.MAX_PROFILES}টি প্রোফাইল"))
                 return@setOnClickListener
             }
         } else {
-            Extra.updateLockProfile(this, existing.id, name, min, strictVal, modeVal)
+            Extra.updateLockProfile(this, existing.id, name, min, strictVal, modeVal, if (modeVal == UNLOCK_TIME) null else destPlace)
         }
         d.dismiss()
         go(3)
@@ -2744,10 +2851,18 @@ fun MainActivity.installAllowCard(): View {
     add.setOnClickListener {
         if (locked) return@setOnClickListener
         val input = edit(L.t("Package name, e.g. com.example.app", "প্যাকেজ নাম, যেমন com.example.app"), false)
+        // Build 170: the installer shows the app name, so remember it too -
+        // without it a not-yet-installed app can never be recognised.
+        val nameInput = edit(L.t("App name as shown when installing (e.g. Facebook)", "ইনস্টলের সময় দেখানো অ্যাপের নাম (যেমন Facebook)"), false)
         val body = LinearLayout(this)
         body.orientation = LinearLayout.VERTICAL
         body.setPadding(dp(20), dp(12), dp(20), dp(4))
         body.addView(input, lp(MATCH, WRAP))
+        body.addView(nameInput, lp(MATCH, WRAP, t = dp(10)))
+        body.addView(
+            tv(L.t("The app does not need to be installed yet. The name is how the installer screen recognises it.", "অ্যাপ এখন ইনস্টল না থাকলেও চলবে। নাম দিয়েই ইনস্টল পর্দা চিনবে।"), 13f, C.muted),
+            lp(MATCH, WRAP, t = dp(10))
+        )
         dlg()
             .setTitle(L.t("Add package", "প্যাকেজ অ্যাড করুন"))
             .setView(body)
@@ -2758,6 +2873,13 @@ fun MainActivity.installAllowCard(): View {
                 val newSet = Extra.installAllowApps(this).toMutableSet()
                 newSet.add(pkg)
                 Extra.setInstallAllowApps(this, newSet)
+                var label = nameInput.text.toString().trim()
+                if (label.isEmpty()) {
+                    try {
+                        label = packageManager.getApplicationLabel(packageManager.getApplicationInfo(pkg, 0)).toString()
+                    } catch (_: Exception) { }
+                }
+                if (label.isNotEmpty()) Extra.setInstallAllowLabel(this, pkg, label)
                 go(4)
             }
             .setNegativeButton(L.t("Cancel", "বাতিল করুন"), null)

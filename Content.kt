@@ -422,6 +422,13 @@ object Wallpaper {
             Log.e(TAG, "wallpaper permission lost", e)
             Store.settings(ctx).edit().remove(KEY).apply()
             return null
+        } catch (e: java.io.FileNotFoundException) {
+            // Build 170: the photo itself was deleted from the gallery -
+            // forget the dead link so Settings stops saying "photo set".
+            // (Other IO errors are kept: they may be transient.)
+            Log.e(TAG, "wallpaper photo deleted", e)
+            Store.settings(ctx).edit().remove(KEY).apply()
+            return null
         } catch (e: Exception) {
             Log.e(TAG, "wallpaper load failed", e)
             return null

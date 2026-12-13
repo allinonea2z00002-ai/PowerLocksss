@@ -1552,6 +1552,10 @@ class PowerBlockService : AccessibilityService() {
         if (allowed.isEmpty()) return false
         for (pkg in allowed) {
             if (pageText.contains(normaliseName(pkg))) return true
+            // Build 170: the remembered app name - works even when the
+            // app is not installed yet and its label cannot be looked up
+            val savedLabel = Extra.installAllowLabel(this, pkg)
+            if (!savedLabel.isNullOrBlank() && pageText.contains(normaliseName(savedLabel))) return true
             try {
                 val label = packageManager.getApplicationLabel(packageManager.getApplicationInfo(pkg, 0)).toString()
                 if (label.isNotBlank() && pageText.contains(normaliseName(label))) return true

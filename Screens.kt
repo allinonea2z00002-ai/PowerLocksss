@@ -2803,10 +2803,22 @@ class SettingsScreen(private val a: MainActivity) {
         gen.addView(
             a.row(
                 L.t("Morning reminder", "সকালের রিমাইন্ডার"),
-                if (MorningReminder.isOn(a)) L.t("Every day at ", "প্রতিদিন ") + fmtMin(MorningReminder.minutes(a)) + L.t(" — tap to change the time", " — সময় বদলাতে চাপুন")
-                else L.t("Off — tap to pick a time", "বন্ধ — সময় বাছতে চাপুন"),
+                when {
+                    // Build 170: on but notifications denied = reminder
+                    // would silently never show; say so right on the row
+                    MorningReminder.isOn(a) && !Perm.notificationsOn(a) ->
+                        L.t("On, but notifications are off — it cannot show. Tap Notification settings below.", "চালু, কিন্তু নোটিফিকেশন বন্ধ — দেখাতে পারবে না। নিচের নোটিফিকেশন সেটিংসে চাপুন।")
+                    MorningReminder.isOn(a) -> L.t("Every day at ", "প্রতিদিন ") + fmtMin(MorningReminder.minutes(a)) + L.t(" — tap to change the time", " — সময় বদলাতে চাপুন")
+                    else -> L.t("Off — tap to pick a time", "বন্ধ — সময় বাছতে চাপুন")
+                },
                 a.toggle(MorningReminder.isOn(a)) { v ->
                     MorningReminder.setOn(a, v)
+                    if (v && !Perm.notificationsOn(a)) {
+                        a.toast(L.t("Notifications are off — the reminder cannot show until you allow them", "নোটিফিকেশন বন্ধ আছে — অনুমতি না দিলে রিমাইন্ডার দেখাবে না"))
+                        if (Build.VERSION.SDK_INT >= 33) {
+                            a.requestPermissions(arrayOf("android.permission.POST_NOTIFICATIONS"), 1)
+                        }
+                    }
                     a.go(3)
                 }
             ) { morningTimeDialog() }
@@ -2832,9 +2844,32 @@ class SettingsScreen(private val a: MainActivity) {
             launch(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
         }
         permRow(L.t("Notifications", "নোটিফিকেশন"), Perm.notificationsOn(a)) {
-            if (Build.VERSION.SDK_INT >= 33) {
+            // Build 170: after a permanent denial the request dialog
+            // never appears again - open the app notification settings
+            // instead, where it can always be turned on
+            if (Build.VERSION.SDK_INT >= 33 && a.shouldShowRequestPermissionRationale("android.permission.POST_NOTIFICATIONS")) {
                 a.requestPermissions(arrayOf("android.permission.POST_NOTIFICATIONS"), 1)
+            } else {
+                launch(Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS).putExtra(Settings.EXTRA_APP_PACKAGE, a.packageName))
             }
+        }
+        // Build 170: the four permissions the lock actually depends on
+        permRow(L.t("Location (allow all the time)", "লোকেশন (সবসময় অনুমতি)"), Perm.locationOn(a) && Perm.backgroundLocationOn(a)) {
+            launch(Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.parse("package:" + a.packageName)))
+        }
+        permRow(L.t("Do Not Disturb access", "বিরক্ত করো না অনুমতি"), Dnd.isGranted(a)) {
+            launch(Intent(Settings.ACTION_NOTIFICATION_POLICY_ACCESS_SETTINGS))
+        }
+        permRow(L.t("VPN (site block)", "VPN (সাইট ব্লক)"), SiteBlockService.vpnGranted(a)) {
+            val pi = SiteBlockService.prepareIntent(a)
+            if (pi != null) {
+                try { a.startActivityForResult(pi, REQ_VPN_CONSENT) } catch (e: Exception) {
+                    a.toast(L.t("Could not open the VPN permission screen", "VPN অনুমতির স্ক্রিন খোলা যায়নি"))
+                }
+            }
+        }
+        permRow(L.t("Device admin (uninstall block)", "ডিভাইস অ্যাডমিন (আনইনস্টল ব্লক)"), UninstallBlock.isActive(a)) {
+            launch(UninstallBlock.enableIntent(a))
         }
         permRow(L.t("Battery optimization off", "ব্যাটারি অপটিমাইজেশন বন্ধ"), Perm.batteryOk(a)) {
             launch(Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS))
