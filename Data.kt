@@ -386,14 +386,19 @@ object Dnd {
  * continuously, so the phone does not slow down. Runs on a background
  * thread; a failed check simply leaves the offset unset and the phone's
  * clock is used — a failed check never blocks the lock.
- * Build 149: fallback hosts, tried in order — if time.google.com is
- * blocked, Cloudflare answers, then the NTP pool. First reply wins.
+ * Build 149: fallback hosts — if time.google.com is blocked,
+ * Cloudflare answers, then the NTP pool. A new anchor is trusted
+ * only when at least two independent hosts agree (see queryOffset);
+ * a single reply never replaces the previous anchor.
  * Build 150: also records which host answered (ntp_last_host) and the
  * sync time (ntp_at), so the NTP status line can show them; sync()
  * takes an optional onDone callback that runs on the main thread.
  */
 object NtpTime {
-    private val NTP_HOSTS = arrayOf("time.google.com", "time.cloudflare.com", "pool.ntp.org")
+    private val NTP_HOSTS = arrayOf(
+        "time.google.com", "time.cloudflare.com", "pool.ntp.org",
+        "time.nist.gov", "time.apple.com", "ntp.ubuntu.com"
+    )
     private const val NTP_PORT = 123
     private const val TIMEOUT_MS = 3000
     private const val NTP_EPOCH_OFFSET = 2208988800L // seconds 1900 -> 1970
@@ -452,14 +457,17 @@ object NtpTime {
         }.apply { isDaemon = true }.start()
     }
 
-    /** (NTP time minus wall clock, in ms; answering host) — null when no
-     * trustworthy answer arrives. Build 169: every host is asked and the
-     * answers must agree. One fake reply used to poison the clock; now a
-     * single answer is accepted only after strict packet validation
-     * (queryHost), and when two or more answer, at least two must agree
-     * within 2 s - the median of the agreeing answers is used. The offset
-     * itself is never bounded against the wall clock: a tampered clock is
-     * exactly the case this exists for. */
+    /** (real millis, elapsed at that instant, answering host) — null
+     * when no trustworthy answer arrives. Every host is asked and at
+     * least TWO independent answers must agree within 2 s before a
+     * new anchor is trusted: a single reply (one fake/mitm answer on
+     * a controlled network, or the only host that answered) returns
+     * null, so sync() leaves the previous anchor untouched and real
+     * time stays untrusted this boot instead of being poisoned. The
+     * median of the agreeing answers is used. The offset itself is
+     * never bounded against the wall clock: a tampered clock is
+     * exactly the case this exists for. Offline: no answers, null,
+     * previous anchor kept. */
     private fun queryOffset(): Triple<Long, Long, String>? {
         val answers = ArrayList<Triple<Long, Long, String>>()
         for (host in NTP_HOSTS) {
@@ -468,8 +476,8 @@ object NtpTime {
             } catch (_: Exception) {
             }
         }
-        if (answers.isEmpty()) return null
-        if (answers.size == 1) return answers[0]
+        // One answer is never enough, however well-formed the packet.
+        if (answers.size < 2) return null
         // Compare real time projected to a common elapsed instant: a
         // wall-clock change between hosts then shows as disagreement.
         val refElapsed = answers.maxOf { it.second }

@@ -604,9 +604,17 @@ class PowerBlockService : AccessibilityService() {
         // Build 159: an armed session engaging counts as a lock start too.
         val lockStarted = active && sessionLocked &&
             (!lastLockActive || start != lastLockStart || !lastSessionLocked)
+        // Armed start (or service re-bind while armed): the
+        // Accessibility page may already be open - rescan it too.
+        val armedStarted = active && !sessionLocked &&
+            (!lastLockActive || start != lastLockStart || lastSessionLocked)
         lastLockActive = active
         lastLockStart = start
         lastSessionLocked = sessionLocked
+        if (armedStarted) {
+            handler.post { scanGuardNow() }
+            handler.postDelayed({ scanGuardNow() }, 600)
+        }
         if (lockStarted) {
             // a new lock: re-discover the browsers on this phone first
             // (a browser installed since the service started must be
@@ -647,6 +655,14 @@ class PowerBlockService : AccessibilityService() {
     }
 
     private fun protecting(): Boolean = (active && sessionTimeLeft() && sessionLocked) || locProtecting
+
+    /** Armed: a location session is given but not engaging yet. It is
+     *  not protecting (apps stay open), but weakening it is frozen
+     *  (snapshot ratchet), so turning Accessibility off while armed
+     *  must be blocked too - otherwise the lock engages with no
+     *  enforcement. Only the Accessibility guard uses this; normal
+     *  Settings and the search list stay open (guard exclusions). */
+    private fun armed(): Boolean = active && sessionTimeLeft() && !sessionLocked
 
     /**
      * The system re-binds this service after the process dies, so it is the one
@@ -766,9 +782,9 @@ class PowerBlockService : AccessibilityService() {
             // never ran - the master kill-switch stayed reachable.
             // Non-exclusive: if the guard does not fire (normal Settings
             // page), the routing below still applies its own block.
-            if (protecting() && isGuarded(pkg)) {
+            if ((protecting() || armed()) && isGuarded(pkg)) {
                 onAccessibilityGuard(e)
-                if (guardOn) onGuarded(e)
+                if (protecting() && guardOn) onGuarded(e)
             }
             if (pkg.contains("systemui")) {
                 // the power menu: even when the flag has not caught up yet, the location lock may apply
@@ -889,7 +905,70 @@ class PowerBlockService : AccessibilityService() {
      * (volume keys) toggles the service without opening Settings at
      * all, and only a Device Owner closes every route.
      */
+    /** Root of the window the event came from. In split-screen the
+     *  event can belong to the non-focused pane, while
+     *  rootInActiveWindow is the OTHER pane - scanning that misses
+     *  the Accessibility page (or scans the wrong app). Match by
+     *  window id first (API 30+), then climb from the event source
+     *  to its window root, and only fall back to the active window
+     *  when its package matches the event package. Caller recycles. */
+    private fun eventWindowRoot(e: AccessibilityEvent): AccessibilityNodeInfo? {
+        try {
+            if (Build.VERSION.SDK_INT >= 30) {
+                val wid = try { e.windowId } catch (_: Exception) { -1 }
+                if (wid >= 0) {
+                    for (w in windows ?: emptyList()) {
+                        try {
+                            if (w.id == wid) {
+                                val r = try { w.root } catch (_: Exception) { null }
+                                if (r != null) return r
+                            }
+                        } catch (_: Exception) { }
+                    }
+                }
+            }
+        } catch (_: Exception) { }
+        try {
+            var node = try { e.source } catch (_: Exception) { null }
+            if (node != null) {
+                var guard = 0
+                while (guard < 40) {
+                    guard++
+                    val parent = try { node!!.parent } catch (_: Exception) { null } ?: break
+                    try { node!!.recycle() } catch (_: Exception) { }
+                    node = parent
+                }
+                val pkg = e.packageName?.toString()
+                val rootPkg = try { node!!.packageName?.toString() } catch (_: Exception) { null }
+                if (pkg == null || rootPkg == null || rootPkg == pkg) return node
+                try { node!!.recycle() } catch (_: Exception) { }
+            }
+        } catch (_: Exception) { }
+        return try {
+            val r = rootInActiveWindow
+            val pkg = e.packageName?.toString()
+            val rootPkg = try { r?.packageName?.toString() } catch (_: Exception) { null }
+            if (r != null && pkg != null && rootPkg != null && rootPkg != pkg) {
+                try { r.recycle() } catch (_: Exception) { }
+                null
+            } else r
+        } catch (_: Exception) { null }
+    }
+
     private fun onAccessibilityGuard(e: AccessibilityEvent, rootOverride: AccessibilityNodeInfo? = null) {
+        if (rootOverride != null) {
+            onAccessibilityGuardInner(e, rootOverride)
+            return
+        }
+        val root = eventWindowRoot(e) ?: return
+        try {
+            onAccessibilityGuardInner(e, root)
+        } finally {
+            try { root.recycle() } catch (_: Exception) { }
+        }
+    }
+
+    private fun onAccessibilityGuardInner(e: AccessibilityEvent, rootOverride: AccessibilityNodeInfo? = null) {
         val type = e.eventType
         if (type != AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED &&
             type != AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED
@@ -935,6 +1014,21 @@ class PowerBlockService : AccessibilityService() {
         if (!dialogClass && turnOffWord) {
             dialogClass = dialogLikeClass(root) != null
         }
+        // A turn-off dialog for another feature (Bluetooth, Wi-Fi,
+        // Location, hotspot...) is not the Accessibility service
+        // confirmation: it names that feature and never PowerLock /
+        // Accessibility / "service". Do not kick Home for it.
+        val otherFeatureDialog = !text.contains("powerlock") && !a11yWordEarly &&
+            !clsEarly.contains("accessibility", ignoreCase = true) &&
+            !text.contains("service") &&
+            !text.contains(normaliseName("সার্ভিস")) &&
+            !text.contains(normaliseName("सेवा")) &&
+            (text.contains("bluetooth") || text.contains("wifi") ||
+                text.contains("location") || text.contains("gps") ||
+                text.contains("hotspot") || text.contains("airplane") ||
+                text.contains("mobiledata") || text.contains("nfc") ||
+                text.contains("flashlight") || text.contains("torch"))
+        if (otherFeatureDialog) return
         if (!text.contains("powerlock")) {
             if (!(turnOffWord && (a11yWordEarly || clsEarly.contains("accessibility", ignoreCase = true) ||
                     dialogClass))) return
@@ -2503,7 +2597,7 @@ class PowerBlockService : AccessibilityService() {
      * page that was already open when the lock engaged. */
     private fun scanGuardNow() {
         try {
-            if (!protecting()) return
+            if (!protecting() && !armed()) return
             // Every window, not just the focused one: in split-screen
             // the Settings pane may not be the active window, and a
             // confirmation dialog pre-opened before the lock engaged
@@ -2560,11 +2654,12 @@ class PowerBlockService : AccessibilityService() {
                     e.packageName = pkg
                     e.className = syntheticCls
                     onAccessibilityGuard(e, root)
-                    if (guardOn) onGuarded(e, root)
+                    if (protecting() && guardOn) onGuarded(e, root)
                     // An installer confirmation pre-opened before the
                     // lock engaged fires no event either: rescan it
                     // with the install guard as well (build 190).
-                    if (pkg.contains("packageinstaller") || pkg.contains(".installer")) {
+                    if (protecting() &&
+                        (pkg.contains("packageinstaller") || pkg.contains(".installer"))) {
                         onInstallGuard(e, root)
                     }
                     e.recycle()
