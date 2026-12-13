@@ -1533,23 +1533,17 @@ class PowerBlockService : AccessibilityService() {
         collectVisibleText(root, sb)
         if (sb.isEmpty()) return
         val pageText = normaliseName(sb.toString())
-        // Build 154: the uninstall dialog ("Uninstall 'App'?") contains
-        // "install" inside "uninstall", so it was mistaken for an install
-        // screen and blocked during a lock — even for apps NOT in the
-        // uninstall-protection list. Uninstalls are the uninstall guard's
-        // job (onUninstallAttempt); PowerLock itself stays covered there.
-        if (pageText.contains("uninstall") || pageText.contains("আনইনস্টল")) return
-        // The installer shows Install for a new app and Update for an app
-        // that is already on the phone. PowerLock itself is blocked either
-        // way — updating it mid-lock would remove the lock. The label is
-        // NOT trusted: a renamed PowerLock update ("Calculator") has no
-        // "powerlock" text. Identify the target by PACKAGE instead: the
-        // install session the installer staged (appPackageName, visible
-        // for our own package via the manifest <queries> entry), or the
-        // package name shown in the installer details.
-        val isUpdate = pageText.contains("update") || pageText.contains("আপডেট")
-        val isInstall = pageText.contains("install") || pageText.contains("ইনস্টল")
-        if (!isInstall && !isUpdate) return
+        // Build 154/184: a pure uninstall dialog is the uninstall
+        // guard's job. But a label containing "uninstall" must not
+        // exempt an install/update screen: strip uninstall words and
+        // only return when no install/update action remains.
+        val stripped = pageText.replace("uninstall", " ").replace("আনইনস্টল", " ")
+        val isUpdateWord = stripped.contains("update") || stripped.contains("আপডেট")
+        val isInstallWord = stripped.contains("install") || stripped.contains("ইনস্টল")
+        if (!isInstallWord && !isUpdateWord) return
+        // The label is NOT trusted for any decision (renamed PowerLock,
+        // allowlist-name spoof, "Calculator Update" new app). Identify
+        // the target by PACKAGE from the staged install session.
         val targetPkg = installerTargetPackage(pkg, pageText)
         val isPowerLock = pageText.contains("powerlock") ||
             pageText.contains(normaliseName(packageName)) ||
@@ -1558,21 +1552,19 @@ class PowerBlockService : AccessibilityService() {
             blockInstall(pkg, "PowerLock")
             return
         }
-        // Updates to other apps are allowed only when positively
-        // identified as another package (or allowlisted): an update we
-        // cannot identify could be a renamed PowerLock, so fail closed.
-        if (isUpdate) {
-            if (targetPkg != null && targetPkg != packageName) return
-            if (isInstallAllowed(pageText)) return
-            blockInstall(pkg, "Update")
-            return
+        // Allowlist by package only, never by on-screen label.
+        if (targetPkg != null && targetPkg in Extra.installAllowApps(this)) return
+        // Update vs new install by reality, not wording: an update
+        // target is already installed. Positively identified other
+        // package + already installed = allowed update. Everything
+        // else (new app, unidentified target) fails closed.
+        if (targetPkg != null) {
+            val alreadyInstalled = try {
+                packageManager.getApplicationInfo(targetPkg, 0); true
+            } catch (_: Exception) { false }
+            if (alreadyInstalled) return
         }
-        // A new install: allowed only if the package is on the install
-        // allowlist. The installer shows the app name, not the package —
-        // so match an allowlisted package by its label (when installed) or
-        // by the package name itself (when the installer shows it).
-        if (isInstallAllowed(pageText)) return
-        blockInstall(pkg, "New app")
+        blockInstall(pkg, if (isUpdateWord) "Update" else "New app")
     }
 
     /**
@@ -1620,27 +1612,6 @@ class PowerBlockService : AccessibilityService() {
             Log.e(TAG, "installer session check failed", e)
             null
         }
-    }
-
-    private fun isInstallAllowed(pageText: String): Boolean {
-        val allowed = Extra.installAllowApps(this)
-        if (allowed.isEmpty()) return false
-        for (pkg in allowed) {
-            // Build 175: too-short names match almost any installer page
-            val np = normaliseName(pkg)
-            if (np.length >= 8 && pageText.contains(np)) return true
-            // Build 170: the remembered app name - works even when the
-            // app is not installed yet and its label cannot be looked up
-            val savedLabel = Extra.installAllowLabel(this, pkg)
-            val nl = if (savedLabel.isNullOrBlank()) "" else normaliseName(savedLabel)
-            if (nl.length >= 4 && pageText.contains(nl)) return true
-            try {
-                val label = packageManager.getApplicationLabel(packageManager.getApplicationInfo(pkg, 0)).toString()
-                val nlab = normaliseName(label)
-                if (nlab.length >= 4 && pageText.contains(nlab)) return true
-            } catch (_: Exception) { }
-        }
-        return false
     }
 
     private fun blockInstall(pkg: String, detail: String) {
