@@ -213,14 +213,21 @@ object Routine {
 
     fun doneToday(ctx: Context): Set<Long> = doneIds(ctx, Store.dayKey(0))
 
-    /** Toggles one task's done state for today. */
-    fun toggleDone(ctx: Context, id: Long) {
+    /** Toggles one task's done state for today. False when refused:
+     * ticking done while a lock runs would avert tomorrow's
+     * consequence lock from inside a lock (future-lock weakening).
+     * Unticking (strengthening) stays allowed. */
+    fun toggleDone(ctx: Context, id: Long): Boolean {
         val day = Store.dayKey(0)
         val map = readIdMap(ctx, KEY_DONE)
         val cur = map[day]?.toMutableList() ?: ArrayList()
-        if (id in cur) cur.remove(id) else cur.add(id)
+        if (id in cur) cur.remove(id) else {
+            if (frozen(ctx)) return false
+            cur.add(id)
+        }
         map[day] = cur
         saveIdMap(ctx, KEY_DONE, map)
+        return true
     }
 
     /**

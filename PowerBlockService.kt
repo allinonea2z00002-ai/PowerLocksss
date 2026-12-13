@@ -1540,7 +1540,13 @@ class PowerBlockService : AccessibilityService() {
         val stripped = pageText.replace("uninstall", " ").replace("আনইনস্টল", " ")
         val isUpdateWord = stripped.contains("update") || stripped.contains("আপডেট")
         val isInstallWord = stripped.contains("install") || stripped.contains("ইনস্টল")
-        if (!isInstallWord && !isUpdateWord) return
+        // Language-independent signal: an install/update stages a
+        // PackageInstaller session whose label is on screen, whatever
+        // the phone language. A pure uninstall dialog stages none.
+        // No words AND no labelled session = uninstall/other screen:
+        // leave it to the uninstall guard. Either signal present:
+        // decide by package below, language never matters.
+        if (!isInstallWord && !isUpdateWord && !hasLabelledInstallerSession(pkg, pageText)) return
         // The label is NOT trusted for any decision (renamed PowerLock,
         // allowlist-name spoof, "Calculator Update" new app). Identify
         // the target by PACKAGE from the staged install session.
@@ -1611,6 +1617,29 @@ class PowerBlockService : AccessibilityService() {
         } catch (e: Exception) {
             Log.e(TAG, "installer session check failed", e)
             null
+        }
+    }
+
+    /** True when a staged install session's label is on screen. */
+    private fun hasLabelledInstallerSession(installerPkg: String, pageText: String): Boolean {
+        return try {
+            val pi = packageManager.packageInstaller
+            val sessions = ArrayList<PackageInstaller.SessionInfo>()
+            try { sessions.addAll(pi.allSessions) } catch (_: Exception) { }
+            if (Build.VERSION.SDK_INT >= 29) {
+                try { sessions.addAll(pi.stagedSessions) } catch (_: Exception) { }
+            }
+            sessions.distinctBy { it.sessionId }.any {
+                val p = it.appPackageName
+                val l = it.appLabel?.toString()
+                !p.isNullOrEmpty() && !l.isNullOrEmpty() &&
+                    (it.installerPackageName == installerPkg ||
+                        (it.installerPackageName?.contains("packageinstaller") == true)) &&
+                    pageText.contains(normaliseName(l))
+            }
+        } catch (e: Exception) {
+            Log.e(TAG, "installer session presence check failed", e)
+            false
         }
     }
 

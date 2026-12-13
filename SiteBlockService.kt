@@ -539,7 +539,11 @@ class SiteBlockService : VpnService() {
         val list = blocked
         val answer: ByteArray? = when {
             isBlocked(q.domain, list) -> {
-                onSiteBlocked(q.domain)
+                // DoH endpoints are blocked silently: Chrome probes
+                // them in the background, so an overlay + Back would
+                // kick the user off legitimate sites. NXDOMAIN alone
+                // makes Secure DNS fall back to this tunnel.
+                if (!isDohDomain(q.domain)) onSiteBlocked(q.domain)
                 buildResponse(pkt, dnsOff, q, rcode = 3, answers = emptyList())
             }
             else -> {

@@ -98,7 +98,7 @@ object Extra {
 
     /** Build number, bumped on every push — shown in Settings so the user can
      * confirm which build is installed. A String because L.num takes a String. */
-    const val BUILD_ID = "186"
+    const val BUILD_ID = "187"
 
     // ---------- extend time (never reduce) ----------
 
@@ -5312,7 +5312,9 @@ fun MainActivity.routineCard(): View {
         r.addView(del)
         r.pressFeedback()
         r.setOnClickListener {
-            Routine.toggleDone(this, t.id)
+            if (!Routine.toggleDone(this, t.id)) {
+                toast(L.t("Cannot tick tasks done while a lock is running", "লক চলাকালীন কাজে টিক দেওয়া যাবে না"))
+            }
             go(0)
         }
         c.addView(r)
