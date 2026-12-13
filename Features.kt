@@ -8,6 +8,7 @@ import android.content.ClipboardManager
 import android.app.AlertDialog
 import android.app.DatePickerDialog
 import android.app.Notification
+import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
 import android.content.Context
@@ -97,7 +98,7 @@ object Extra {
 
     /** Build number, bumped on every push — shown in Settings so the user can
      * confirm which build is installed. A String because L.num takes a String. */
-    const val BUILD_ID = "177"
+    const val BUILD_ID = "178"
 
     // ---------- extend time (never reduce) ----------
 
@@ -175,9 +176,10 @@ object Extra {
         try {
             val arr = JSONArray(Store.lock(ctx).getString("attempts", "[]"))
             for (i in 0 until arr.length()) {
-                // Build 176: one corrupt entry must not drop the rest
-                val o = try { arr.getJSONObject(i) } catch (_: Exception) { continue }
-                out.add(Pair(o.getLong("t"), o.getString("k")))
+                try {
+                    val o = arr.getJSONObject(i)
+                    out.add(Pair(o.getLong("t"), o.getString("k")))
+                } catch (_: Exception) { continue }
             }
         } catch (e: Exception) {
             Log.e(TAG, "attempts read failed", e)
@@ -191,9 +193,10 @@ object Extra {
         try {
             val arr = JSONArray(Store.lock(ctx).getString("attempts", "[]"))
             for (i in 0 until arr.length()) {
-                // Build 176: one corrupt entry must not drop the rest
-                val o = try { arr.getJSONObject(i) } catch (_: Exception) { continue }
-                out.add(DiagEvent(o.getLong("t"), o.getString("k"), o.optString("p", ""), o.optString("d", "")))
+                try {
+                    val o = arr.getJSONObject(i)
+                    out.add(DiagEvent(o.getLong("t"), o.getString("k"), o.optString("p", ""), o.optString("d", "")))
+                } catch (_: Exception) { continue }
             }
         } catch (e: Exception) {
             Log.e(TAG, "attemptsFull read failed", e)
@@ -1019,7 +1022,8 @@ object Extra {
                 val l = m.getLastKnownLocation(p)
                 val b = best
                 // Build 146: never trust a mock fix as the last-known location.
-                if (l != null && !isMockFix(l) && (b == null || l.time > b.time)) best = l
+                if (l != null && !isMockFix(l) && l.time <= System.currentTimeMillis() + 60_000L &&
+                    (b == null || l.time > b.time)) best = l
             }
         } catch (e: Exception) {
             Log.e(TAG, "last location failed", e)
@@ -1040,6 +1044,7 @@ object Extra {
                     noteMockRejected(ctx)
                     return
                 }
+                if (location.time > System.currentTimeMillis() + 60_000L) return
                 done = true
                 try {
                     m.removeUpdates(this)
@@ -1388,24 +1393,32 @@ object PlaceWatcher {
 
     @SuppressLint("MissingPermission")
     private fun start(app: Context) {
-        try {
-            val m = app.getSystemService(Context.LOCATION_SERVICE) as LocationManager
-            lm = m
-            if (m.isProviderEnabled(LocationManager.NETWORK_PROVIDER)) {
-                m.requestLocationUpdates(LocationManager.NETWORK_PROVIDER, 30_000L, 20f, listener, Looper.getMainLooper())
-                registeredProviders.add(LocationManager.NETWORK_PROVIDER)
-            }
-            if (m.isProviderEnabled(LocationManager.GPS_PROVIDER)) {
-                m.requestLocationUpdates(LocationManager.GPS_PROVIDER, 60_000L, 30f, listener, Looper.getMainLooper())
-                registeredProviders.add(LocationManager.GPS_PROVIDER)
-            }
-            on = true
-            recheckHandler.removeCallbacks(recheck)
-            recheckHandler.postDelayed(recheck, 60_000L)
+        val m = try {
+            app.getSystemService(Context.LOCATION_SERVICE) as LocationManager
         } catch (e: Exception) {
             Log.e(TAG, "place watcher start failed", e)
             on = false
+            return
         }
+        lm = m
+        // per-provider: one failing must not leak the other or kill recheck
+        for ((provider, minMs, minM) in listOf(
+            Triple(LocationManager.NETWORK_PROVIDER, 30_000L, 20f),
+            Triple(LocationManager.GPS_PROVIDER, 60_000L, 30f)
+        )) {
+            if (provider in registeredProviders) continue
+            try {
+                if (m.isProviderEnabled(provider)) {
+                    m.requestLocationUpdates(provider, minMs, minM, listener, Looper.getMainLooper())
+                    registeredProviders.add(provider)
+                }
+            } catch (e: Exception) {
+                Log.e(TAG, "place watcher provider failed: $provider", e)
+            }
+        }
+        on = true
+        recheckHandler.removeCallbacks(recheck)
+        recheckHandler.postDelayed(recheck, 60_000L)
     }
 
     fun stop() {
@@ -1500,8 +1513,8 @@ object PlaceWatcher {
             if (Store.isLocProtecting(ctx)) Store.setLocProtecting(ctx, false)
             // location-unlock session: arrived at the destination? end the session
             checkUnlockArrival(ctx, loc)
-            // today's route: record where you went while the location lock watches
-            Store.addRoutePoint(ctx, loc.latitude, loc.longitude)
+            // today's route: only while a session is actually running
+            if (Store.isActive(ctx)) Store.addRoutePoint(ctx, loc.latitude, loc.longitude)
         } catch (e: Exception) {
             Log.e(TAG, "place check failed", e)
         }
@@ -1516,8 +1529,17 @@ object PlaceWatcher {
                 ctx, 0, Intent(ctx, MainActivity::class.java),
                 PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
             )
-            val nb = Notification.Builder(ctx, if (Store.soundVib(ctx)) "powerlock_done" else "powerlock_done_quiet")
+            // bypass-DND channel so our own DND does not silence engage
+            val engageChannel = if (Store.soundVib(ctx)) "powerlock_engage" else "powerlock_done_quiet"
+            if (Store.soundVib(ctx)) {
+                val ch = NotificationChannel(engageChannel, L.t("Lock engaged", "লক চালু"), NotificationManager.IMPORTANCE_HIGH)
+                ch.enableVibration(true)
+                try { ch.setBypassDnd(true) } catch (_: Exception) { }
+                nm.createNotificationChannel(ch)
+            }
+            val nb = Notification.Builder(ctx, engageChannel)
                 .setSmallIcon(android.R.drawable.ic_menu_mylocation)
+                .setCategory(Notification.CATEGORY_ALARM)
                 .setContentTitle(L.t("Lock is now on", "লক চালু হলো"))
                 .setContentText(
                     L.num(
@@ -2308,6 +2330,10 @@ fun MainActivity.uninstallBlockCard(): View {
                 .setTitle(L.t("Remove uninstall block?", "আনইনস্টল ব্লক সরাবেন?"))
                 .setMessage(L.t("After this, the app can be uninstalled normally.", "এরপর অ্যাপ সাধারণভাবে আনইনস্টল করা যাবে।"))
                 .setPositiveButton(L.t("Remove", "সরান")) { _, _ ->
+                    if (Store.isActive(this) || Store.isLocProtecting(this)) {
+                        toast(L.t("Locked while protection is on", "লক চলাকালীন বদলানো যাবে না"))
+                        return@setPositiveButton
+                    }
                     if (UninstallBlock.remove(this)) {
                         toast(L.t("Uninstall block removed", "আনইনস্টল ব্লক সরানো হয়েছে"))
                     } else {
@@ -2875,7 +2901,10 @@ fun MainActivity.whitelistCard(): View {
             remove.setPadding(dp(8), dp(8), dp(8), dp(8))
             if (locked) remove.alpha = 0.3f
             remove.setOnClickListener {
-                if (locked) return@setOnClickListener
+                if (Store.isActive(this) || Store.isLocProtecting(this)) {
+                    toast(L.t("Cannot change while a lock is running", "লক চলাকালীন বদলানো যাবে না"))
+                    return@setOnClickListener
+                }
                 val newSet = Extra.whitelistApps(this).toMutableSet()
                 newSet.remove(pkg)
                 Extra.setWhitelistApps(this, newSet)
@@ -3035,7 +3064,7 @@ private fun MainActivity.addPackageDialog(mode: String, done: () -> Unit) {
             // an app can only be in one list: full block wins over reels block;
             // the search list is independent. While protecting, adding is
             // strengthening only: never downgrade full -> reels.
-            val protecting = Store.isSessionProtecting(this) || Store.isLocProtecting(this)
+            val protecting = Store.isActive(this) || Store.isLocProtecting(this)
             when (mode) {
                 "full" -> {
                     Extra.setAppBlockFull(this, Extra.appBlockFull(this) + pkg)
@@ -3313,7 +3342,7 @@ private fun MainActivity.showAppBlockPicker(
         .setPositiveButton(L.t("Save", "সংরক্ষণ")) { _, _ ->
             // Build 173: the lock may have started while this picker was
             // open - then saving is add-only, whatever was unticked stays
-            val protectingAtSave = Store.isSessionProtecting(this) || Store.isLocProtecting(this)
+            val protectingAtSave = Store.isActive(this) || Store.isLocProtecting(this)
             if (protectingAtSave) {
                 val current = when (mode) {
                     "full" -> Extra.appBlockFull(this)

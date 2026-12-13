@@ -612,11 +612,12 @@ class MapActivity : Activity() {
 
     /** Reload fresh places and apply [edit] by id, so Settings changes
      * made while the map was open are not overwritten by a stale list. */
-    private fun saveMerged(edit: (MutableList<Place>) -> Unit) {
+    private fun saveMerged(edit: (MutableList<Place>) -> Boolean): Boolean {
         val fresh = ArrayList(Extra.places(this))
-        edit(fresh)
+        val applied = edit(fresh)
         places = fresh
-        Extra.savePlaces(this, places)
+        if (applied) Extra.savePlaces(this, places)
+        return applied
     }
 
     private fun saveSelected() {
@@ -624,13 +625,14 @@ class MapActivity : Activity() {
         val idx = places.indexOfFirst { it.id == id }
         if (idx < 0) return
         if (sessionPlaceFrozen(places[idx])) return
-        saveMerged { fresh ->
+        val applied = saveMerged { fresh ->
             val i = fresh.indexOfFirst { it.id == id }
-            if (i >= 0) fresh[i] = fresh[i].copy(radius = editRadius, mode = editMode)
+            if (i >= 0) { fresh[i] = fresh[i].copy(radius = editRadius, mode = editMode); true } else false
         }
         PlaceWatcher.sync(this)
         PlaceWatcher.checkNow(this)
-        toast(L.t("Saved", "সংরক্ষণ হয়েছে"))
+        if (applied) toast(L.t("Saved", "সংরক্ষণ হয়েছে"))
+        else toast(L.t("This place was deleted — nothing saved", "এই জায়গা মুছে গেছে — কিছু সংরক্ষণ হয়নি"))
         updatePanel()
         pushDataJs()
     }
@@ -649,12 +651,16 @@ class MapActivity : Activity() {
         }
         if (sessionPlaceFrozen(places[idx])) return
         // persist any radius/mode edits first, so the target matches the place
-        saveMerged { fresh ->
+        val appliedDest = saveMerged { fresh ->
             val i = fresh.indexOfFirst { it.id == id }
-            if (i >= 0) fresh[i] = fresh[i].copy(radius = editRadius, mode = editMode)
+            if (i >= 0) { fresh[i] = fresh[i].copy(radius = editRadius, mode = editMode); true } else false
         }
         PlaceWatcher.sync(this)
         PlaceWatcher.checkNow(this)
+        if (!appliedDest) {
+            toast(L.t("This place was deleted — destination not set", "এই জায়গা মুছে গেছে — গন্তব্য সেট হয়নি"))
+            updatePanel(); pushDataJs(); return
+        }
         val pl = places.firstOrNull { it.id == id } ?: return
         // Build 173: a switched-off place cannot become the destination
         if (!pl.enabled) {
@@ -731,7 +737,8 @@ class MapActivity : Activity() {
                 // Build 145: the new place takes the radius set on the map
                 // slider (pendingRadius), not the last edited place's radius.
                 val pl = Place(id, name, lat, lng, pendingRadius, 0, true, newMode)
-                saveMerged { fresh -> if (fresh.none { it.id == id }) fresh.add(pl) }
+                val added = saveMerged { fresh -> if (fresh.none { it.id == id }) { fresh.add(pl); true } else false }
+                if (!added) { toast(L.t("Could not save this place", "জায়গাটা সংরক্ষণ করা যায়নি")); return@setOnClickListener }
                 PlaceWatcher.sync(this)
                 PlaceWatcher.checkNow(this)
                 pendingLat = null

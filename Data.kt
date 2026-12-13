@@ -284,10 +284,7 @@ object Dnd {
         try {
             if (!isOn(ctx)) return
             val nm = ctx.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
-            if (!nm.isNotificationPolicyAccessGranted) {
-                Store.settings(ctx).edit().putBoolean("dnd_on", false).apply()
-                return
-            }
+            if (!nm.isNotificationPolicyAccessGranted) return // keep user choice + stored prev
             val p = Store.lock(ctx)
             if (!p.contains("dnd_prev")) {
                 p.edit().putInt("dnd_prev", nm.currentInterruptionFilter).apply()
@@ -304,11 +301,11 @@ object Dnd {
             val p = Store.lock(ctx)
             if (!p.contains("dnd_prev")) return
             val prev = p.getInt("dnd_prev", NotificationManager.INTERRUPTION_FILTER_ALL)
-            p.edit().remove("dnd_prev").apply()
             val nm = ctx.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
             if (nm.isNotificationPolicyAccessGranted) {
                 nm.setInterruptionFilter(prev)
-            }
+                p.edit().remove("dnd_prev").apply()
+            } // else keep dnd_prev: restored when permission returns
         } catch (e: Exception) {
             Log.e(TAG, "DND restore failed", e)
         }
@@ -942,7 +939,7 @@ object Store {
         val out = ArrayList<String>()
         try {
             val arr = JSONArray(locData(ctx).getString("route_days", "[]"))
-            for (i in 0 until arr.length()) out.add(arr.getString(i))
+            for (i in 0 until arr.length()) try { out.add(arr.getString(i)) } catch (_: Exception) { }
         } catch (e: Exception) {
             Log.e(TAG, "route days read failed", e)
         }
@@ -959,9 +956,10 @@ object Store {
             if (raw == null) return out
             val arr = JSONArray(raw)
             for (i in 0 until arr.length()) {
-                // Build 176: one corrupt entry must not drop the rest
-                val o = try { arr.getJSONObject(i) } catch (_: Exception) { continue }
-                out.add(RoutePoint(o.getDouble("la"), o.getDouble("lo"), o.getLong("t")))
+                try {
+                    val o = arr.getJSONObject(i)
+                    out.add(RoutePoint(o.getDouble("la"), o.getDouble("lo"), o.getLong("t")))
+                } catch (_: Exception) { continue }
             }
         } catch (e: Exception) {
             Log.e(TAG, "route read failed", e)
@@ -1325,9 +1323,10 @@ object Store {
         try {
             val arr = JSONArray(settings(ctx).getString("schedules", "[]"))
             for (i in 0 until arr.length()) {
-                // Build 176: one corrupt entry must not drop the rest
-                val o = try { arr.getJSONObject(i) } catch (_: Exception) { continue }
-                out.add(Schedule(o.getLong("id"), o.getInt("d"), o.getInt("s"), o.getInt("e"), o.getBoolean("on")))
+                try {
+                    val o = arr.getJSONObject(i)
+                    out.add(Schedule(o.getLong("id"), o.getInt("d"), o.getInt("s"), o.getInt("e"), o.getBoolean("on")))
+                } catch (_: Exception) { continue }
             }
         } catch (e: Exception) {
             Log.e(TAG, "schedules read failed", e)

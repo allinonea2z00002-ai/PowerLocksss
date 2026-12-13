@@ -79,6 +79,7 @@ object FocusSound {
     private var appCtx: Context? = null
     private var focusReq: AudioFocusRequest? = null
     @Volatile private var wantsPlay = false
+    @Volatile private var generation = 0
     private var singleChoice = OFF
 
     // ---------- lock sound (one sound, auto-played during a lock) ----------
@@ -89,11 +90,13 @@ object FocusSound {
      * synchronized finalize calls stop() here, so reading Store inside
      * would invert lock order and can deadlock with the Watchdog. */
     fun sync(ctx: Context) {
+        val gen = generation
         val protecting = Store.isSessionProtecting(ctx)
         val ch = choice(ctx)
         synchronized(this) {
+            if (gen != generation) return // a stop landed meanwhile: it wins
             if (protecting && ch != OFF) startInternal(ctx, explicit = false)
-            else stop()
+            else stopLocked()
         }
     }
 
@@ -119,6 +122,11 @@ object FocusSound {
     /** Stops the lock sound. The mixer is user-controlled and keeps playing. */
     @Synchronized
     fun stop() {
+        generation++
+        stopLocked()
+    }
+
+    private fun stopLocked() {
         wantsPlay = false
         stopSingle()
     }

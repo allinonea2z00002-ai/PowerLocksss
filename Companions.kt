@@ -84,8 +84,10 @@ object Garden {
         try {
             val arr = JSONArray(Store.settings(ctx).getString(KEY, "[]"))
             for (i in 0 until arr.length()) {
-                val o = arr.getJSONObject(i)
-                out.add(GardenPlant(o.getString("k"), o.optInt("v", 0), o.optLong("t", 0L)))
+                try {
+                    val o = arr.getJSONObject(i)
+                    out.add(GardenPlant(o.getString("k"), o.optInt("v", 0), o.optLong("t", 0L)))
+                } catch (_: Exception) { continue }
             }
         } catch (e: Exception) {
             Log.e(TAG, "garden read failed", e)
@@ -342,7 +344,7 @@ object Story {
         val out = HashSet<Int>()
         try {
             val arr = JSONArray(Store.settings(ctx).getString(KEY, "[]"))
-            for (i in 0 until arr.length()) out.add(arr.getInt(i))
+            for (i in 0 until arr.length()) try { out.add(arr.getInt(i)) } catch (_: Exception) { }
         } catch (e: Exception) {
             Log.e(TAG, "story read failed", e)
         }

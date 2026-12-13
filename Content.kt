@@ -49,8 +49,10 @@ object FocusNotes {
         try {
             val arr = JSONArray(Store.settings(ctx).getString(KEY, "[]"))
             for (i in 0 until arr.length()) {
-                val o = arr.getJSONObject(i)
-                out.add(FocusNote(o.getLong("id"), o.getString("t"), o.getLong("time")))
+                try {
+                    val o = arr.getJSONObject(i)
+                    out.add(FocusNote(o.getLong("id"), o.getString("t"), o.getLong("time")))
+                } catch (_: Exception) { continue }
             }
         } catch (e: Exception) {
             Log.e(TAG, "focus notes read failed", e)
@@ -208,13 +210,15 @@ object TimeCapsules {
         try {
             val arr = JSONArray(Store.settings(ctx).getString(KEY, "[]"))
             for (i in 0 until arr.length()) {
-                val o = arr.getJSONObject(i)
-                out.add(
-                    Capsule(
-                        o.getLong("id"), o.getString("t"), o.getLong("created"),
-                        o.getLong("open"), o.optBoolean("opened", false)
+                try {
+                    val o = arr.getJSONObject(i)
+                    out.add(
+                        Capsule(
+                            o.getLong("id"), o.getString("t"), o.getLong("created"),
+                            o.getLong("open"), o.optBoolean("opened", false)
+                        )
                     )
-                )
+                } catch (_: Exception) { continue }
             }
         } catch (e: Exception) {
             Log.e(TAG, "capsules read failed", e)

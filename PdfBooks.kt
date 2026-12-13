@@ -230,6 +230,7 @@ object PdfBooks {
      * private books folder. Returns null when the file is not a readable PDF.
      */
     fun copyFromUri(ctx: Context, uri: Uri): PendingPdf? {
+        var outFile: File? = null
         return try {
             var name = "book.pdf"
             ctx.contentResolver.query(uri, null, null, null, null)?.use { cur ->
@@ -241,9 +242,10 @@ object PdfBooks {
             val title = name.removeSuffix(".pdf").removeSuffix(".PDF").ifBlank { "বই" }
             val fileName = UUID.randomUUID().toString() + ".pdf"
             val out = File(booksDir(ctx), fileName)
-            ctx.contentResolver.openInputStream(uri)?.use { input ->
-                FileOutputStream(out).use { o -> input.copyTo(o) }
-            } ?: return null
+            outFile = out
+            val input = ctx.contentResolver.openInputStream(uri)
+            if (input == null) { out.delete(); return null }
+            input.use { inp -> FileOutputStream(out).use { o -> inp.copyTo(o) } }
             // A real PDF starts with "%PDF" — that is the validity check
             // now (the page count is only a display number and may be
             // unknown for some files, so it never rejects a book).
@@ -256,6 +258,7 @@ object PdfBooks {
             PendingPdf(title, fileName, pageCountOf(out))
         } catch (e: Exception) {
             Log.e(TAG, "pdf copy failed", e)
+            try { outFile?.delete() } catch (_: Exception) { }
             null
         }
     }
@@ -491,23 +494,27 @@ fun MainActivity.showPdfNewFolderDialog(
     val wrap = LinearLayout(this)
     wrap.setPadding(dp(20), dp(8), dp(20), dp(8))
     wrap.addView(et, lp(MATCH, WRAP))
-    dlg().setTitle(L.t("Create folder", "ফোল্ডার বানাও"))
+    val d = dlg().setTitle(L.t("Create folder", "ফোল্ডার বানাও"))
         .setView(wrap)
-        .setPositiveButton(L.t("Create", "বানাও")) { _, _ ->
-            val name = et.text.toString().trim()
-            if (name.isEmpty()) {
-                toast(L.t("Write a folder name first", "আগে ফোল্ডারের নাম লিখুন"))
-            } else if (PdfBooks.addFolder(this, name)) {
-                created = true
-                toast(L.t("Folder created", "ফোল্ডার বানানো হয়েছে"))
-                onCreated?.invoke(name)
-            } else {
-                toast(L.t("A folder with this name already exists", "এই নামে ফোল্ডার আছেই"))
-            }
-        }
+        .setPositiveButton(L.t("Create", "বানাও"), null)
         .setNegativeButton(L.t("Cancel", "বাতিল"), null)
         .setOnDismissListener { if (!created) onCancel?.invoke() }
-        .show()
+        .create()
+    d.show()
+    // invalid name keeps the dialog (and any pending book) for retry
+    d.getButton(android.app.AlertDialog.BUTTON_POSITIVE).setOnClickListener {
+        val name = et.text.toString().trim()
+        if (name.isEmpty()) {
+            et.error = L.t("Write a folder name first", "আগে ফোল্ডারের নাম লিখুন")
+        } else if (PdfBooks.addFolder(this, name)) {
+            created = true
+            toast(L.t("Folder created", "ফোল্ডার বানানো হয়েছে"))
+            d.dismiss()
+            onCreated?.invoke(name)
+        } else {
+            et.error = L.t("A folder with this name already exists", "এই নামে ফোল্ডার আছেই")
+        }
+    }
 }
 
 /** After picking a PDF, ask which folder it goes into (or make a new one). */
@@ -893,6 +900,19 @@ private class PdfReader(private val act: MainActivity, private val book: PdfBook
             } catch (_: Exception) {
             }
         }
+        // total cache cap ~48MB: evict farthest-from-current first
+        fun bytes(b: Bitmap) = if (b.isRecycled) 0L else b.width.toLong() * b.height * 4
+        var total = cache.values.sumOf { bytes(it) }
+        if (total > 48_000_000L) {
+            val sorted = cache.entries.sortedByDescending { kotlin.math.abs(it.key - pageIndex) }
+            for (e in sorted) {
+                if (total <= 48_000_000L) break
+                if (e.key == i) continue
+                total -= bytes(e.value)
+                try { e.value.recycle() } catch (_: Exception) { }
+                cache.remove(e.key)
+            }
+        }
         val keep = cacheKeepSet()
         val it = cache.entries.iterator()
         while (it.hasNext()) {
@@ -1027,6 +1047,7 @@ private class PdfReader(private val act: MainActivity, private val book: PdfBook
                 updateChrome()
                 prefetchScroll()
             }
+            if (dy != 0) scheduleAutoTurn() // manual scroll resets timer
             scheduleHide()
         }
     }
@@ -1068,6 +1089,12 @@ private class PdfReader(private val act: MainActivity, private val book: PdfBook
         if (mode == "scroll") {
             pageView.visibility = View.GONE
             scrollHsv?.visibility = View.VISIBLE
+            // width may be stale from page-mode zoom: reset + centre
+            scrollRv?.layoutParams = FrameLayout.LayoutParams(pageItemWidth(), MATCH)
+            scrollHsv?.post {
+                val extra = (pageItemWidth() - screenW).coerceAtLeast(0)
+                scrollHsv?.scrollTo(extra / 2, 0)
+            }
             navRow.visibility = View.GONE
             scrollFirstVisible = pageIndex
             scrollLastVisible = pageIndex
@@ -1499,9 +1526,14 @@ private class PdfReader(private val act: MainActivity, private val book: PdfBook
                 refreshScrollZoom()
             }
         })
-        scrollRv?.setOnTouchListener { _, ev ->
+        scrollRv?.setOnTouchListener { v, ev ->
             scrollScaler.onTouchEvent(ev)
             scrollGestures.onTouchEvent(ev)
+            // two fingers = pinch: stop parents stealing the gesture
+            if (ev.pointerCount > 1) v.parent?.requestDisallowInterceptTouchEvent(true)
+            else if (ev.actionMasked == MotionEvent.ACTION_UP || ev.actionMasked == MotionEvent.ACTION_CANCEL) {
+                v.parent?.requestDisallowInterceptTouchEvent(false)
+            }
             false
         }
         // horizontal scroller around the list: zoomed pages are wider

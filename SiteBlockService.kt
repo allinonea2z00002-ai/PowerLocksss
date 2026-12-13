@@ -303,6 +303,9 @@ class SiteBlockService : VpnService() {
             worker = t
         } catch (e: Exception) {
             Log.e(TAG, "SiteBlockService start failed", e)
+            running.set(false); isRunning = false
+            try { tun?.close() } catch (_: Exception) { }
+            tun = null
             stopSelf()
         }
         return START_STICKY

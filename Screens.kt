@@ -559,7 +559,11 @@ class HomeScreen(private val a: MainActivity) {
                     previewText.text = if (armed)
                         L.t("Lock is set · time left ", "লক দেওয়া আছে · সময় বাকি ") + fmtDur(Store.remainingMs(a))
                     else L.t("Session in progress · ", "সেশন চলছে · ") + fmtDur(total) +
-                        if (ruleOutside) L.t(" or at ${target.name}", " অথবা ${target.name} পৌঁছালে")
+                        // either opens crossing from start side; location-only by rule
+                        if (Store.unlockMode(a) == UNLOCK_EITHER) {
+                            if (Store.sessionStartInside(a)) L.t(" or leaving ${target.name}", " অথবা ${target.name} ছাড়লে")
+                            else L.t(" or at ${target.name}", " অথবা ${target.name} পৌঁছালে")
+                        } else if (ruleOutside) L.t(" or at ${target.name}", " অথবা ${target.name} পৌঁছালে")
                         else L.t(" or leaving ${target.name}", " অথবা ${target.name} ছাড়লে")
                 } else {
                     subText.setTextAnimated(
@@ -623,8 +627,10 @@ class HomeScreen(private val a: MainActivity) {
             val mode = unlockMode()
             val dest = unlockDest()
             // Build 176: preview follows the destination place's rule
-            val destRule = if (dest == null) null else Extra.places(a).firstOrNull {
-                kotlin.math.abs(it.lat - dest.lat) < 0.001 && kotlin.math.abs(it.lng - dest.lng) < 0.001
+            val destRule = if (dest == null) null else Extra.places(a).firstOrNull { pl ->
+                val rr = FloatArray(1)
+                Location.distanceBetween(dest.lat, dest.lng, pl.lat, pl.lng, rr)
+                rr[0] <= 100f
             }?.mode ?: PLACE_MODE_OUTSIDE // plain map pin: lock while away
             previewText.text = when {
                 mode == UNLOCK_LOC && dest != null && destRule == PLACE_MODE_OUTSIDE ->
@@ -955,7 +961,7 @@ class HomeScreen(private val a: MainActivity) {
             val res = FloatArray(1)
             Location.distanceBetween(loc.latitude, loc.longitude, target.lat, target.lng, res)
             val alreadyThere = res[0] <= target.radius
-            startLocationSession(mode, target, rule, alreadyThere)
+            startLocationSession(mode, target, rule, alreadyThere, destIsPlace = near != null)
         }
     }
 
@@ -992,7 +998,7 @@ class HomeScreen(private val a: MainActivity) {
             .show()
     }
 
-    private fun startLocationSession(mode: String, dest: UnlockTarget, rule: Int, alreadyThere: Boolean) {
+    private fun startLocationSession(mode: String, dest: UnlockTarget, rule: Int, alreadyThere: Boolean, destIsPlace: Boolean = false) {
         val ms = a.selectedMin * 60_000L
         val ends = fmtClock(System.currentTimeMillis() + ms)
         val d = fmtDur(ms)
@@ -1052,8 +1058,24 @@ class HomeScreen(private val a: MainActivity) {
                 // re-check location at confirm: the dialog may have sat
                 // open while crossing the boundary
                 Extra.currentLocation(a) { loc ->
-                    if (loc == null || (loc.hasAccuracy() && loc.accuracy > 200f) || Extra.isMockFix(loc)) {
+                    if (loc == null || (loc.hasAccuracy() && loc.accuracy > 200f) || Extra.isMockFix(loc) ||
+                        System.currentTimeMillis() - loc.time > 30_000L || loc.time > System.currentTimeMillis() + 60_000L
+                    ) {
                         a.toast(L.t("Location not found — turn on GPS and try again", "অবস্থান পাওয়া যাচ্ছে না — GPS চালু করে আবার চেষ্টা করুন"))
+                        return@currentLocation
+                    }
+                    // place may have been disabled/deleted while dialog sat open
+                    val exactPlace = Extra.places(a).firstOrNull { pl ->
+                        val rr = FloatArray(1)
+                        Location.distanceBetween(dest.lat, dest.lng, pl.lat, pl.lng, rr)
+                        rr[0] <= 100f
+                    }
+                    if (destIsPlace && exactPlace == null) {
+                        a.toast(L.t("${dest.name} was deleted — pick a destination again", "${dest.name} মুছে গেছে — আবার গন্তব্য বাছুন"))
+                        return@currentLocation
+                    }
+                    if (exactPlace != null && !exactPlace.enabled) {
+                        a.toast(L.t("${exactPlace.name} is switched off — turn it on first", "${exactPlace.name} বন্ধ করা আছে — আগে চালু করুন"))
                         return@currentLocation
                     }
                     val res = FloatArray(1)
@@ -1061,7 +1083,11 @@ class HomeScreen(private val a: MainActivity) {
                     val nowThere = res[0] <= dest.radius
                     val nowLocked = mode == UNLOCK_EITHER || if (ruleOutside) !nowThere else nowThere
                     val dur = if (mode == UNLOCK_LOC) MAX_MIN * 60_000L else ms
-                    Store.startSession(a, dur, "manual", dest, mode, rule = rule, initiallyLocked = nowLocked, startInside = nowThere)
+                    val started = Store.startSession(a, dur, "manual", dest, mode, rule = rule, initiallyLocked = nowLocked, startInside = nowThere)
+                    if (!started) {
+                        a.toast(L.t("Could not start — a lock is already running", "শুরু করা যায়নি — আগেই লক চলছে"))
+                        return@currentLocation
+                    }
                     PlaceWatcher.sync(a)
                     PlaceWatcher.checkUnlockNow(a)
                     a.toast(
@@ -2399,8 +2425,9 @@ class SettingsScreen(private val a: MainActivity) {
                     FocusSound.setChoice(a, ch)
                     if (ch == FocusSound.OFF) {
                         FocusSound.stop()
-                    } else if (Store.isActive(a)) {
-                        // explicit choice: start even on silent/vibrate
+                    } else if (Store.isSessionProtecting(a)) {
+                        // explicit choice: start even on silent/vibrate;
+                        // armed waiting must stay silent
                         FocusSound.startExplicit(a)
                     }
                     refreshMarkers()
@@ -2622,7 +2649,10 @@ class SettingsScreen(private val a: MainActivity) {
                 L.t("No early stop. Locked until the timer ends.", "আগে বন্ধ করা যাবে না। সময় শেষ না হওয়া পর্যন্ত লক।"),
                 prefs.getBoolean("strict", false),
                 locked
-            ) { v -> prefs.edit().putBoolean("strict", v).apply() },
+            ) { v ->
+                prefs.edit().putBoolean("strict", v).apply()
+                if (v && Store.isActive(a)) Store.lock(a).edit().putBoolean("s_strict", true).apply()
+            },
             lp(MATCH, WRAP, t = a.dp(8))
         )
         strictCard.addView(
@@ -2631,7 +2661,10 @@ class SettingsScreen(private val a: MainActivity) {
                 L.t("Block App info and Accessibility pages while the timer runs.", "টাইমার চলাকালীন App info ও Accessibility পাতা খোলা যাবে না।"),
                 prefs.getBoolean("guard", true),
                 locked
-            ) { v -> prefs.edit().putBoolean("guard", v).apply() },
+            ) { v ->
+                prefs.edit().putBoolean("guard", v).apply()
+                if (v && Store.isActive(a)) Store.lock(a).edit().putBoolean("s_guard", true).apply()
+            },
             lp(MATCH, WRAP, t = a.dp(2))
         )
         // DNS protection (build 108): Private DNS is the Kahf Guard filter —

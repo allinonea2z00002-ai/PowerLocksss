@@ -71,10 +71,9 @@ object Routine {
 
     fun setOn(ctx: Context, on: Boolean) {
         Store.settings(ctx).edit().putBoolean(KEY_ON, on).apply()
-        // Build 175: turning routine off settles today/yesterday, so
-        // turning it back on tomorrow cannot fire yesterday's penalty
+        // Turning off settles yesterday only: today stays open, so
+        // off->on the same day does not forgive today's tasks
         if (!on) {
-            if (!settled(ctx).containsKey(Store.dayKey(0))) markSettled(ctx, Store.dayKey(0), "off")
             if (!settled(ctx).containsKey(Store.dayKey(1))) markSettled(ctx, Store.dayKey(1), "off")
         }
         // Enabling starts the record today, so the first day is covered
@@ -89,8 +88,10 @@ object Routine {
         try {
             val arr = JSONArray(Store.settings(ctx).getString(KEY_TASKS, "[]"))
             for (i in 0 until arr.length()) {
-                val o = arr.getJSONObject(i)
-                out.add(RoutineTask(o.getLong("id"), o.getString("t")))
+                try {
+                    val o = arr.getJSONObject(i)
+                    out.add(RoutineTask(o.getLong("id"), o.getString("t")))
+                } catch (_: Exception) { continue }
             }
         } catch (e: Exception) {
             Log.e(TAG, "routine tasks read failed", e)
@@ -150,10 +151,12 @@ object Routine {
             val keys = obj.keys()
             while (keys.hasNext()) {
                 val k = keys.next()
-                val arr = obj.getJSONArray(k)
-                val list = ArrayList<Long>()
-                for (i in 0 until arr.length()) list.add(arr.getLong(i))
-                out[k] = list
+                try {
+                    val arr = obj.getJSONArray(k)
+                    val list = ArrayList<Long>()
+                    for (i in 0 until arr.length()) try { list.add(arr.getLong(i)) } catch (_: Exception) { }
+                    out[k] = list
+                } catch (_: Exception) { continue }
             }
         } catch (e: Exception) {
             Log.e(TAG, "routine $key read failed", e)
@@ -222,7 +225,7 @@ object Routine {
             val keys = obj.keys()
             while (keys.hasNext()) {
                 val k = keys.next()
-                out[k] = obj.getString(k)
+                try { out[k] = obj.getString(k) } catch (_: Exception) { continue }
             }
         } catch (e: Exception) {
             Log.e(TAG, "routine settled read failed", e)
@@ -266,6 +269,20 @@ object Routine {
             snapshotToday(ctx, tasks)
             val now = System.currentTimeMillis()
             val morning = now - Store.dayStart(now, 0) <= FIRE_WINDOW_MS
+            // settle every past snapshot day (app closed for days must
+            // not lose accounting); only yesterday can still fire
+            val settledMap = settled(ctx)
+            val snapMap = readIdMap(ctx, KEY_SNAP)
+            for (day in snapMap.keys.sorted()) {
+                if (day >= Store.dayKey(0) || settledMap.containsKey(day)) continue
+                if (day == Store.dayKey(1)) continue // handled below (may fire)
+                val snapOld = snapMap[day]
+                if (snapOld.isNullOrEmpty()) markSettled(ctx, day, "off")
+                else {
+                    val doneOld = doneIds(ctx, day)
+                    markSettled(ctx, day, if (snapOld.all { it in doneOld }) "full" else "missed")
+                }
+            }
             val yday = Store.dayKey(1)
             if (settled(ctx).containsKey(yday)) return
             // No snapshot for yesterday means we cannot prove tasks existed
