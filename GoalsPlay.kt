@@ -222,13 +222,24 @@ object Routine {
     /** Toggles one task's done state for today. False when refused:
      * ticking done while a lock runs would avert tomorrow's
      * consequence lock from inside a lock (future-lock weakening).
-     * Unticking (strengthening) stays allowed. */
+     * Build 190: ticking done is also refused while real time is
+     * untrusted (no NTP anchor this boot) - reboot + offline + clock
+     * moved a day forward would otherwise save the tick under
+     * tomorrow's day key and evade the consequence; a sync is
+     * triggered so the tick can be retried once time is anchored.
+     * Unticking (strengthening) stays allowed even then: it only
+     * removes from the floor-based realDayKey list, so a wrong day
+     * can at worst un-tick an older day, never forgive one. */
     fun toggleDone(ctx: Context, id: Long): Boolean {
         val day = Store.realDayKey(ctx, 0)
         val map = readIdMap(ctx, KEY_DONE)
         val cur = map[day]?.toMutableList() ?: ArrayList()
         if (id in cur) cur.remove(id) else {
             if (frozen(ctx)) return false
+            if (!Store.realTimeTrusted(ctx)) {
+                NtpTime.sync(ctx)
+                return false
+            }
             cur.add(id)
         }
         map[day] = cur

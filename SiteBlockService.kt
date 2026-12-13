@@ -80,37 +80,72 @@ class SiteBlockService : VpnService() {
         /** Extra on [ACTION_SITE_BLOCKED]: the blocked domain. */
         const val EXTRA_BLOCKED_DOMAIN = "blocked_domain"
 
-        /** DNS-over-HTTPS provider hostnames blocked with NXDOMAIN. */
+        /** DNS-over-HTTPS provider hostnames blocked with NXDOMAIN.
+         * Suffix-matched in [isDohDomain], so e.g. "freedns.controld.com"
+         * also covers p0/p1/p2/p3.freedns.controld.com, and an entry like
+         * "dns.apple.com" blocks only that host and its subdomains, never
+         * apple.com itself. Two-label entries (dns.sb, doh.pub, dns.google)
+         * are explicit because the generic pattern requires >= 3 labels. */
         private val DOH_DOMAINS = setOf(
-            "dns.google", "dns.google.com",
+            "dns.google", "dns.google.com", "dns64.dns.google",
             "cloudflare-dns.com", "mozilla.cloudflare-dns.com",
             "security.cloudflare-dns.com", "family.cloudflare-dns.com",
             "chrome.cloudflare-dns.com", "one.one.one.one",
-            "dns.quad9.net", "dns9.quad9.net", "dns10.quad9.net",
-            "dns11.quad9.net", "dns12.quad9.net",
+            "dns.cloudflare.com", "doh.cloudflare.com",
+            "dns.quad9.net", "doh.quad9.net", "dns9.quad9.net",
+            "dns10.quad9.net", "dns11.quad9.net", "dns12.quad9.net",
+            "dns.quad9.com", "doh.quad9.com",
             "doh.opendns.com", "dns.opendns.com",
-            "dns.nextdns.io", "doh.cleanbrowsing.org",
-            "dns.adguard.com", "dns.adguard-dns.com",
+            "doh.familyshield.opendns.com", "doh.sandbox.opendns.com",
+            "dns.nextdns.io", "doh.nextdns.io",
+            "doh.cleanbrowsing.org", "dns.cleanbrowsing.org",
+            "family.cleanbrowsing.org", "adult.cleanbrowsing.org",
+            "security.cleanbrowsing.org",
+            "family-filter-dns.cleanbrowsing.org",
+            "adult-filter-dns.cleanbrowsing.org",
+            "security-filter-dns.cleanbrowsing.org",
+            "dns.adguard.com", "dns-family.adguard.com",
+            "dns-unfiltered.adguard.com", "dns.adguard-dns.com",
             "family.adguard-dns.com", "unfiltered.adguard-dns.com",
-            "doh.dns.sb", "dns.dns.sb", "doh.pub", "dns.alidns.com",
-            "doh.360.cn", "dns.360.cn", "doh.applied-privacy.net",
-            "dns.switch.ch", "doh.dnscrypt.info", "dns.dnscrypt.info",
+            "dns.sb", "doh.dns.sb", "dns.dns.sb", "doh.pub",
+            "dns.alidns.com", "doh.360.cn", "dns.360.cn",
+            "doh.applied-privacy.net", "dns.switch.ch", "doh.switch.ch",
+            "doh.dnscrypt.info", "dns.dnscrypt.info",
             "doh.ffmuc.net", "dns.ffmuc.net", "doh.libredns.gr",
             "dns.libredns.gr", "doh.tiar.app", "dns.tiar.app",
+            "doh.centrale.paris", "dns.he.net", "doh.he.net",
+            "dns.blahdns.com", "doh.blahdns.com",
+            "doh-jp.blahdns.com", "doh-de.blahdns.com",
+            "doh-sg.blahdns.com", "doh-fi.blahdns.com",
             "use-application-dns.net",
             "dns.mullvad.net", "doh.mullvad.net", "adblock.dns.mullvad.net",
+            "all.dns.mullvad.net", "base.dns.mullvad.net",
+            "extended.dns.mullvad.net", "family.dns.mullvad.net",
             "dns.aa.net.uk", "doh.aa.net.uk", "dns.njal.la", "doh.njal.la",
-            "dns.rabbitdns.org", "doh.rabbitdns.org", "dns.digitale-gesellschaft.ch",
-            "doh.digitale-gesellschaft.ch", "dns.quad9.net", "doh.quad9.net",
-            "dns.controld.com", "doh.controld.com", "dns.cira.ca", "doh.cira.ca",
+            "dns.rabbitdns.org", "doh.rabbitdns.org",
+            "dns.digitale-gesellschaft.ch", "doh.digitale-gesellschaft.ch",
+            "dns.controld.com", "doh.controld.com", "freedns.controld.com",
+            "dns.cira.ca", "doh.cira.ca",
+            "private.canadianshield.cira.ca",
+            "family.canadianshield.cira.ca",
+            "protected.canadianshield.cira.ca",
             "dns.surfshark.com", "doh.surfshark.com", "dns.nordvpn.com",
             "doh.nordvpn.com", "dns.protonvpn.net", "doh.protonvpn.net",
             "dns.windscribe.com", "doh.windscribe.com", "dns.pia.com",
-            "doh.pia.com", "dns.tunnelbear.com", "doh.tunnelbear.com",
+            "doh.pia.com", "dns.privateinternetaccess.com",
+            "doh.privateinternetaccess.com",
+            "dns.tunnelbear.com", "doh.tunnelbear.com",
             "dns.centurylink.com", "doh.centurylink.com", "dns.comodo.com",
             "doh.comodo.com", "dns.verisign.com", "doh.verisign.com",
-            "dns.yandex.net", "doh.yandex.net", "dns.safedns.com",
-            "doh.safedns.com", "dns.umbrella.com", "doh.umbrella.com"
+            "dns.yandex.net", "doh.yandex.net", "doh.dns.yandex.net",
+            "common.dot.dns.yandex.net", "safe.dot.dns.yandex.net",
+            "family.dot.dns.yandex.net",
+            "dns.yandex.ru", "doh.yandex.ru",
+            "dns.safedns.com", "doh.safedns.com",
+            "dns.umbrella.com", "doh.umbrella.com",
+            // Apple Private Relay / iCloud relay hostnames
+            "mask.icloud.com", "mask-h2.icloud.com",
+            "doh.dns.apple.com", "dns.apple.com"
         )
 
         /** Built-in adult-domain blocklist asset (one domain per line). */
@@ -640,11 +675,30 @@ class SiteBlockService : VpnService() {
         // practice, a resolver endpoint (custom DoH hostnames included).
         // Only that hostname is NXDOMAINed, during a lock, silently.
         // IP-literal DoH still cannot be stopped by DNS alone.
+        // >= 3 labels only, so a two-label name is never caught
+        // generically (known ones like dns.sb are listed explicitly).
         val labels = domain.split('.')
         if (labels.size >= 3) {
+            // Exact resolver labels in any non-TLD position, e.g.
+            // x.dns.example.com, doh.dns.yandex.net, dns-over-https.*
+            for (label in labels.dropLast(1)) {
+                if (label == "dns" || label == "doh" ||
+                    label == "dns-over-https" || label == "secure-dns" ||
+                    label == "secure-doh"
+                ) return true
+            }
+            // First-label variants: dns-*/doh-* (dns-family, doh-jp),
+            // *-dns/*-doh (family-dns, mask-doh), a -dns-/-doh- segment
+            // (my-dns-server), freedns* (freedns.controld.com) and the
+            // fused secure forms. First label only, so an unrelated
+            // second-level name containing dns/doh is not caught.
             val first = labels[0]
-            if (first == "doh" || first == "dns" || first.startsWith("doh-") ||
-                first == "dns-over-https" || labels.contains("dns-over-https")
+            if (first.startsWith("dns-") || first.startsWith("doh-") ||
+                first.startsWith("freedns") ||
+                first.endsWith("-dns") || first.endsWith("-doh") ||
+                first.contains("-dns-") || first.contains("-doh-") ||
+                first == "dnssecure" || first == "dohsecure" ||
+                first == "securedns" || first == "securedoh"
             ) return true
         }
         return false

@@ -255,8 +255,28 @@ class PowerBlockService : AccessibilityService() {
     // keyword. Only the last checked text is kept, so the same text is
     // not re-checked while the block screen is up; the key resets when
     // the screen hides, so returning to the same text re-checks and
-    // re-blocks. The typed text itself is never logged or stored.
+    // re-blocks. The typed text itself is never logged; it is held
+    // in memory only for a bounded recheck while the keyword list
+    // is still loading (build 190, see scheduleTypedKwRecheck).
     private var lastCheckedTypedKw = ""
+
+    // Build 190: bounded pending rechecks. A check skipped only because
+    // the keyword list was still loading, or because the URL check was
+    // throttled / already running, used to be dropped for good (the
+    // dedup key was already set, or no later event ever came). One
+    // pending recheck per kind is kept and re-run via the handler a
+    // bounded number of times; a newer pending replaces the older one.
+    // The typed text is held in memory only until its recheck runs or
+    // gives up, and is never logged.
+    private var pendingTypedKwKey = ""
+    private var pendingTypedKwRunnable: Runnable? = null
+    private var pendingVisibleKwPkg = ""
+    private var pendingVisibleKwRunnable: Runnable? = null
+    private var visibleKwRecheckGiveUpAt = 0L // bounds recheck cycles if the list never loads
+    private var pendingKwUrlKey = ""
+    private var pendingKwUrlRunnable: Runnable? = null
+    private var pendingUrlKey = ""
+    private var pendingUrlRunnable: Runnable? = null
 
     /** Fallback browser packages: the well-known browsers, kept so URL
      * detection still works on a device where the dynamic query below
@@ -899,10 +919,25 @@ class PowerBlockService : AccessibilityService() {
         // + Cancel/Turn off buttons). During a lock, a guarded-package
         // dialog offering to turn a service off is blocked either way.
         val turnOffWord = text.contains("turnoff") || text.contains("disable") ||
-            text.contains(normaliseName("বন্ধ করুন")) || text.contains(normaliseName("বন্ধ করো"))
+            text.contains(normaliseName("বন্ধ করুন")) || text.contains(normaliseName("বন্ধ করো")) ||
+            text.contains(normaliseName("बंद करें")) || text.contains(normaliseName("बंद करो"))
+        // Build 190: the event/root class can be a plain FrameLayout even
+        // when the window IS a dialog (a confirmation pre-opened before
+        // the lock engaged, rescanned by scanGuardNow, or a non-focused
+        // split-screen pane). When the class does not already say
+        // dialog/alert, look for dialog structure in the tree itself.
+        // Only consulted when a turn-off word is present, so normal
+        // Settings pages pay no extra walk. The search-screen exclusion
+        // above (search class, editable field) and the App info
+        // exclusion below still run first/unchanged.
+        var dialogClass = clsEarly.contains("dialog", ignoreCase = true) ||
+            clsEarly.contains("alert", ignoreCase = true)
+        if (!dialogClass && turnOffWord) {
+            dialogClass = dialogLikeClass(root) != null
+        }
         if (!text.contains("powerlock")) {
             if (!(turnOffWord && (a11yWordEarly || clsEarly.contains("accessibility", ignoreCase = true) ||
-                    clsEarly.contains("dialog", ignoreCase = true) || clsEarly.contains("alert", ignoreCase = true)))) return
+                    dialogClass))) return
         }
         // App info page, not the Accessibility page: it carries its own
         // dangerous-action words and must stay open when the guard is off.
@@ -912,8 +947,6 @@ class PowerBlockService : AccessibilityService() {
         val a11yWord = a11yWordEarly
         val cls = e.className?.toString() ?: ""
         val a11yClass = cls.contains("accessibility", ignoreCase = true)
-        val dialogClass = cls.contains("dialog", ignoreCase = true) ||
-            cls.contains("alert", ignoreCase = true)
         if (!a11yWord && !a11yClass && !hasSwitchNode(root) &&
             !(turnOffWord && (dialogClass || text.contains("powerlock")))) return
         if (now - lastA11yAction < 100) return
@@ -954,6 +987,73 @@ class PowerBlockService : AccessibilityService() {
             }
         }
         return false
+    }
+
+    /**
+     * Build 190: a synthetic dialog class when [root]'s tree is a
+     * dialog, else null. AccessibilityWindowInfo carries no class and
+     * a dialog window's root is often a plain FrameLayout, so the
+     * rescan in scanGuardNow lost the dialog signal and a pre-opened
+     * generic "Turn off this service?" confirmation could escape.
+     * Two signals, either is enough: a descendant node whose class
+     * names a dialog (AlertDialog and friends), or a tight
+     * confirmation structure — a small tree (at most 80 nodes, at most
+     * 10 text nodes) with 2-3 clickable text Buttons and no Switch,
+     * editable field, or scrolling list. A full Settings page is far
+     * bigger and carries switches/lists, so it never matches the
+     * structure signal. Bounded walk, nodes recycled as it goes.
+     */
+    private fun dialogLikeClass(root: AccessibilityNodeInfo): String? {
+        val stack = ArrayDeque<AccessibilityNodeInfo>()
+        stack.add(root)
+        var used = 0
+        var buttons = 0
+        var textNodes = 0
+        var hasSwitch = false
+        var hasEditable = false
+        var hasList = false
+        try {
+            while (stack.isNotEmpty() && used < 300) {
+                val n = stack.removeFirst()
+                used++
+                try {
+                    val cls = n.className?.toString() ?: ""
+                    if (cls.contains("dialog", ignoreCase = true) ||
+                        cls.contains("alertdialog", ignoreCase = true)
+                    ) return "android.app.AlertDialog"
+                    if (cls.contains("Switch")) hasSwitch = true
+                    if (n.isEditable) hasEditable = true
+                    if (cls.contains("RecyclerView") || cls.contains("ListView") ||
+                        cls.contains("ScrollView")
+                    ) hasList = true
+                    val nodeText = n.text?.toString()?.trim() ?: ""
+                    if (nodeText.isNotEmpty()) textNodes++
+                    if (cls.endsWith("Button") && !cls.contains("ImageButton") &&
+                        n.isClickable && nodeText.isNotEmpty()
+                    ) buttons++
+                    for (i in 0 until n.childCount) {
+                        try { n.getChild(i)?.let { stack.add(it) } } catch (_: Exception) { }
+                    }
+                } catch (_: Exception) {
+                } finally {
+                    if (n !== root) {
+                        try { n.recycle() } catch (_: Exception) { }
+                    }
+                }
+            }
+        } catch (_: Exception) {
+        } finally {
+            while (stack.isNotEmpty()) {
+                val x = stack.removeFirst()
+                if (x !== root) {
+                    try { x.recycle() } catch (_: Exception) { }
+                }
+            }
+        }
+        if (used <= 80 && buttons in 2..3 && textNodes <= 10 &&
+            !hasSwitch && !hasEditable && !hasList
+        ) return "android.app.AlertDialog"
+        return null
     }
 
     /** True when a Switch in the tree sits in a row that names PowerLock
@@ -1533,11 +1633,17 @@ class PowerBlockService : AccessibilityService() {
      * excluded — "uninstall" contains "install", so they were blocked as
      * installs even for apps outside the uninstall-protection list.
      */
-    private fun onInstallGuard(e: AccessibilityEvent) {
+    private fun onInstallGuard(e: AccessibilityEvent, rootOverride: AccessibilityNodeInfo? = null) {
         if (!installGuardOn) return
         if (!protecting()) return
         val pkg = e.packageName?.toString() ?: return
         if (pkg == packageName) return
+        // Play Store installs are always allowed (build 190: explicit,
+        // before any session/structure logic can mistake a Store screen
+        // for an installer confirmation). The Google package installer
+        // (com.google.android.packageinstaller) is NOT the Play Store
+        // and stays guarded below.
+        if (pkg == "com.android.vending") return
         // Not only the system installer: Aurora/F-Droid-style stores
         // stage their own sessions and show their own screens. Any
         // package may trigger, but the session relevance check below
@@ -1547,7 +1653,12 @@ class PowerBlockService : AccessibilityService() {
             type != AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED
         ) return
         val now = SystemClock.uptimeMillis()
-        val installerPkg = pkg.contains("packageinstaller")
+        // System installer under its vendor names: com.android /
+        // com.google.android / com.vivo .packageinstaller, and other
+        // "*.installer" packages. A plain app that merely has
+        // "installer" in its name still has to show a confirmation
+        // structure (or install words) before anything blocks.
+        val installerPkg = pkg.contains("packageinstaller") || pkg.contains(".installer")
         if (type == AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED &&
             now - lastInstallScan < if (installerPkg) 10 else 500) return
         lastInstallScan = now
@@ -1557,7 +1668,7 @@ class PowerBlockService : AccessibilityService() {
         val ownSession = sessions.filter { it.installerPackageName == pkg }
         if (!installerPkg && ownSession.isEmpty() &&
             type != AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED) return
-        val root = rootInActiveWindow ?: return
+        val root = rootOverride ?: rootInActiveWindow ?: return
         val sb = StringBuilder()
         collectVisibleText(root, sb)
         if (sb.isEmpty()) return
@@ -1572,17 +1683,47 @@ class PowerBlockService : AccessibilityService() {
         // Language-independent signal: an install/update stages a
         // PackageInstaller session whose label is on screen, whatever
         // the phone language. A pure uninstall dialog stages none.
-        // No words AND no labelled session = uninstall/other screen:
-        // leave it to the uninstall guard. Either signal present:
-        // decide by package below, language never matters.
         val labelled = sessions.filter {
             val l = it.appLabel?.toString()
             !l.isNullOrEmpty() && pageText.contains(normaliseName(l))
         }
-        val relevant = installerPkg || ownSession.isNotEmpty() ||
-            (labelled.isNotEmpty() && (isInstallWord || isUpdateWord))
+        // Build 190: a sideload confirmation in another language (e.g.
+        // Hindi) has NO session yet — the session is only staged after
+        // the Install tap commits — and its words match nothing, so it
+        // used to slip through and the tap installed the app. Detect
+        // the confirmation by STRUCTURE instead: installer package,
+        // app icon + label, 2-4 clickable text buttons low on screen,
+        // no editable field (see installerConfirmationLike). Such a
+        // screen with no positively identified target fails closed
+        // below; a known update is still allowed, but only when the
+        // target is positively identified by a labelled session —
+        // never by the on-screen label alone, which a new app can
+        // spoof by copying an installed app's name. Trade-off: a
+        // sideload update confirmation with no session yet, in a
+        // language whose words do not match, is blocked too.
+        // Only walk for the structure when words/a labelled session do
+        // not already decide relevance (installer content events fire
+        // every 10 ms; the walk is not free).
+        val needStructure = !isInstallWord && !isUpdateWord &&
+            (installerPkg || ownSession.isNotEmpty()) &&
+            (labelled.isEmpty() || !installerPkg)
+        val confirmationLike = needStructure && installerConfirmationLike(root)
+        // Relevance: an installer screen counts when it carries install
+        // words, a labelled session, or the confirmation structure. A
+        // session this package staged counts only with words or the
+        // structure — a stale own session must not make every screen
+        // of a store app relevant (browsing would block as a new app).
+        // A labelled session in an ordinary app counts only with words
+        // or structure, so merely mentioning an app's name in a chat
+        // never blocks.
+        val relevant = if (installerPkg) {
+            isInstallWord || isUpdateWord || labelled.isNotEmpty() || confirmationLike
+        } else {
+            (ownSession.isNotEmpty() || labelled.isNotEmpty()) &&
+                (isInstallWord || isUpdateWord || confirmationLike)
+        }
         if (!relevant) return
-        if (!isInstallWord && !isUpdateWord && sessions.isEmpty()) return
+        if (!isInstallWord && !isUpdateWord && labelled.isEmpty() && !confirmationLike) return
         // Pure uninstall dialog (any language signal absent, or the
         // uninstall word with no install/update word): leave it to the
         // uninstall guard unless the labelled target is PowerLock or a
@@ -1624,16 +1765,6 @@ class PowerBlockService : AccessibilityService() {
         blockInstall(pkg, if (isUpdateWord) "Update" else "New app")
     }
 
-    /**
-     * Package being installed/updated, from the install sessions the
-     * system installer staged (SessionInfo.appPackageName - the real
-     * package, whatever label the APK carries). Returns our own package
-     * if any matching session targets it (that wins over every other
-     * signal), else the single identified package, else null when the
-     * target cannot be positively identified. Sessions from other
-     * installers are ignored; when several match, the one whose label
-     * is on screen wins.
-     */
     /** All staged install sessions, whoever staged them (system
      * installer, Aurora, F-Droid, ...). QUERY_ALL_PACKAGES makes other
      * packages' sessions visible. */
@@ -1656,11 +1787,18 @@ class PowerBlockService : AccessibilityService() {
     /**
      * Package being installed/updated, from staged sessions
      * (SessionInfo.appPackageName - the real package, whatever label
-     * or language). Owner does not matter: a store-staged session
-     * counts exactly like a system-installer one. Label-on-screen
-     * wins; then sessions staged by the foreground package; then our
-     * own package; then a single session. Ambiguous = null (fail
-     * closed in the caller).
+     * or language). A session counts only when it is tied to THIS
+     * screen: its label is on screen ([labelled]), or it was staged
+     * by the foreground package itself (freshly staged by this
+     * installer/store). Build 190 removed the generic fallbacks — a
+     * single session from some other installer, or any session
+     * targeting PowerLock, used to identify the target even when the
+     * screen showed a different app, so a stale session could
+     * whitelist a brand-new app as a known update. When a labelled
+     * target is on screen but ambiguous, own/stale sessions are not
+     * consulted at all. Ambiguous or unidentified = null (fail
+     * closed in the caller). [pageText] is kept for signature
+     * stability; the labelled list already encodes label-on-screen.
      */
     private fun installerTargetPackage(
         foregroundPkg: String,
@@ -1674,10 +1812,74 @@ class PowerBlockService : AccessibilityService() {
         val own = sessions.filter { it.installerPackageName == foregroundPkg }
         if (own.any { it.appPackageName == packageName }) return packageName
         if (own.size == 1) return own[0].appPackageName
-        if (own.isNotEmpty()) return null
-        if (sessions.any { it.appPackageName == packageName }) return packageName
-        if (sessions.size == 1) return sessions[0].appPackageName
         return null
+    }
+
+    /**
+     * Build 190: language-independent installer confirmation shape —
+     * an app icon, a label, 2-4 clickable text buttons low on the
+     * screen (Cancel / Install, Cancel / Update), and no editable
+     * field, in a tree of at most 150 nodes with at most 14 text
+     * nodes. This is what a sideload confirmation looks like before
+     * any session exists, in any language. A store browsing/detail
+     * page is far larger with far more text; a search screen has an
+     * editable field. An uninstall confirmation has the same shape —
+     * when its words match, the caller still leaves it to the
+     * uninstall guard; when they do not (another language), it fails
+     * closed like an unknown install, which is the safe side.
+     * Bounded walk, nodes recycled as it goes.
+     */
+    private fun installerConfirmationLike(root: AccessibilityNodeInfo): Boolean {
+        val screenH = try { resources.displayMetrics.heightPixels } catch (_: Exception) { 0 }
+        val stack = ArrayDeque<AccessibilityNodeInfo>()
+        stack.add(root)
+        var used = 0
+        var buttons = 0
+        var lowButtons = 0
+        var textNodes = 0
+        var images = 0
+        var hasEditable = false
+        try {
+            while (stack.isNotEmpty() && used < 400) {
+                val n = stack.removeFirst()
+                used++
+                try {
+                    val cls = n.className?.toString() ?: ""
+                    if (n.isEditable) hasEditable = true
+                    if (cls.contains("ImageView")) images++
+                    val nodeText = n.text?.toString()?.trim() ?: ""
+                    if (nodeText.isNotEmpty()) textNodes++
+                    if (cls.endsWith("Button") && !cls.contains("ImageButton") &&
+                        n.isClickable && nodeText.isNotEmpty()
+                    ) {
+                        buttons++
+                        val r = Rect()
+                        try { n.getBoundsInScreen(r) } catch (_: Exception) { }
+                        val low = screenH <= 0 || (r.top == 0 && r.bottom == 0) ||
+                            r.top >= screenH * 2 / 5
+                        if (low) lowButtons++
+                    }
+                    for (i in 0 until n.childCount) {
+                        try { n.getChild(i)?.let { stack.add(it) } } catch (_: Exception) { }
+                    }
+                } catch (_: Exception) {
+                } finally {
+                    if (n !== root) {
+                        try { n.recycle() } catch (_: Exception) { }
+                    }
+                }
+            }
+        } catch (_: Exception) {
+        } finally {
+            while (stack.isNotEmpty()) {
+                val x = stack.removeFirst()
+                if (x !== root) {
+                    try { x.recycle() } catch (_: Exception) { }
+                }
+            }
+        }
+        return !hasEditable && used <= 150 && images >= 1 &&
+            buttons in 2..4 && lowButtons >= 2 && textNodes in 1..14
     }
 
     private fun blockInstall(pkg: String, detail: String) {
@@ -2303,23 +2505,68 @@ class PowerBlockService : AccessibilityService() {
         try {
             if (!protecting()) return
             // Every window, not just the focused one: in split-screen
-            // the Settings pane may not be the active window.
-            val roots = ArrayList<AccessibilityNodeInfo>()
+            // the Settings pane may not be the active window, and a
+            // confirmation dialog pre-opened before the lock engaged
+            // sits in its own window. rootInActiveWindow is added too
+            // (it can exist when the windows list is momentarily
+            // empty), deduped against the windows list by window id
+            // (falling back to package/class/bounds) so no window is
+            // scanned twice and none is missed.
+            val candidates = ArrayList<AccessibilityNodeInfo>()
             try {
                 for (w in windows ?: emptyList()) {
-                    try { w.root?.let { roots.add(it) } } catch (_: Exception) { }
+                    try { w.root?.let { candidates.add(it) } } catch (_: Exception) { }
                 }
             } catch (_: Exception) { }
-            if (roots.isEmpty()) rootInActiveWindow?.let { roots.add(it) }
-            for (root in roots) {
+            try { rootInActiveWindow?.let { candidates.add(it) } } catch (_: Exception) { }
+            val seenWindows = HashSet<String>()
+            val roots = ArrayList<Pair<AccessibilityNodeInfo, String>>()
+            for (root in candidates) {
+                val pkg = root.packageName?.toString()
+                if (pkg == null || !isGuarded(pkg)) {
+                    try { root.recycle() } catch (_: Exception) { }
+                    continue
+                }
+                val bounds = Rect()
+                try { root.getBoundsInScreen(bounds) } catch (_: Exception) { }
+                val windowKey = if (root.windowId >= 0) {
+                    "w${root.windowId}"
+                } else {
+                    "$pkg|${root.className}|${bounds.flattenToString()}"
+                }
+                if (!seenWindows.add(windowKey)) {
+                    try { root.recycle() } catch (_: Exception) { }
+                    continue
+                }
+                // Build 190: preserve the dialog signal. The root class
+                // of a dialog window is often a plain FrameLayout, so
+                // append a synthetic dialog class when the tree is a
+                // dialog. Appended, never replacing: a search activity
+                // class stays visible, so the search-screen exclusion
+                // in both guards still applies.
+                val rootCls = root.className?.toString() ?: ""
+                val dialogCls = dialogLikeClass(root)
+                val syntheticCls = if (dialogCls != null) "$rootCls $dialogCls" else rootCls
+                roots.add(Pair(root, syntheticCls))
+            }
+            // Dialog windows first: a pre-opened confirmation is the
+            // dangerous one, and acting on the page behind it first
+            // could stale its root before it is scanned.
+            roots.sortWith(compareByDescending { it.second.contains("dialog", ignoreCase = true) })
+            for ((root, syntheticCls) in roots) {
                 try {
                     val pkg = root.packageName?.toString() ?: continue
-                    if (!isGuarded(pkg)) continue
                     val e = AccessibilityEvent.obtain(AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED)
                     e.packageName = pkg
-                    e.className = root.className
+                    e.className = syntheticCls
                     onAccessibilityGuard(e, root)
                     if (guardOn) onGuarded(e, root)
+                    // An installer confirmation pre-opened before the
+                    // lock engaged fires no event either: rescan it
+                    // with the install guard as well (build 190).
+                    if (pkg.contains("packageinstaller") || pkg.contains(".installer")) {
+                        onInstallGuard(e, root)
+                    }
                     e.recycle()
                 } finally {
                     try { root.recycle() } catch (_: Exception) { }
@@ -2444,12 +2691,11 @@ class PowerBlockService : AccessibilityService() {
      * so returning to the same page re-checks and re-blocks. On a match
      * the shared onSiteBlocked path covers the screen, titled with the keyword.
      */
-    private fun maybeCheckKeywords(pkg: String, rawText: String) {
+    private fun maybeCheckKeywords(pkg: String, rawText: String, attempt: Int = 0) {
         val text = rawText.trim()
         if (text.isEmpty()) return
         val key = "$pkg|${text.lowercase()}"
         if (key == lastCheckedKwUrl) return
-        lastCheckedKwUrl = key
         val kw = try {
             KeywordBlock.findMatch(applicationContext, text, Extra.siteKeywords(applicationContext))
         } catch (ex: Exception) {
@@ -2457,18 +2703,43 @@ class PowerBlockService : AccessibilityService() {
             null
         }
         if (kw != null) {
+            lastCheckedKwUrl = key
             if (protecting()) onSiteBlocked(L.t("Keyword: $kw", "কিওয়ার্ড: $kw"), pkg, reason = "kw_url", detail = kw)
             return
         }
         // Fail closed: built-in keyword list not loaded/usable yet -
         // a URL must not slip through on the custom list alone.
+        // Build 190: the dedup key is NOT set while not ready (it used
+        // to be, so this URL was never re-checked once the list
+        // loaded), and a bounded recheck is scheduled instead.
         if (!KeywordBlock.ready()) {
             KeywordBlock.preload(applicationContext)
             if (protecting()) onSiteBlocked(
                 L.t("Keyword list loading", "কিওয়ার্ড তালিকা লোড হচ্ছে"), pkg,
                 reason = "kw_not_ready", detail = "keyword list not ready"
             )
+            scheduleKwUrlRecheck(pkg, text, key, attempt)
+            return
         }
+        lastCheckedKwUrl = key
+    }
+
+    /** Bounded recheck of a URL keyword check skipped while the
+     *  keyword list was loading: at most 20 tries, 700 ms apart, one
+     *  pending at a time. Gives up silently after that — the dedup
+     *  key stays unset, so the next address-bar event re-checks. */
+    private fun scheduleKwUrlRecheck(pkg: String, text: String, key: String, attempt: Int) {
+        if (attempt >= 20) return
+        if (pendingKwUrlKey == key && pendingKwUrlRunnable != null) return
+        pendingKwUrlRunnable?.let { handler.removeCallbacks(it) }
+        pendingKwUrlKey = key
+        val runnable = Runnable {
+            pendingKwUrlRunnable = null
+            pendingKwUrlKey = ""
+            if (protecting() && siteKwOn) maybeCheckKeywords(pkg, text, attempt + 1)
+        }
+        pendingKwUrlRunnable = runnable
+        handler.postDelayed(runnable, 700)
     }
 
     /**
@@ -2481,9 +2752,11 @@ class PowerBlockService : AccessibilityService() {
      * the same host with a new path must re-check, because the substring
      * match depends on the whole text — and the dedup resets when the
      * block screen hides, so returning to the same page re-checks.
-     * At most one check per 2 s, and only one running at a time — the next URL change retries anything skipped.
+     * At most one check per 2 s, and only one running at a time — a
+     * skipped check is retried by a bounded recheck (build 190), not
+     * dropped until the next URL change.
      */
-    private fun maybeCheckUrl(pkg: String, rawText: String) {
+    private fun maybeCheckUrl(pkg: String, rawText: String, attempt: Int = 0) {
         // keyword block first: it needs the full text, not just the host,
         // and it is independent of the URL-detection switch
         if (siteKwOn) maybeCheckKeywords(pkg, rawText)
@@ -2493,10 +2766,19 @@ class PowerBlockService : AccessibilityService() {
         val key = "$pkg|$normalized"
         if (key == lastCheckedUrl) return
         val now = SystemClock.uptimeMillis()
-        if (now - lastUrlCheckAt < 2000) return
-        // do not mark the URL checked until a check actually starts: if a
-        // check is already running, the next event must retry this URL
-        if (urlCheckRunning) return
+        // Build 190: a check skipped by the 2 s throttle or by a check
+        // already running used to be dropped — a cached blocked page
+        // could stay open if no later URL event ever came. Schedule a
+        // bounded recheck of this same URL instead of dropping it.
+        // The dedup key stays unset until a check actually starts.
+        if (now - lastUrlCheckAt < 2000) {
+            scheduleUrlRecheck(pkg, rawText, key, attempt, 2000 - (now - lastUrlCheckAt) + 50)
+            return
+        }
+        if (urlCheckRunning) {
+            scheduleUrlRecheck(pkg, rawText, key, attempt, 700)
+            return
+        }
         lastUrlCheckAt = now
         lastCheckedUrl = key
         urlCheckRunning = true
@@ -2533,6 +2815,30 @@ class PowerBlockService : AccessibilityService() {
         t.start()
     }
 
+    /** Bounded recheck of a URL check skipped by the throttle or by a
+     *  check already running: at most 10 tries, one pending at a time
+     *  (a newer URL replaces the older pending one). Dropped if the
+     *  lock ended, URL detection turned off, or the user has moved to
+     *  a different non-browser app meanwhile — covering that app for a
+     *  page it is not showing would be wrong, and returning to the
+     *  browser re-checks via its window event. */
+    private fun scheduleUrlRecheck(pkg: String, rawText: String, key: String, attempt: Int, delayMs: Long) {
+        if (attempt >= 10) return
+        if (pendingUrlKey == key && pendingUrlRunnable != null) return
+        pendingUrlRunnable?.let { handler.removeCallbacks(it) }
+        pendingUrlKey = key
+        val runnable = Runnable {
+            pendingUrlRunnable = null
+            pendingUrlKey = ""
+            val fg = lastForegroundPkg
+            if (protecting() && siteUrlOn && (fg == null || fg == pkg || isBrowser(fg))) {
+                maybeCheckUrl(pkg, rawText, attempt + 1)
+            }
+        }
+        pendingUrlRunnable = runnable
+        handler.postDelayed(runnable, delayMs.coerceIn(100, 3000))
+    }
+
     /**
      * Is this node a text field the keyword block may read? ANY editable
      * text field — the user asked for keywords to block wherever they are
@@ -2562,7 +2868,8 @@ class PowerBlockService : AccessibilityService() {
      * contains a keyword. Any editable field is read (see
      * [isKeywordFieldNode]) — password fields never are, and the address
      * bar is skipped (onBrowserTextChanged already handles it). The typed
-     * text itself is never logged or stored; only the matched keyword
+     * text itself is never logged (held in memory only for a bounded
+     * recheck while the keyword list loads); only the matched keyword
      * (the user's own word) is used, as the overlay title.
      */
     private fun onTypedTextChanged(e: AccessibilityEvent) {
@@ -2659,19 +2966,58 @@ class PowerBlockService : AccessibilityService() {
      * checked once while the block screen is up (typing the same text
      * again does not re-fire); the dedup resets when the screen hides, so
      * returning to the same text re-checks and re-blocks. */
-    private fun maybeCheckTypedKeywords(pkg: String, rawText: String) {
+    private fun maybeCheckTypedKeywords(pkg: String, rawText: String, attempt: Int = 0) {
         val text = rawText.trim()
         if (text.isEmpty()) return
         val key = "$pkg|${text.lowercase()}"
         if (key == lastCheckedTypedKw) return
-        lastCheckedTypedKw = key
         val kw = try {
             KeywordBlock.findMatch(applicationContext, text, Extra.siteKeywords(applicationContext))
         } catch (ex: Exception) {
             Log.e(TAG, "typed keyword match failed", ex)
             return
-        } ?: return
-        if (protecting()) onSiteBlocked(L.t("Keyword: $kw", "কিওয়ার্ড: $kw"), pkg, allowAnyApp = true, reason = "kw_typed", detail = kw)
+        }
+        if (kw != null) {
+            lastCheckedTypedKw = key
+            if (protecting()) onSiteBlocked(L.t("Keyword: $kw", "কিওয়ার্ড: $kw"), pkg, allowAnyApp = true, reason = "kw_typed", detail = kw)
+            return
+        }
+        // Build 190: no match on the custom list alone proves nothing
+        // while the built-in list is still loading. The dedup key used
+        // to be set before this check, so the same text was never
+        // re-checked once the list loaded. Now: preload, leave the
+        // dedup unset, and schedule a bounded recheck of this text.
+        if (!KeywordBlock.ready()) {
+            KeywordBlock.preload(applicationContext)
+            scheduleTypedKwRecheck(pkg, text, key, attempt)
+            return
+        }
+        lastCheckedTypedKw = key
+    }
+
+    /** Bounded recheck of typed text checked while the keyword list
+     *  was loading: at most 20 tries, 700 ms apart, one pending at a
+     *  time (newer typed text replaces the older pending one). The
+     *  text is held in memory only until the recheck runs or gives
+     *  up, and is never logged. Dropped if the lock ended, keyword
+     *  block turned off, or the user left the app — returning to it
+     *  re-scans its text fields. */
+    private fun scheduleTypedKwRecheck(pkg: String, text: String, key: String, attempt: Int) {
+        if (attempt >= 20) return
+        if (pendingTypedKwKey == key && pendingTypedKwRunnable != null) return
+        pendingTypedKwRunnable?.let { handler.removeCallbacks(it) }
+        pendingTypedKwKey = key
+        val keptText = if (text.length > 10000) text.substring(0, 10000) else text
+        val runnable = Runnable {
+            pendingTypedKwRunnable = null
+            pendingTypedKwKey = ""
+            val fg = lastForegroundPkg
+            if (protecting() && siteKwOn && (fg == null || fg == pkg)) {
+                maybeCheckTypedKeywords(pkg, keptText, attempt + 1)
+            }
+        }
+        pendingTypedKwRunnable = runnable
+        handler.postDelayed(runnable, 700)
     }
 
     /**
@@ -2686,16 +3032,23 @@ class PowerBlockService : AccessibilityService() {
      * fields are never read, and the scan never runs while the block
      * screen is already up (its own title holds the keyword).
      */
-    private fun scanVisibleTextForKeywords(pkg: String) {
-        val now = SystemClock.uptimeMillis()
-        if (now - lastVisibleTextScan < 2000) return
-        lastVisibleTextScan = now
+    private fun scanVisibleTextForKeywords(pkg: String, attempt: Int = 0) {
+        // Build 190: do not consume the 2 s throttle while the block
+        // screen is already up — the scan after it hides must not be
+        // throttled away.
         if (isBlockOverlayAttached()) return
+        val now = SystemClock.uptimeMillis()
+        if (attempt == 0 && now - lastVisibleTextScan < 2000) return
+        lastVisibleTextScan = now
         try {
             val root = rootInActiveWindow ?: return
             try {
                 val rootPkg = root.packageName?.toString() ?: return
                 if (rootPkg == packageName) return
+                // Only scan the window the event/recheck is about: in
+                // split-screen the active root can be the other pane,
+                // and its text must not be attributed to this package.
+                if (rootPkg != pkg) return
                 val sb = StringBuilder()
                 collectVisibleText(root, sb)
                 if (sb.isEmpty()) return
@@ -2704,14 +3057,56 @@ class PowerBlockService : AccessibilityService() {
                 } catch (ex: Exception) {
                     Log.e(TAG, "visible text keyword match failed", ex)
                     return
-                } ?: return
-                if (protecting()) onSiteBlocked(L.t("Keyword: $kw", "কিওয়ার্ড: $kw"), pkg, allowAnyApp = true, reason = "kw_visible", detail = kw)
+                }
+                if (kw != null) {
+                    if (protecting()) onSiteBlocked(L.t("Keyword: $kw", "কিওয়ার্ড: $kw"), pkg, allowAnyApp = true, reason = "kw_visible", detail = kw)
+                    return
+                }
+                // Build 190: no match while the built-in list is still
+                // loading proves nothing, and the throttle timestamp
+                // set above would suppress the next scan too. Preload,
+                // clear the throttle, and schedule a bounded recheck
+                // of the visible text instead of dropping it.
+                if (!KeywordBlock.ready()) {
+                    KeywordBlock.preload(applicationContext)
+                    // If a recheck cycle already gave up recently (the
+                    // list is not loading at all), do not start another
+                    // cycle on every content event: keep the throttle
+                    // timestamp and wait for a later scan instead.
+                    if (attempt == 0 && visibleKwRecheckGiveUpAt > 0 &&
+                        SystemClock.uptimeMillis() - visibleKwRecheckGiveUpAt < 30000
+                    ) return
+                    lastVisibleTextScan = 0
+                    scheduleVisibleKwRecheck(pkg, attempt)
+                }
             } finally {
                 try { root.recycle() } catch (_: Exception) { }
             }
         } catch (ex: Exception) {
             Log.e(TAG, "visible text keyword scan failed", ex)
         }
+    }
+
+    /** Bounded recheck of the visible-text keyword scan skipped while
+     *  the keyword list was loading: at most 20 tries, 700 ms apart,
+     *  one pending at a time. The recheck re-reads the then-current
+     *  window (no screen text is stored) and drops if the lock ended
+     *  or keyword block turned off. */
+    private fun scheduleVisibleKwRecheck(pkg: String, attempt: Int) {
+        if (attempt >= 20) {
+            visibleKwRecheckGiveUpAt = SystemClock.uptimeMillis()
+            return
+        }
+        if (pendingVisibleKwPkg == pkg && pendingVisibleKwRunnable != null) return
+        pendingVisibleKwRunnable?.let { handler.removeCallbacks(it) }
+        pendingVisibleKwPkg = pkg
+        val runnable = Runnable {
+            pendingVisibleKwRunnable = null
+            pendingVisibleKwPkg = ""
+            if (protecting() && siteKwOn) scanVisibleTextForKeywords(pkg, attempt + 1)
+        }
+        pendingVisibleKwRunnable = runnable
+        handler.postDelayed(runnable, 700)
     }
 
     private fun collectVisibleText(root: AccessibilityNodeInfo, sb: StringBuilder) {
@@ -3387,6 +3782,7 @@ class PowerBlockService : AccessibilityService() {
 
     private fun isGuarded(p: String): Boolean =
         p.contains("settings") || p.contains("packageinstaller") ||
+                p.contains(".installer") ||
                 p.contains("securitycenter") || p.contains("permissioncontroller")
 
     // ---------- blocking ----------

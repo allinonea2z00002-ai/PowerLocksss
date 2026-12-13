@@ -422,14 +422,20 @@ object NtpTime {
                     val elapsedNow = SystemClock.elapsedRealtime()
                     val wallNow = System.currentTimeMillis()
                     val realNow = res.first + (elapsedNow - res.second)
+                    // Build 190: real_floor never moves backwards, and a
+                    // session started on untrusted time is repaired
+                    // against this first trusted instant BEFORE the
+                    // done callbacks run (they may finalize/display it).
+                    val floor = maxOf(Store.lock(ctx).getLong("real_floor", 0), realNow)
                     Store.lock(ctx).edit()
                         .putLong("ntp_offset", realNow - wallNow)
                         .putLong("ntp_elapsed", elapsedNow)
                         .putInt("ntp_boot", Store.currentBootCount(ctx))
                         .putLong("ntp_at", wallNow)
-                        .putLong("real_floor", realNow)
+                        .putLong("real_floor", floor)
                         .putString("ntp_last_host", res.third)
                         .apply()
+                    Store.repairSessionAfterSync(ctx, realNow)
                 }
             } catch (_: Exception) {
             } finally {
@@ -667,6 +673,70 @@ object Store {
         // fresh offset already? nothing to wait for
         if (ntpOffset(ctx) != null) return false
         return true
+    }
+
+    /**
+     * Build 190: first trusted sync after a session was started on
+     * untrusted time (start_untrusted, recorded in startSession).
+     * Such a start was max(wall, real_floor): with the clock set back
+     * days and a stale floor, start/end lie in the past relative to
+     * true time, so without repair this sync would jump realNow past
+     * end and the lock would finish instantly (or run short by the
+     * clock error). Repair, fail-closed:
+     * - Same boot as the start: the elapsed anchors are exact, so
+     *   only the wall start/end are re-anchored to true time,
+     *   preserving the elapsed remaining to the millisecond. An
+     *   already-elapsed session is left for finalize to end.
+     * - Rebooted since the start: time actually served is unknowable
+     *   (the clock error at start is unknown), so the full duration
+     *   restarts from this sync: start/end and the elapsed anchors
+     *   are reset to now on this boot. A legit offline lock is
+     *   extended by this, never shortened - the safe direction.
+     * Location/either sessions are repaired the same way (their
+     * duration is the 15-day cap). Raw prefs only - never isActive/
+     * finalize here, which would judge the session by the unrepaired
+     * end. Synchronized on Store like start/finalize; the sync
+     * thread holds no NtpTime lock while calling this, and
+     * startSession's own sync call is non-blocking, so no inversion.
+     */
+    @Synchronized
+    fun repairSessionAfterSync(ctx: Context, realNow: Long) {
+        val p = lock(ctx)
+        if (!p.getBoolean("active", false)) return
+        if (!p.getBoolean("start_untrusted", false)) return
+        val total = p.getLong("total", 0)
+        if (total <= 0) {
+            p.edit().putBoolean("start_untrusted", false).apply()
+            return
+        }
+        val elapsedNow = SystemClock.elapsedRealtime()
+        val endElapsed = p.getLong("endElapsed", 0)
+        if (!rebootedSinceStart(ctx) && endElapsed > 0) {
+            // Cap at total: if a reboot went undetected (no boot
+            // count), a stale endElapsed must not extend past it.
+            val remaining = (endElapsed - elapsedNow).coerceAtMost(total)
+            val e = p.edit().putBoolean("start_untrusted", false)
+            if (remaining > 0) {
+                e.putLong("end", realNow + remaining)
+                    .putLong("start", realNow + remaining - total)
+            }
+            e.apply()
+            return
+        }
+        val e = p.edit()
+            .putBoolean("start_untrusted", false)
+            .putLong("start", realNow)
+            .putLong("end", realNow + total)
+            .putLong("startElapsed", elapsedNow)
+            .putLong("endElapsed", elapsedNow + total)
+            .putInt("boot_count", currentBootCount(ctx))
+        // lockedTotalMs counts from u_locked_since on the WALL clock:
+        // re-base it to the current wall time so a corrected clock
+        // cannot inflate the locked total. Armed (not locked) keeps 0.
+        if (p.getBoolean("u_locked", true) && p.getLong("u_locked_since", 0) > 0) {
+            e.putLong("u_locked_since", System.currentTimeMillis())
+        }
+        e.apply()
     }
 
     /** Real remaining time of the running session in ms — from the elapsed
@@ -922,6 +992,14 @@ object Store {
             .putBoolean("s_strict", st.getBoolean("strict", false))
             .putBoolean("s_guard", st.getBoolean("guard", true))
             .putBoolean("active", true)
+            // Build 190: remember whether start/end rest on untrusted
+            // time (no NTP anchor this boot; NTP off = user's chosen
+            // clock, trusted). The first trusted sync then repairs
+            // the session (repairSessionAfterSync) instead of letting
+            // a clock set back before the lock end it early. Overwritten
+            // by every start; repair only acts while active.
+            .putBoolean("start_untrusted", !realTimeTrusted(ctx))
+            .putLong("start_wall", System.currentTimeMillis())
             .putLong("start", now)
             .putLong("end", now + durationMs)
             .putLong("startElapsed", SystemClock.elapsedRealtime())
