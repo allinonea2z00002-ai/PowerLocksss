@@ -265,18 +265,26 @@ object Routine {
             val tasks = list(ctx)
             snapshotToday(ctx, tasks)
             val now = System.currentTimeMillis()
-            // Morning only: a consequence must follow the missed day closely.
-            if (now - Store.dayStart(now, 0) > FIRE_WINDOW_MS) return
+            val morning = now - Store.dayStart(now, 0) <= FIRE_WINDOW_MS
             val yday = Store.dayKey(1)
             if (settled(ctx).containsKey(yday)) return
             // No snapshot for yesterday means we cannot prove tasks existed
             // then (routine was off, or no tasks yet): never fire on a guess.
-            val snap = snapshotFor(ctx, yday) ?: return
-            if (snap.isEmpty()) return
+            val snap = snapshotFor(ctx, yday)
+            if (snap.isNullOrEmpty()) {
+                // still settle after the window so accounting is not lost
+                if (!morning) markSettled(ctx, yday, "off")
+                return
+            }
             val done = doneIds(ctx, yday)
             if (snap.all { it in done }) {
                 // Every task done: a full day — record it, never fire.
                 markSettled(ctx, yday, "full")
+                return
+            }
+            if (!morning) {
+                // penalty window passed: settle without firing
+                markSettled(ctx, yday, "missed")
                 return
             }
             // A lock is already running: wait for a later pass (still morning).

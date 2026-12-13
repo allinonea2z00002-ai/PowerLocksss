@@ -108,6 +108,7 @@ class MainActivity : Activity() {
         go(tab, false)
         Store.kickService(this) // restart the foreground service if it was swiped away
         SiteBlockService.sync(this) // restart the site-block VPN if a lock is running
+        FocusSound.restoreMix(this) // mixer sounds left on before a restart
         Watchdog.enqueue(this) // safety net: restart the service every 15 min if it dies
         CapsuleAlarms.rescheduleAll(this) // re-arm time-capsule alarms (force-stop cancels them)
         PlaceWatcher.checkNow(this) // already at a saved place? lock right away
@@ -290,6 +291,9 @@ class MainActivity : Activity() {
         is ViewGroup -> (0 until v.childCount).firstNotNullOfOrNull { v.getChildAt(it) as? ScrollView }
         else -> null
     }
+
+    /** Rebuild the current tab (cards must not jump to a fixed tab). */
+    fun refreshTab() = go(tab)
 
     fun go(i: Int, animate: Boolean = true) {
         VoiceQuotes.stop() // leaving a screen stops any spoken quote

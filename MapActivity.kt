@@ -610,13 +610,24 @@ class MapActivity : Activity() {
         return false
     }
 
+    /** Reload fresh places and apply [edit] by id, so Settings changes
+     * made while the map was open are not overwritten by a stale list. */
+    private fun saveMerged(edit: (MutableList<Place>) -> Unit) {
+        val fresh = ArrayList(Extra.places(this))
+        edit(fresh)
+        places = fresh
+        Extra.savePlaces(this, places)
+    }
+
     private fun saveSelected() {
         val id = selectedId ?: return
         val idx = places.indexOfFirst { it.id == id }
         if (idx < 0) return
         if (sessionPlaceFrozen(places[idx])) return
-        places[idx] = places[idx].copy(radius = editRadius, mode = editMode)
-        Extra.savePlaces(this, places)
+        saveMerged { fresh ->
+            val i = fresh.indexOfFirst { it.id == id }
+            if (i >= 0) fresh[i] = fresh[i].copy(radius = editRadius, mode = editMode)
+        }
         PlaceWatcher.sync(this)
         PlaceWatcher.checkNow(this)
         toast(L.t("Saved", "সংরক্ষণ হয়েছে"))
@@ -638,11 +649,13 @@ class MapActivity : Activity() {
         }
         if (sessionPlaceFrozen(places[idx])) return
         // persist any radius/mode edits first, so the target matches the place
-        places[idx] = places[idx].copy(radius = editRadius, mode = editMode)
-        Extra.savePlaces(this, places)
+        saveMerged { fresh ->
+            val i = fresh.indexOfFirst { it.id == id }
+            if (i >= 0) fresh[i] = fresh[i].copy(radius = editRadius, mode = editMode)
+        }
         PlaceWatcher.sync(this)
         PlaceWatcher.checkNow(this)
-        val pl = places[idx]
+        val pl = places.firstOrNull { it.id == id } ?: return
         // Build 173: a switched-off place cannot become the destination
         if (!pl.enabled) {
             toast(L.t("${pl.name} is switched off — turn it on first", "${pl.name} বন্ধ করা আছে — আগে চালু করুন"))
@@ -667,9 +680,8 @@ class MapActivity : Activity() {
                     toast(L.t("This place is locking right now — it turns off when you leave.", "এই জায়গায় এখন লক চলছে — জায়গা ছেড়ে গেলে নিজে নিজে বন্ধ হবে।"))
                     return@setPositiveButton
                 }
-                places.removeAll { it.id == id }
                 selectedId = null
-                Extra.savePlaces(this, places)
+                saveMerged { fresh -> fresh.removeAll { it.id == id } }
                 PlaceWatcher.sync(this)
                 PlaceWatcher.checkNow(this)
                 updatePanel()
@@ -719,8 +731,7 @@ class MapActivity : Activity() {
                 // Build 145: the new place takes the radius set on the map
                 // slider (pendingRadius), not the last edited place's radius.
                 val pl = Place(id, name, lat, lng, pendingRadius, 0, true, newMode)
-                places.add(pl)
-                Extra.savePlaces(this, places)
+                saveMerged { fresh -> if (fresh.none { it.id == id }) fresh.add(pl) }
                 PlaceWatcher.sync(this)
                 PlaceWatcher.checkNow(this)
                 pendingLat = null

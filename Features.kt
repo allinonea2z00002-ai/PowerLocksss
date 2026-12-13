@@ -97,7 +97,7 @@ object Extra {
 
     /** Build number, bumped on every push — shown in Settings so the user can
      * confirm which build is installed. A String because L.num takes a String. */
-    const val BUILD_ID = "176"
+    const val BUILD_ID = "177"
 
     // ---------- extend time (never reduce) ----------
 
@@ -683,11 +683,15 @@ object Extra {
             val arr = JSONArray(raw)
             for (i in 0 until arr.length()) {
                 // Build 176: one corrupt entry must not drop the rest
-                val o = try { arr.getJSONObject(i) } catch (_: Exception) { continue }
-                val pkgs = ArrayList<String>()
-                val pa = o.optJSONArray("pkgs")
-                if (pa != null) for (j in 0 until pa.length()) pkgs.add(pa.getString(j))
-                out.add(AppGroup(o.getLong("id"), o.getString("name"), pkgs))
+                try {
+                    val o = arr.getJSONObject(i)
+                    val pkgs = ArrayList<String>()
+                    val pa = o.optJSONArray("pkgs")
+                    if (pa != null) for (j in 0 until pa.length()) {
+                        try { pkgs.add(pa.getString(j)) } catch (_: Exception) { }
+                    }
+                    out.add(AppGroup(o.getLong("id"), o.getString("name"), pkgs))
+                } catch (_: Exception) { continue }
             }
         } catch (e: Exception) {
             Log.e(TAG, "app groups read failed", e)
@@ -741,7 +745,8 @@ object Extra {
             val arr = JSONArray(Store.settings(ctx).getString("lock_profiles", "[]"))
             for (i in 0 until arr.length()) {
                 // Build 176: one corrupt entry must not drop the rest
-                val o = try { arr.getJSONObject(i) } catch (_: Exception) { continue }
+                try {
+                val o = arr.getJSONObject(i)
                 val mode = o.optString("m", UNLOCK_TIME)
                 out.add(
                     LockProfile(
@@ -756,6 +761,7 @@ object Extra {
                         o.optInt("dr", 0)
                     )
                 )
+                } catch (_: Exception) { continue }
             }
         } catch (e: Exception) {
             Log.e(TAG, "lock profiles read failed", e)
@@ -911,14 +917,16 @@ object Extra {
             val arr = JSONArray(Store.settings(ctx).getString("places", "[]"))
             for (i in 0 until arr.length()) {
                 // Build 176: one corrupt entry must not drop the rest
-                val o = try { arr.getJSONObject(i) } catch (_: Exception) { continue }
-                out.add(
-                    Place(
-                        o.getLong("id"), o.getString("n"), o.getDouble("la"), o.getDouble("lo"),
-                        o.getInt("r"), o.getInt("m"), o.getBoolean("on"),
-                        o.optInt("md", PLACE_MODE_INSIDE)
+                try {
+                    val o = arr.getJSONObject(i)
+                    out.add(
+                        Place(
+                            o.getLong("id"), o.getString("n"), o.getDouble("la"), o.getDouble("lo"),
+                            o.getInt("r"), o.getInt("m"), o.getBoolean("on"),
+                            o.optInt("md", PLACE_MODE_INSIDE)
+                        )
                     )
-                )
+                } catch (_: Exception) { continue }
             }
         } catch (e: Exception) {
             Log.e(TAG, "places read failed", e)
@@ -1089,6 +1097,7 @@ object PlaceWatcher {
     private var appCtx: Context? = null
     private var lm: LocationManager? = null
     private var on = false
+    private val registeredProviders = HashSet<String>()
 
     // per-place memory for history, boundary alerts and ETA
     private val lastInside = HashMap<Long, Boolean>()
@@ -1130,15 +1139,13 @@ object PlaceWatcher {
             if (!on) return
             val ctx = appCtx
             if (ctx != null) {
-                // Build 175: GPS was off at start, so no provider was
-                // registered - re-register once it is turned on
+                // GPS off at start = provider never registered; register
+                // only the missing ones once turned on (not every minute)
                 try {
                     val m = ctx.getSystemService(Context.LOCATION_SERVICE) as LocationManager
-                    if (m.isProviderEnabled(LocationManager.GPS_PROVIDER) ||
-                        m.isProviderEnabled(LocationManager.NETWORK_PROVIDER)
-                    ) {
-                        start(ctx)
-                    }
+                    val missing = listOf(LocationManager.GPS_PROVIDER, LocationManager.NETWORK_PROVIDER)
+                        .any { it !in registeredProviders && m.isProviderEnabled(it) }
+                    if (missing) start(ctx)
                 } catch (_: Exception) { }
                 Extra.currentLocation(ctx) { loc ->
                     if (loc != null && loc.time > lastHandledFixTime) handle(ctx, loc)
@@ -1280,6 +1287,7 @@ object PlaceWatcher {
     private fun checkUnlockArrival(ctx: Context, loc: Location) {
         // Build 146: a mock fix must never end an unlock session.
         if (Extra.isMockFix(loc)) return
+        if (loc.time > System.currentTimeMillis() + 60_000L) return // future fix: ignore
         val target = Store.unlockTarget(ctx) ?: run { arrivalHits = 0; arrivalTargetKey = null; return }
         if (!Store.isActive(ctx)) { arrivalHits = 0; arrivalTargetKey = null; return }
         // Build 147: a new destination restarts the count.
@@ -1385,9 +1393,11 @@ object PlaceWatcher {
             lm = m
             if (m.isProviderEnabled(LocationManager.NETWORK_PROVIDER)) {
                 m.requestLocationUpdates(LocationManager.NETWORK_PROVIDER, 30_000L, 20f, listener, Looper.getMainLooper())
+                registeredProviders.add(LocationManager.NETWORK_PROVIDER)
             }
             if (m.isProviderEnabled(LocationManager.GPS_PROVIDER)) {
                 m.requestLocationUpdates(LocationManager.GPS_PROVIDER, 60_000L, 30f, listener, Looper.getMainLooper())
+                registeredProviders.add(LocationManager.GPS_PROVIDER)
             }
             on = true
             recheckHandler.removeCallbacks(recheck)
@@ -1405,11 +1415,14 @@ object PlaceWatcher {
         } catch (e: Exception) {
             Log.e(TAG, "place watcher stop failed", e)
         }
+        registeredProviders.clear()
         on = false
     }
 
     private fun handle(ctx: Context, loc: Location) {
         try {
+            // a future-timestamp fix must not poison the seen-fix clocks
+            if (loc.time > System.currentTimeMillis() + 60_000L) return
             if (loc.time > lastHandledFixTime) lastHandledFixTime = loc.time
             if (loc.hasAccuracy() && loc.accuracy > 200f) return // too vague to trust
             // Build 146: fake GPS must never set or clear the lock.
@@ -1503,7 +1516,7 @@ object PlaceWatcher {
                 ctx, 0, Intent(ctx, MainActivity::class.java),
                 PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
             )
-            val nb = Notification.Builder(ctx, "powerlock_alert")
+            val nb = Notification.Builder(ctx, if (Store.soundVib(ctx)) "powerlock_done" else "powerlock_done_quiet")
                 .setSmallIcon(android.R.drawable.ic_menu_mylocation)
                 .setContentTitle(L.t("Lock is now on", "লক চালু হলো"))
                 .setContentText(
@@ -1527,7 +1540,7 @@ object PlaceWatcher {
                 ctx, 0, Intent(ctx, MainActivity::class.java),
                 PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
             )
-            val nb = Notification.Builder(ctx, "powerlock_alert")
+            val nb = Notification.Builder(ctx, if (Store.soundVib(ctx)) "powerlock_done" else "powerlock_done_quiet")
                 .setSmallIcon(android.R.drawable.ic_menu_mylocation)
                 .setContentTitle(L.t("Lock opened", "লক খুলেছে"))
                 .setContentText(
@@ -1772,7 +1785,7 @@ fun MainActivity.siteBlockCard(): View {
                 else L.t("Keyword block is off", "কিওয়ার্ড ব্লক বন্ধ")
             )
         }
-        SiteBlockService.sync(this) // reloads the keyword list in the running VPN
+        SiteBlockService.sync(this, reload = true) // reloads the keyword list in the running VPN
         go(3)
     }
     c.addView(
@@ -1895,7 +1908,7 @@ fun MainActivity.siteBlockCard(): View {
                 toast(L.t("Locked while a lock is active — you can still add keywords", "লক চলাকালীন সরানো যাবে না — তবে নতুন কিওয়ার্ড যোগ করা যাবে"))
             } else {
                 Extra.removeSiteKeyword(this, k)
-                SiteBlockService.sync(this) // reload the list in the running VPN
+                SiteBlockService.sync(this, reload = true) // reload the list in the running VPN
                 go(3)
             }
         }
@@ -2206,7 +2219,7 @@ private fun MainActivity.addSiteDomainDialog() {
                     if (inBlocklist) {
                         toast(L.t("This site is already in the blocklist", "এই সাইট আগে থেকেই ব্লকলিস্টে আছে"))
                     } else if (Extra.addSiteDomain(this, d)) {
-                        SiteBlockService.sync(this) // reload the list in the running VPN
+                        SiteBlockService.sync(this, reload = true) // reload the list in the running VPN
                         toast(L.t("Domain added", "ডোমেইন যোগ হয়েছে"))
                         go(3)
                     } else {
@@ -2236,7 +2249,7 @@ private fun MainActivity.addSiteKeywordDialog() {
         .setView(body)
         .setPositiveButton(L.t("Add", "যোগ করুন")) { _, _ ->
             if (Extra.addSiteKeyword(this, et.text.toString())) {
-                SiteBlockService.sync(this) // reload the list in the running VPN
+                SiteBlockService.sync(this, reload = true) // reload the list in the running VPN
                 toast(L.t("Keyword added", "কিওয়ার্ড যোগ হয়েছে"))
                 go(3)
             } else {
@@ -2684,6 +2697,12 @@ private fun MainActivity.appPicker(done: () -> Unit) {
         .setTitle(L.t("Choose apps to block", "ব্লক করার অ্যাপ বাছুন"))
         .setView(sv)
         .setPositiveButton(L.t("Save", "সংরক্ষণ")) { _, _ ->
+            // recheck at save: picker may predate the lock - add-only then
+            if (Store.isActive(this) || Store.isLocProtecting(this)) {
+                val cur = Extra.focusApps(this)
+                if (!chosen.containsAll(cur)) toast(L.t("While a lock runs, apps can only be added here", "লক চলাকালীন এখানে শুধু যোগ করা যাবে"))
+                chosen.addAll(cur)
+            }
             Extra.setFocusApps(this, chosen)
             done()
         }
@@ -2951,6 +2970,11 @@ fun MainActivity.installAllowCard(): View {
             .setTitle(L.t("Add package", "প্যাকেজ অ্যাড করুন"))
             .setView(body)
             .setPositiveButton(L.t("Add", "যোগ করুন")) { _, _ ->
+                // recheck at save: dialog may predate the lock
+                if (Store.isActive(this) || Store.isLocProtecting(this)) {
+                    toast(L.t("Cannot change while a lock is running", "লক চলাকালীন বদলানো যাবে না"))
+                    return@setPositiveButton
+                }
                 val pkg = input.text.toString().trim().lowercase()
                 if (pkg.isEmpty()) { toast(L.t("Type a package name", "প্যাকেজ নাম লিখুন")); return@setPositiveButton }
                 if (!pkg.matches(Regex("^[a-z][a-z0-9_]*(\\.[a-z0-9_]+)+$"))) {
@@ -3009,16 +3033,22 @@ private fun MainActivity.addPackageDialog(mode: String, done: () -> Unit) {
                 return@setPositiveButton
             }
             // an app can only be in one list: full block wins over reels block;
-            // the search list is independent
+            // the search list is independent. While protecting, adding is
+            // strengthening only: never downgrade full -> reels.
+            val protecting = Store.isSessionProtecting(this) || Store.isLocProtecting(this)
             when (mode) {
                 "full" -> {
                     Extra.setAppBlockFull(this, Extra.appBlockFull(this) + pkg)
-                    Extra.setAppBlockReels(this, Extra.appBlockReels(this) - pkg)
+                    if (!protecting) Extra.setAppBlockReels(this, Extra.appBlockReels(this) - pkg)
                 }
                 "msg" -> Extra.setAppBlockMsg(this, Extra.appBlockMsg(this) + pkg)
                 else -> {
+                    if (protecting && pkg in Extra.appBlockFull(this)) {
+                        toast(L.t("This app is fully blocked — it cannot be downgraded while a lock runs", "এই অ্যাপ সম্পূর্ণ ব্লক করা — লক চলাকালীন হালকা করা যাবে না"))
+                        return@setPositiveButton
+                    }
                     Extra.setAppBlockReels(this, Extra.appBlockReels(this) + pkg)
-                    Extra.setAppBlockFull(this, Extra.appBlockFull(this) - pkg)
+                    if (!protecting) Extra.setAppBlockFull(this, Extra.appBlockFull(this) - pkg)
                 }
             }
             Extra.setManualPackages(this, Extra.manualPackages(this) + pkg)
@@ -3510,8 +3540,14 @@ fun MainActivity.dailyLimitsCard(): View {
                 val ai = pm.getApplicationInfo(pkg, 0)
                 rows.add(Row(pkg, pm.getApplicationLabel(ai).toString(), pm.getApplicationIcon(ai), min))
             } catch (e: Exception) {
-                // uninstalled since the limit was set: drop the stale limit
-                Extra.setDailyLimit(this, pkg, 0)
+                // uninstalled since the limit was set: drop the stale
+                // limit, but never while protecting (uninstall+reinstall
+                // mid-lock must not erase it)
+                if (!Store.isActive(this) && !Store.isLocProtecting(this)) {
+                    Extra.setDailyLimit(this, pkg, 0)
+                } else {
+                    rows.add(Row(pkg, pkg, null, min))
+                }
             }
         }
         rows.sortBy { it.label.lowercase() }
@@ -3701,9 +3737,14 @@ fun MainActivity.appGroupsCard(): View {
         val blockBtn = outlineBtn(L.t("Block all", "সব ব্লক"), C.primary)
         blockBtn.setOnClickListener {
             // full block wins: the apps leave the reels list, like the picker does
+            val protecting = Store.isSessionProtecting(this) || Store.isLocProtecting(this)
             Extra.setAppBlockFull(this, Extra.appBlockFull(this) + g.pkgs)
-            Extra.setAppBlockReels(this, Extra.appBlockReels(this) - g.pkgs.toSet())
-            toast(L.t("Blocked: ", "ব্লক করা হয়েছে: ") + g.name + " (" + L.num(g.pkgs.size.toString()) + ")")
+            if (!protecting) Extra.setAppBlockReels(this, Extra.appBlockReels(this) - g.pkgs.toSet())
+            if (!Extra.appBlockOn(this)) {
+                toast(L.t("Added to the block list, but App block is OFF — turn it on above or nothing will block", "ব্লক লিস্টে যোগ হয়েছে, কিন্তু অ্যাপ ব্লক বন্ধ — ওপরে চালু না করলে কিছুই ব্লক হবে না"))
+            } else {
+                toast(L.t("Blocked: ", "ব্লক করা হয়েছে: ") + g.name + " (" + L.num(g.pkgs.size.toString()) + ")")
+            }
             go(4)
         }
         r.addView(blockBtn, lp(WRAP, dp(40)))
@@ -4831,7 +4872,7 @@ fun MainActivity.petCard(): View {
     feedBtn.setOnClickListener {
         if (Pet.feed(this)) {
             toast(L.t("Mimi enjoyed the meal!", "মিমি খেয়ে খুশি!"))
-            go(2)
+            refreshTab()
         } else {
             toast(L.t("Mimi just ate — try again in a bit", "মিমি এইমাত্র খেয়েছে — একটু পরে আবার চেষ্টা করুন"))
         }
@@ -4840,7 +4881,7 @@ fun MainActivity.petCard(): View {
     petBtn.setOnClickListener {
         Pet.pet(this)
         toast(L.t("Mimi purrs happily", "মিমি খুশিতে গরগর করছে"))
-        go(2)
+        refreshTab()
     }
     btnRow.addView(feedBtn, lp(0, dp(48), r = dp(10), weight = 1f))
     btnRow.addView(petBtn, lp(0, dp(48), weight = 1f))
@@ -5122,8 +5163,8 @@ fun MainActivity.wheelCard(): View {
             dlg()
                 .setTitle(L.t("You won: ", "আপনি জিতলেন: ") + L.t(reward.labelEn, reward.labelBn))
                 .setMessage(line)
-                .setPositiveButton(L.t("Nice!", "দারুণ!")) { _, _ -> go(2) }
-                .setOnCancelListener { go(2) }
+                .setPositiveButton(L.t("Nice!", "দারুণ!")) { _, _ -> refreshTab() }
+                .setOnCancelListener { refreshTab() }
                 .show()
         }
     }

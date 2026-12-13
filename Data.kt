@@ -122,7 +122,7 @@ object Quotes {
 
     /** Today's quote, in the current language. Same all day, a new one tomorrow. */
     fun today(): String {
-        val day = System.currentTimeMillis() / 86_400_000L
+        val day = Store.dayStart(System.currentTimeMillis(), 0) / 86_400_000L
         val q = ALL[(day % ALL.size).toInt()]
         return L.t(q.first, q.second)
     }
@@ -130,7 +130,7 @@ object Quotes {
     /** Today's quote in both languages, so the voice player can speak the one
      * its installed voice can actually pronounce. */
     fun todayPair(): Pair<String, String> {
-        val day = System.currentTimeMillis() / 86_400_000L
+        val day = Store.dayStart(System.currentTimeMillis(), 0) / 86_400_000L
         return ALL[(day % ALL.size).toInt()]
     }
 }
@@ -520,7 +520,12 @@ object Store {
             if (nowBoot >= 0) return nowBoot != savedBoot
         }
         val startElapsed = p.getLong("startElapsed", 0)
-        return startElapsed > 0 && SystemClock.elapsedRealtime() < startElapsed
+        if (startElapsed > 0 && SystemClock.elapsedRealtime() < startElapsed) return true
+        // old-build session (no boot_count): if it started before this
+        // boot began, a reboot happened even if elapsed anchors align
+        val startWall = p.getLong("start", 0)
+        val bootTime = System.currentTimeMillis() - SystemClock.elapsedRealtime()
+        return startWall > 0 && startWall < bootTime - 60_000L
     }
 
     fun needsNtpCheck(ctx: Context): Boolean {
@@ -1038,8 +1043,10 @@ object Store {
             val arr = JSONArray(locData(ctx).getString("events", "[]"))
             for (i in 0 until arr.length()) {
                 // Build 176: one corrupt entry must not drop the rest
-                val o = try { arr.getJSONObject(i) } catch (_: Exception) { continue }
-                out.add(PlaceEvent(o.getLong("id"), o.getString("n"), o.getLong("in"), o.optLong("out", 0)))
+                try {
+                    val o = arr.getJSONObject(i)
+                    out.add(PlaceEvent(o.getLong("id"), o.getString("n"), o.getLong("in"), o.optLong("out", 0)))
+                } catch (_: Exception) { continue }
             }
         } catch (e: Exception) {
             Log.e(TAG, "events read failed", e)
@@ -1092,8 +1099,10 @@ object Store {
             val arr = JSONArray(lock(ctx).getString("sessions", "[]"))
             for (i in 0 until arr.length()) {
                 // Build 176: one corrupt entry must not drop the rest
-                val o = try { arr.getJSONObject(i) } catch (_: Exception) { continue }
-                out.add(Session(o.getLong("s"), o.getLong("e"), o.getLong("d"), o.getBoolean("ok"), o.optString("src", "manual")))
+                try {
+                    val o = arr.getJSONObject(i)
+                    out.add(Session(o.getLong("s"), o.getLong("e"), o.getLong("d"), o.getBoolean("ok"), o.optString("src", "manual")))
+                } catch (_: Exception) { continue }
             }
         } catch (e: Exception) {
             Log.e(TAG, "sessions read failed", e)

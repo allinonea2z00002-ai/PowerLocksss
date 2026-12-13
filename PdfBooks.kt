@@ -24,6 +24,7 @@ import android.view.ScaleGestureDetector
 import android.view.View
 import android.view.ViewGroup
 import android.widget.FrameLayout
+import android.widget.HorizontalScrollView
 import android.widget.LinearLayout
 import android.widget.ProgressBar
 import android.widget.ScrollView
@@ -90,7 +91,8 @@ object PdfBooks {
             val arr = JSONArray(Store.settings(ctx).getString(KEY, "[]") ?: "[]")
             for (i in 0 until arr.length()) {
                 // Build 176: one corrupt entry must not drop the rest
-                val o = try { arr.getJSONObject(i) } catch (_: Exception) { continue }
+                try {
+                val o = arr.getJSONObject(i)
                 out.add(
                     PdfBook(
                         id = o.optString("id"),
@@ -101,6 +103,7 @@ object PdfBooks {
                         pageCount = o.optInt("pages", 0)
                     )
                 )
+                } catch (_: Exception) { continue }
             }
         } catch (e: Exception) {
             Log.e(TAG, "pdf books load failed", e)
@@ -478,7 +481,11 @@ private fun MainActivity.buildPdfBookRow(book: PdfBook): View {
 }
 
 /** Asks for a folder name and creates it. [onCreated] gets the new name. */
-fun MainActivity.showPdfNewFolderDialog(onCreated: ((String) -> Unit)? = null) {
+fun MainActivity.showPdfNewFolderDialog(
+    onCreated: ((String) -> Unit)? = null,
+    onCancel: (() -> Unit)? = null
+) {
+    var created = false
     val et = edit(L.t("Folder name", "ফোল্ডারের নাম"), false)
     et.gravity = Gravity.START or Gravity.CENTER_VERTICAL
     val wrap = LinearLayout(this)
@@ -491,6 +498,7 @@ fun MainActivity.showPdfNewFolderDialog(onCreated: ((String) -> Unit)? = null) {
             if (name.isEmpty()) {
                 toast(L.t("Write a folder name first", "আগে ফোল্ডারের নাম লিখুন"))
             } else if (PdfBooks.addFolder(this, name)) {
+                created = true
                 toast(L.t("Folder created", "ফোল্ডার বানানো হয়েছে"))
                 onCreated?.invoke(name)
             } else {
@@ -498,6 +506,7 @@ fun MainActivity.showPdfNewFolderDialog(onCreated: ((String) -> Unit)? = null) {
             }
         }
         .setNegativeButton(L.t("Cancel", "বাতিল"), null)
+        .setOnDismissListener { if (!created) onCancel?.invoke() }
         .show()
 }
 
@@ -508,18 +517,25 @@ fun MainActivity.showPdfFolderDialog(pending: PendingPdf) {
     // Array<String>, which Kotlin will not pass (arrays are invariant).
     val items: Array<CharSequence> = (folders + L.t("New folder…", "নতুন ফোল্ডার…"))
         .map { it as CharSequence }.toTypedArray()
+    var chosen = false
+    fun deletePending() {
+        try { java.io.File(PdfBooks.booksDir(this), pending.fileName).delete() } catch (_: Exception) { }
+    }
     dlg().setTitle(L.t("Choose a folder", "ফোল্ডার বাছুন"))
         .setItems(items) { _, which ->
+            chosen = true
             if (which == folders.size) {
-                showPdfNewFolderDialog { name -> finishAddBook(pending, name) }
+                showPdfNewFolderDialog(
+                    onCreated = { name -> finishAddBook(pending, name) },
+                    onCancel = { deletePending() }
+                )
             } else {
                 finishAddBook(pending, folders[which])
             }
         }
-        .setNegativeButton(L.t("Cancel", "বাতিল")) { _, _ ->
-            // Build 175: cancelled add must not leave the copied file
-            try { java.io.File(PdfBooks.booksDir(this), pending.fileName).delete() } catch (_: Exception) { }
-        }
+        .setNegativeButton(L.t("Cancel", "বাতিল"), null)
+        // Back/dismiss without choosing also deletes the copied file
+        .setOnDismissListener { if (!chosen) deletePending() }
         .show()
 }
 
@@ -764,6 +780,7 @@ private class PdfReader(private val act: MainActivity, private val book: PdfBook
     // Scroll-mode item heights follow it; A5 (1.414) when it cannot be read.
     private var pageAspect = 1.414f
     private var scrollRv: RecyclerView? = null
+    private var scrollHsv: HorizontalScrollView? = null
     private var scrollAdapter: PdfScrollAdapter? = null
     private var scrollLm: LinearLayoutManager? = null
     private var scrollFirstVisible = 0
@@ -915,7 +932,7 @@ private class PdfReader(private val act: MainActivity, private val book: PdfBook
         override fun onCreateViewHolder(parent: ViewGroup, viewType: Int): Holder {
             val pv = PdfPageView(act)
             pv.gesturesEnabled = false
-            val lp = RecyclerView.LayoutParams(MATCH, pageItemHeight())
+            val lp = RecyclerView.LayoutParams(pageItemWidth(), pageItemHeight())
             lp.bottomMargin = act.dp(12)
             pv.layoutParams = lp
             return Holder(pv)
@@ -927,13 +944,13 @@ private class PdfReader(private val act: MainActivity, private val book: PdfBook
             pv.pageNumText = L.num((pos + 1).toString())
             // Item height follows the zoom (set here, not only at create,
             // so a zoom change re-lays-out the visible items on rebind).
-            pv.layoutParams = RecyclerView.LayoutParams(MATCH, pageItemHeight(pos)).apply {
+            pv.layoutParams = RecyclerView.LayoutParams(pageItemWidth(), pageItemHeight(pos)).apply {
                 bottomMargin = act.dp(12)
             }
             val cached = cache[pos]
-            // Build 176: item height already scales with zoom, so the
-            // bitmap itself stays at zoom 1 - zooming it too cropped
-            // the sides with no way to pan in scroll mode
+            // item width AND height scale with zoom inside a horizontal
+            // scroller, so text really enlarges and sides are reachable
+            // by panning; bitmap drawn at zoom 1 to fill the item
             if (cached != null && !cached.isRecycled) {
                 pv.setPageBitmap(cached, 1f, false)
             } else {
@@ -949,6 +966,8 @@ private class PdfReader(private val act: MainActivity, private val book: PdfBook
 
     /** Height of one scroll item at the current zoom. Build 176:
      * mixed-size PDFs use each rendered page's own aspect. */
+    private fun pageItemWidth(): Int = (screenW * zoomPct / 100f).toInt().coerceAtLeast(1)
+
     private fun pageItemHeight(pos: Int = pageIndex): Int {
         val b = cache[pos]
         val aspect = if (b != null && !b.isRecycled && b.width > 0) b.height.toFloat() / b.width else pageAspect
@@ -1024,8 +1043,14 @@ private class PdfReader(private val act: MainActivity, private val book: PdfBook
             }
         }
         cache.clear()
+        // resize the list to the new page width, keep centre roughly
+        scrollRv?.layoutParams = FrameLayout.LayoutParams(pageItemWidth(), MATCH)
         scrollAdapter?.notifyDataSetChanged()
         scrollRv?.post { scrollLm?.scrollToPosition(pageIndex) }
+        scrollHsv?.post {
+            val extra = (pageItemWidth() - screenW).coerceAtLeast(0)
+            scrollHsv?.scrollTo(extra / 2, 0)
+        }
     }
 
     /** Switches page/scroll mode, saves the choice, and re-positions the
@@ -1041,17 +1066,17 @@ private class PdfReader(private val act: MainActivity, private val book: PdfBook
         restyleChips(modeChips, if (mode == "scroll") 1 else 0)
         modeBtn.text = if (mode == "scroll") L.t("Page", "পৃষ্ঠা") else L.t("Scroll", "স্ক্রল")
         if (mode == "scroll") {
-            uiHandler.removeCallbacks(autoRunnable)
             pageView.visibility = View.GONE
-            scrollRv?.visibility = View.VISIBLE
+            scrollHsv?.visibility = View.VISIBLE
             navRow.visibility = View.GONE
             scrollFirstVisible = pageIndex
             scrollLastVisible = pageIndex
             scrollLm?.scrollToPosition(pageIndex)
             scrollAdapter?.notifyDataSetChanged()
             prefetchScroll()
+            scheduleAutoTurn()
         } else {
-            scrollRv?.visibility = View.GONE
+            scrollHsv?.visibility = View.GONE
             pageView.visibility = View.VISIBLE
             navRow.visibility = View.VISIBLE
             renderPage(pageIndex, force = false, resetPan = true)
@@ -1070,10 +1095,16 @@ private class PdfReader(private val act: MainActivity, private val book: PdfBook
                 try {
                     var w = (screenW * 2 * zoomPct / 100).coerceIn(1, 3000)
                     var h = (w * page.height / page.width).coerceAtLeast(1)
-                    // Build 174: very tall pages OOM-crashed; cap height
+                    // cap height AND total pixels (~8MP = 32MB max)
                     if (h > 6000) {
                         w = (w * 6000 / h).coerceAtLeast(1)
                         h = 6000
+                    }
+                    val maxPixels = 8_000_000L
+                    if (w.toLong() * h > maxPixels) {
+                        val scale = kotlin.math.sqrt(maxPixels.toDouble() / (w.toLong() * h))
+                        w = (w * scale).toInt().coerceAtLeast(1)
+                        h = (h * scale).toInt().coerceAtLeast(1)
                     }
                     val bmp = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
                     page.render(bmp, null, null, PdfRenderer.Page.RENDER_MODE_FOR_DISPLAY)
@@ -1179,7 +1210,8 @@ private class PdfReader(private val act: MainActivity, private val book: PdfBook
         if (readMode == "scroll") {
             scrollFirstVisible = pageIndex
             scrollLastVisible = pageIndex
-            scrollLm?.scrollToPosition(pageIndex)
+            if (manual) scrollLm?.scrollToPosition(pageIndex)
+            else scrollRv?.smoothScrollToPosition(pageIndex)
         } else {
             renderPage(pageIndex, force = false, resetPan = true)
         }
@@ -1246,9 +1278,6 @@ private class PdfReader(private val act: MainActivity, private val book: PdfBook
 
     private fun scheduleAutoTurn() {
         uiHandler.removeCallbacks(autoRunnable)
-        // Page mode only: auto-turn must never fight the user's own
-        // scrolling in scroll mode.
-        if (readMode != "page") return
         if (autoTurnSec > 0 && pageIndex < pageCount - 1) {
             uiHandler.postDelayed(autoRunnable, autoTurnSec * 1000L)
         }
@@ -1444,7 +1473,6 @@ private class PdfReader(private val act: MainActivity, private val book: PdfBook
         // are rendered (see PdfScrollAdapter); the list itself is hidden
         // until the user picks scroll mode.
         scrollRv = RecyclerView(act)
-        scrollRv?.visibility = View.GONE
         scrollLm = LinearLayoutManager(act, LinearLayoutManager.VERTICAL, false)
         scrollRv?.layoutManager = scrollLm
         scrollAdapter = PdfScrollAdapter()
@@ -1476,7 +1504,14 @@ private class PdfReader(private val act: MainActivity, private val book: PdfBook
             scrollGestures.onTouchEvent(ev)
             false
         }
-        root.addView(scrollRv, FrameLayout.LayoutParams(MATCH, MATCH))
+        // horizontal scroller around the list: zoomed pages are wider
+        // than the screen and pan sideways instead of cropping
+        val hsv = HorizontalScrollView(act)
+        hsv.isHorizontalScrollBarEnabled = false
+        hsv.visibility = View.GONE
+        hsv.addView(scrollRv, FrameLayout.LayoutParams(pageItemWidth(), MATCH))
+        scrollHsv = hsv
+        root.addView(hsv, FrameLayout.LayoutParams(MATCH, MATCH))
 
         // Theme tint (sepia) and night dim sit above the page, below the bars.
         tintOverlay = View(act)

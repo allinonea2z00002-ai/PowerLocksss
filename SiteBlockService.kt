@@ -221,13 +221,18 @@ class SiteBlockService : VpnService() {
          * VPN permission was granted; otherwise make sure it is stopped.
          * Safe to call from anywhere, any number of times.
          */
-        fun sync(ctx: Context) {
+        fun sync(ctx: Context, reload: Boolean = false) {
             try {
                 // Build 159: an armed session is not locking yet — no VPN until it engages.
+                // Permission revoked: want=false, we stop cleanly; when it
+                // returns, the heartbeat sync starts us again. The lock
+                // itself is never touched here.
                 val want = Extra.siteOn(ctx) && Store.isSessionProtecting(ctx) && vpnGranted(ctx)
                 if (want) {
-                    ctx.startForegroundService(Intent(ctx, SiteBlockService::class.java))
-                } else {
+                    // only start when not already running: re-starting a
+                    // healthy tunnel every heartbeat could kill it
+                    if (!isRunning || reload) ctx.startForegroundService(Intent(ctx, SiteBlockService::class.java))
+                } else if (isRunning) {
                     ctx.stopService(Intent(ctx, SiteBlockService::class.java))
                 }
             } catch (e: Exception) {
@@ -281,10 +286,12 @@ class SiteBlockService : VpnService() {
             KeywordBlock.preload(this) // built-in keywords load the same way
             if (running.get()) return START_STICKY // already up: the list is refreshed, nothing else to do
             if (!Extra.siteOn(this) || !Store.isSessionProtecting(this)) {
+                running.set(false); isRunning = false
                 stopSelf()
                 return START_NOT_STICKY
             }
             if (!establishTunnel()) {
+                running.set(false); isRunning = false
                 stopSelf()
                 return START_NOT_STICKY
             }
@@ -365,6 +372,7 @@ class SiteBlockService : VpnService() {
             output = FileOutputStream(fd.fileDescriptor)
         } catch (e: Exception) {
             Log.e(TAG, "site block stream open failed", e)
+            running.set(false); isRunning = false; stopSelf()
             return
         }
         // DNS over UDP can legally carry up to 64 KiB (EDNS); a 4 KiB buffer
@@ -374,6 +382,7 @@ class SiteBlockService : VpnService() {
             DatagramSocket()
         } catch (e: Exception) {
             Log.e(TAG, "site block socket failed", e)
+            running.set(false); isRunning = false; stopSelf()
             return
         }
         upstreamSock = sock
@@ -401,6 +410,15 @@ class SiteBlockService : VpnService() {
             sock.close()
         } catch (e: Exception) {
             // ignore: shutting down
+        }
+        // tunnel died (read error / revoke): clear state so the
+        // heartbeat sync can restart us instead of seeing "running"
+        if (running.get()) {
+            running.set(false)
+            isRunning = false
+            try { tun?.close() } catch (_: Exception) { }
+            tun = null
+            stopSelf()
         }
     }
 
@@ -679,6 +697,8 @@ class SiteBlockService : VpnService() {
     override fun onRevoke() {
         // the system (or the user, or another VPN app) took the tunnel away
         Log.e(TAG, "site block revoked")
+        running.set(false)
+        isRunning = false
         try {
             stopSelf()
         } catch (e: Exception) {

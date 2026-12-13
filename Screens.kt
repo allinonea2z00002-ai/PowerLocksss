@@ -625,7 +625,7 @@ class HomeScreen(private val a: MainActivity) {
             // Build 176: preview follows the destination place's rule
             val destRule = if (dest == null) null else Extra.places(a).firstOrNull {
                 kotlin.math.abs(it.lat - dest.lat) < 0.001 && kotlin.math.abs(it.lng - dest.lng) < 0.001
-            }?.mode
+            }?.mode ?: PLACE_MODE_OUTSIDE // plain map pin: lock while away
             previewText.text = when {
                 mode == UNLOCK_LOC && dest != null && destRule == PLACE_MODE_OUTSIDE ->
                     L.t("Locks when you leave ${dest.name}, opens when you return", "${dest.name} থেকে বেরোলেই লক হবে, ফিরলে খুলবে")
@@ -917,26 +917,24 @@ class HomeScreen(private val a: MainActivity) {
         var target: UnlockTarget = dest
         var rule = PLACE_MODE_OUTSIDE
         var bestGap = Float.MAX_VALUE
-        var matchedDisabled: Place? = null
+        var nearest: Place? = null
         for (pl in Extra.places(a)) {
             val res = FloatArray(1)
             Location.distanceBetween(dest.lat, dest.lng, pl.lat, pl.lng, res)
-            // Build 174: only the destination place itself (same centre)
-            // lends its rule - a nearby place must not hijack it
+            // only the destination place itself (same centre) lends its
+            // rule; the NEAREST match decides, enabled or not
             if (res[0] <= 100f && res[0] < bestGap) {
-                if (!pl.enabled) {
-                    // Build 173: a switched-off place must not silently
-                    // become the destination with its rule
-                    if (res[0] < 100f) matchedDisabled = pl
-                    continue
-                }
                 bestGap = res[0]
-                target = UnlockTarget(pl.lat, pl.lng, pl.radius, pl.name)
-                rule = pl.mode
+                nearest = pl
             }
         }
-        val disabledDest = matchedDisabled
-        if (disabledDest != null && bestGap == Float.MAX_VALUE) {
+        val near = nearest
+        if (near != null && near.enabled) {
+            target = UnlockTarget(near.lat, near.lng, near.radius, near.name)
+            rule = near.mode
+        }
+        val disabledDest = if (near != null && !near.enabled) near else null
+        if (disabledDest != null) {
             a.toast(L.t(
                 "${disabledDest.name} is switched off — turn it on in Settings or pick another destination",
                 "${disabledDest.name} বন্ধ করা আছে — সেটিংসে চালু করুন অথবা অন্য গন্তব্য বাছুন"
@@ -1025,10 +1023,15 @@ class HomeScreen(private val a: MainActivity) {
                 "লকটা এখন চালু হবে না — ${dest.name} পৌঁছালে লক হবে, ছেড়ে গেলে খুলে লক শেষ হবে।"
             )
         }
-        val body = if (mode == UNLOCK_EITHER) {
+        val body = if (mode == UNLOCK_EITHER && alreadyThere) {
             L.t(
                 "The lock starts now. It opens after $d (at $ends) or when you cross about ${fmtDistM(dest.radius * 1.3f)} from ${dest.name} — whichever comes first.",
                 "লক এখনই চালু হবে। $d পর ($ends) অথবা ${dest.name} থেকে প্রায় ${fmtDistM(dest.radius * 1.3f)} পার হলেই খুলবে — যেটা আগে হয়।"
+            )
+        } else if (mode == UNLOCK_EITHER) {
+            L.t(
+                "The lock starts now. It opens after $d (at $ends) or when you come within ${fmtDistM(dest.radius.toFloat())} of ${dest.name} — whichever comes first.",
+                "লক এখনই চালু হবে। $d পর ($ends) অথবা ${dest.name}-এর ${fmtDistM(dest.radius.toFloat())}-এর মধ্যে এলেই খুলবে — যেটা আগে হয়।"
             )
         } else {
             ruleText
@@ -1046,16 +1049,27 @@ class HomeScreen(private val a: MainActivity) {
             .setTitle(L.t("Start protection?", "প্রটেকশন শুরু করবেন?"))
             .setMessage(L.num(body + extra + bgWarn))
             .setPositiveButton(L.t("Start", "শুরু করুন")) { _, _ ->
-                // location-only: the 15-day cap is only a safety valve, the rule ends it
-                val dur = if (mode == UNLOCK_LOC) MAX_MIN * 60_000L else ms
-                Store.startSession(a, dur, "manual", dest, mode, rule = rule, initiallyLocked = initiallyLocked, startInside = alreadyThere)
-                PlaceWatcher.sync(a) // start watching the place right away
-                PlaceWatcher.checkUnlockNow(a)
-                a.toast(
-                    if (initiallyLocked) L.t("Protection started", "প্রটেকশন শুরু হয়েছে")
-                    else L.t("Lock is set — it will turn on by itself", "লক দেওয়া হয়েছে — নিজে নিজে চালু হবে")
-                )
-                tick()
+                // re-check location at confirm: the dialog may have sat
+                // open while crossing the boundary
+                Extra.currentLocation(a) { loc ->
+                    if (loc == null || (loc.hasAccuracy() && loc.accuracy > 200f) || Extra.isMockFix(loc)) {
+                        a.toast(L.t("Location not found — turn on GPS and try again", "অবস্থান পাওয়া যাচ্ছে না — GPS চালু করে আবার চেষ্টা করুন"))
+                        return@currentLocation
+                    }
+                    val res = FloatArray(1)
+                    Location.distanceBetween(loc.latitude, loc.longitude, dest.lat, dest.lng, res)
+                    val nowThere = res[0] <= dest.radius
+                    val nowLocked = mode == UNLOCK_EITHER || if (ruleOutside) !nowThere else nowThere
+                    val dur = if (mode == UNLOCK_LOC) MAX_MIN * 60_000L else ms
+                    Store.startSession(a, dur, "manual", dest, mode, rule = rule, initiallyLocked = nowLocked, startInside = nowThere)
+                    PlaceWatcher.sync(a)
+                    PlaceWatcher.checkUnlockNow(a)
+                    a.toast(
+                        if (nowLocked) L.t("Protection started", "প্রটেকশন শুরু হয়েছে")
+                        else L.t("Lock is set — it will turn on by itself", "লক দেওয়া হয়েছে — নিজে নিজে চালু হবে")
+                    )
+                    tick()
+                }
             }
             .setNegativeButton(L.t("Cancel", "বাতিল"), null)
             .show()
@@ -2292,11 +2306,11 @@ class SettingsScreen(private val a: MainActivity) {
         }
         lateinit var sw: PremiumSwitch
         sw = a.toggle(checked) { v ->
-            // Build 173: freeze rechecked at tap time - the card may
-            // have been built before the lock started
-            if (Store.isActive(a) || Store.isLocProtecting(a)) {
-                sw.setCheckedImmediate(!v)
-                a.toast(L.t("Cannot change while a lock is running", "লক চলাকালীন বদলানো যাবে না"))
+            // freeze rechecked at tap time; turning ON (strengthening)
+            // stays allowed during a lock, turning OFF is refused
+            if (!v && (Store.isActive(a) || Store.isLocProtecting(a))) {
+                sw.setCheckedImmediate(true)
+                a.toast(L.t("Cannot turn off while a lock is running", "লক চলাকালীন বন্ধ করা যাবে না"))
                 return@toggle
             }
             onChange(v)
@@ -2306,7 +2320,7 @@ class SettingsScreen(private val a: MainActivity) {
             la.start()
             if (v) startPulse() else stopPulse()
         }
-        if (locked) sw.isEnabled = false
+        // not disabled while locked: ON must remain reachable
         box.addView(sw)
         if (checked) startPulse()
         box.addOnAttachStateChangeListener(object : View.OnAttachStateChangeListener {
@@ -2813,6 +2827,10 @@ class SettingsScreen(private val a: MainActivity) {
                 return@toggle
             }
             Store.settings(a).edit().putBoolean("dnd_on", v).apply()
+            // apply immediately if a lock is already protecting
+            if (Store.isSessionProtecting(a)) {
+                if (v) Dnd.apply(a) else Dnd.restore(a)
+            }
         }
         gen.addView(
             a.row(

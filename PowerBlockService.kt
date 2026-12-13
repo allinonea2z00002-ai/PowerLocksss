@@ -91,6 +91,7 @@ class PowerBlockService : AccessibilityService() {
 
     private var overlay: View? = null
     private var overlaySub: TextView? = null
+    private var overlayMsg: TextView? = null
     private var overlayAttached = false
 
     @Volatile
@@ -3268,8 +3269,13 @@ class PowerBlockService : AccessibilityService() {
         val sub = tv("", 15f, C.muted)
         sub.gravity = Gravity.CENTER
         root.addView(sub, lp(WRAP, WRAP, t = dp(8)))
+        val msg = tv("", 16f, C.mint, 1)
+        msg.gravity = Gravity.CENTER
+        msg.setPadding(dp(32), 0, dp(32), 0)
+        root.addView(msg, lp(WRAP, WRAP, t = dp(16)))
         overlay = root
         overlaySub = sub
+        overlayMsg = msg
         return root
     }
 
@@ -3280,6 +3286,9 @@ class PowerBlockService : AccessibilityService() {
         try {
             val v = ensureOverlay()
             val sessionOn = active && sessionTimeLeft()
+            blockMsg = Extra.blockMessage(this)
+            overlayMsg?.text = blockMsg
+            overlayMsg?.visibility = if (blockMsg.isBlank()) View.GONE else View.VISIBLE
             overlaySub?.text = if (locProtecting && !sessionOn) {
                 L.t("Location lock is active", "লোকেশন লক সক্রিয়")
             } else {

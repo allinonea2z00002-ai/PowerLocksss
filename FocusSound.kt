@@ -83,11 +83,31 @@ object FocusSound {
 
     // ---------- lock sound (one sound, auto-played during a lock) ----------
 
-    /** Called on lock start/end and on service restart: play iff a lock runs and a sound is chosen. */
-    @Synchronized
+    /** Called on lock start/end and on service restart: play iff the
+     * lock is actually protecting (not armed waiting) and a sound is
+     * chosen. Store state is read BEFORE taking this lock: Store's
+     * synchronized finalize calls stop() here, so reading Store inside
+     * would invert lock order and can deadlock with the Watchdog. */
     fun sync(ctx: Context) {
-        if (Store.isActive(ctx) && choice(ctx) != OFF) startInternal(ctx, explicit = false)
-        else stop()
+        val protecting = Store.isSessionProtecting(ctx)
+        val ch = choice(ctx)
+        synchronized(this) {
+            if (protecting && ch != OFF) startInternal(ctx, explicit = false)
+            else stop()
+        }
+    }
+
+    /** Restore mixer sounds left on before a restart/process death. */
+    fun restoreMix(ctx: Context) {
+        val mix = mixVolumes(ctx)
+        if (mix.isEmpty()) return
+        synchronized(this) {
+            appCtx = ctx.applicationContext
+            if (!ensureFocus(ctx)) return
+            for ((ch, vol) in mix) {
+                if (!streams.containsKey(ch)) startStream(ch, vol)
+            }
+        }
     }
 
     /** The user picked a sound in Settings: start right away even on silent/vibrate. */
@@ -297,7 +317,9 @@ object FocusSound {
             }
             return
         }
-        if (wantsPlay && Store.isActive(ctx)) startInternal(ctx, explicit = true)
+        // wantsPlay already means a protecting lock asked for sound;
+        // do not read Store inside this lock (lock-order inversion)
+        if (wantsPlay) startInternal(ctx, explicit = true)
     }
 
     /** Requests audio focus once (shared by all streams). Returns true when held. */
