@@ -308,7 +308,8 @@ object Dnd {
     fun isOn(ctx: Context): Boolean = Store.settings(ctx).getBoolean("dnd_on", false)
 
     /** Called when a lock starts: silence notifications/calls (alarms still ring). */
-    fun apply(ctx: Context) = synchronized(dndLock) {
+    fun apply(ctx: Context) {
+        synchronized(dndLock) {
         try {
             if (!isOn(ctx)) return
             val nm = ctx.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
@@ -321,10 +322,12 @@ object Dnd {
         } catch (e: Exception) {
             Log.e(TAG, "DND apply failed", e)
         }
+        }
     }
 
     /** Called when a lock ends: restore the previous interruption mode. */
-    fun restore(ctx: Context) = synchronized(dndLock) {
+    fun restore(ctx: Context) {
+        synchronized(dndLock) {
         try {
             val p = Store.lock(ctx)
             if (!p.contains("dnd_prev")) return
@@ -336,6 +339,7 @@ object Dnd {
             } // else keep dnd_prev: restored when permission returns
         } catch (e: Exception) {
             Log.e(TAG, "DND restore failed", e)
+        }
         }
     }
 
