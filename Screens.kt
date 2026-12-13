@@ -2711,6 +2711,15 @@ class SettingsScreen(private val a: MainActivity) {
         // card only shows after the secret art is drawn on the pad
         if (Extra.artRevealed(a)) {
             col.addView(a.siteBlockCard(), lp(MATCH, WRAP, b = a.dp(12)))
+            // Build 169: change the secret art (only reachable after
+            // drawing the current one, so no extra proof needed)
+            val changeArt = a.outlineBtn(L.t("Change secret art", "গোপন আর্ট বদলাও"), C.muted)
+            changeArt.setOnClickListener {
+                Store.settings(a).edit().putBoolean("art_changing", true).apply()
+                Extra.setArtRevealed(a, false)
+                a.go(3)
+            }
+            col.addView(changeArt, lp(MATCH, a.dp(48), b = a.dp(12)))
             val hide = a.outlineBtn(L.t("Hide this section", "এই সেকশন লুকান"), C.muted)
             hide.setOnClickListener { Extra.setArtRevealed(a, false); a.go(3) }
             col.addView(hide, lp(MATCH, a.dp(48), b = a.dp(12)))

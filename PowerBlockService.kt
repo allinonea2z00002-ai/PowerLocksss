@@ -859,7 +859,17 @@ class PowerBlockService : AccessibilityService() {
         val now = SystemClock.uptimeMillis()
         if (type == AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED && now - lastA11yScan < 120) return
         lastA11yScan = now
+        // Build 169: the Settings SEARCH screen is not the Accessibility
+        // page. Searching shows "powerlock" in the search box and
+        // "accessibility" in a suggestion row below it, which used to
+        // kick Home even though the user never opened the service page.
+        // A search activity class, or any editable field on screen (the
+        // search box), means this is a search screen: never kick. The
+        // real Accessibility details page has no editable field.
+        val clsEarly = e.className?.toString() ?: ""
+        if (clsEarly.contains("search", ignoreCase = true)) return
         val root = rootInActiveWindow ?: return
+        if (hasEditableNode(root)) return
         val sb = StringBuilder()
         collectVisibleText(root, sb)
         if (sb.isEmpty()) return
@@ -878,6 +888,40 @@ class PowerBlockService : AccessibilityService() {
         lastA11yAction = now
         Extra.logAttempt(this, "accessibility", e.packageName?.toString() ?: "")
         performGlobalAction(GLOBAL_ACTION_HOME)
+    }
+
+    /** True when any node in the tree is an editable text field (the
+     *  Settings search box). Bounded walk, same pattern as hasSwitchNode. */
+    private fun hasEditableNode(root: AccessibilityNodeInfo): Boolean {
+        val stack = ArrayDeque<AccessibilityNodeInfo>()
+        stack.add(root)
+        var used = 0
+        try {
+            while (stack.isNotEmpty() && used < 300) {
+                val n = stack.removeFirst()
+                used++
+                try {
+                    if (n.isEditable) return true
+                    for (i in 0 until n.childCount) {
+                        try { n.getChild(i)?.let { stack.add(it) } } catch (_: Exception) { }
+                    }
+                } catch (_: Exception) {
+                } finally {
+                    if (n !== root) {
+                        try { n.recycle() } catch (_: Exception) { }
+                    }
+                }
+            }
+        } catch (_: Exception) {
+        } finally {
+            while (stack.isNotEmpty()) {
+                val x = stack.removeFirst()
+                if (x !== root) {
+                    try { x.recycle() } catch (_: Exception) { }
+                }
+            }
+        }
+        return false
     }
 
     /** True when a Switch in the tree sits in a row that names PowerLock

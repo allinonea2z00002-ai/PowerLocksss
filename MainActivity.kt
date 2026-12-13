@@ -196,6 +196,16 @@ class MainActivity : Activity() {
 
     override fun onPause() {
         VoiceQuotes.stop() // leaving the app stops any spoken quote
+        // Build 169: the art-pad-hidden section re-hides itself whenever
+        // the app leaves the screen, so it never stays open for the next
+        // person who opens Settings. (Also fires for the one-time VPN
+        // consent dialog - redraw the art after granting it.)
+        try {
+            Extra.setArtRevealed(this, false)
+            // an unfinished art change is cancelled too - otherwise the
+            // pad would stay in set-new-art mode for whoever opens it next
+            Store.settings(this).edit().putBoolean("art_changing", false).apply()
+        } catch (_: Exception) { }
         handler.removeCallbacks(ticker)
         super.onPause()
     }
@@ -277,6 +287,14 @@ class MainActivity : Activity() {
 
     fun go(i: Int, animate: Boolean = true) {
         VoiceQuotes.stop() // leaving a screen stops any spoken quote
+        // Build 169: leaving the Settings tab re-hides the art-pad
+        // section; go(3) rebuilds within Settings keep it as drawn.
+        if (i != 3) {
+            try {
+                Extra.setArtRevealed(this, false)
+                Store.settings(this).edit().putBoolean("art_changing", false).apply()
+            } catch (_: Exception) { }
+        }
         // remember where the current tab was scrolled, before the rebuild below throws the view away
         findScroll(if (content.childCount > 0) content.getChildAt(0) else null)?.let { tabScroll[tab] = it.scrollY }
         tab = i

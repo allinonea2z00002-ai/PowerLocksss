@@ -91,7 +91,7 @@ object Extra {
 
     /** Build number, bumped on every push — shown in Settings so the user can
      * confirm which build is installed. A String because L.num takes a String. */
-    const val BUILD_ID = "168"
+    const val BUILD_ID = "169"
 
     // ---------- extend time (never reduce) ----------
 
@@ -1549,10 +1549,17 @@ fun MainActivity.siteBlockCard(): View {
     // Build 148: also locked during a location-only lock — removing a
     // blocked domain/keyword mid-lock would weaken the site block.
     val locked = Store.isActive(this) || Store.isLocProtecting(this)
+    // Build 169: while a lock is actually protecting, the three site
+    // toggles can be turned ON (stronger) but never OFF. Armed waiting
+    // does not freeze them - the phone is normal until the lock engages.
+    val protectingNow = Store.isSessionProtecting(this) || Store.isLocProtecting(this)
     val on = Extra.siteOn(this)
     lateinit var sw: PremiumSwitch
     sw = toggle(on) { v ->
-        if (v) {
+        if (!v && protectingNow) {
+            sw.setCheckedImmediate(true)
+            toast(L.t("Cannot turn off while a lock is running", "লক চলাকালীন বন্ধ করা যাবে না"))
+        } else if (v) {
             Extra.setSiteOn(this, true)
             if (SiteBlockService.vpnGranted(this)) {
                 SiteBlockService.sync(this)
@@ -1600,7 +1607,13 @@ fun MainActivity.siteBlockCard(): View {
     // second option: URL detection via the accessibility service — works
     // during a lock even when the DNS/VPN option above is off
     val urlOn = Extra.siteUrlOn(this)
-    val urlSw = toggle(urlOn) { v ->
+    lateinit var urlSw: PremiumSwitch
+    urlSw = toggle(urlOn) { v ->
+        if (!v && protectingNow) {
+            urlSw.setCheckedImmediate(true)
+            toast(L.t("Cannot turn off while a lock is running", "লক চলাকালীন বন্ধ করা যাবে না"))
+            return@toggle
+        }
         Extra.setSiteUrlOn(this, v)
         if (v) SiteBlockService.preloadBlocklist(this)
         if (v && !Perm.accessibilityOn(this)) {
@@ -1626,7 +1639,13 @@ fun MainActivity.siteBlockCard(): View {
     // too. The accessibility paths work during a lock even when the DNS
     // option above is off; the DNS path runs in the VPN when it runs.
     val kwOn = Extra.siteKwOn(this)
-    val kwSw = toggle(kwOn) { v ->
+    lateinit var kwSw: PremiumSwitch
+    kwSw = toggle(kwOn) { v ->
+        if (!v && protectingNow) {
+            kwSw.setCheckedImmediate(true)
+            toast(L.t("Cannot turn off while a lock is running", "লক চলাকালীন বন্ধ করা যাবে না"))
+            return@toggle
+        }
         Extra.setSiteKwOn(this, v)
         if (v && !Perm.accessibilityOn(this)) {
             toast(L.t("Keyword block needs accessibility — turn it on in Settings", "কিওয়ার্ড ব্লকের জন্য অ্যাক্সেসিবিলিটি লাগবে — Settings থেকে চালু করুন"))
@@ -1961,9 +1980,16 @@ fun MainActivity.artPadCard(): View {
     val c = card()
     c.addView(section(L.t("Art pad", "আর্ট প্যাড")))
     val secret = Extra.artSecret(this)
+    // Build 169: changing the secret art - the revealed section's
+    // "change" button sets this flag and hides the section; the pad then
+    // runs the two-draw setup again and replaces the old secret.
+    val changing = Store.settings(this).getBoolean("art_changing", false)
     val status = tv(
-        if (secret == null) L.t("Draw your secret art, then draw it again to set it.", "আপনার গোপন আর্ট আঁকুন, তারপর আবার আঁকুন।")
-        else L.t("Draw here.", "এখানে আঁকুন।"),
+        when {
+            changing -> L.t("Draw your new secret art, then draw it again.", "নতুন গোপন আর্ট আঁকুন, তারপর আবার আঁকুন।")
+            secret == null -> L.t("Draw your secret art, then draw it again to set it.", "আপনার গোপন আর্ট আঁকুন, তারপর আবার আঁকুন।")
+            else -> L.t("Draw here.", "এখানে আঁকুন।")
+        },
         12f, C.muted
     )
     c.addView(status, lp(MATCH, WRAP, t = dp(4)))
@@ -1978,7 +2004,7 @@ fun MainActivity.artPadCard(): View {
         } else {
             val drawn = artNormalize(artResample(raw))
             val saved = Extra.artSecret(this)
-            if (saved == null) {
+            if (saved == null || Store.settings(this).getBoolean("art_changing", false)) {
                 // setup: first draw, then confirm with the same drawing
                 val first = pending
                 if (first == null) {
@@ -1991,8 +2017,16 @@ fun MainActivity.artPadCard(): View {
                     pad.clear()
                     if (score < ART_MATCH_DIST) {
                         Extra.setArtSecret(this, artEncode(drawn))
+                        val wasChanging = Store.settings(this).getBoolean("art_changing", false)
+                        Store.settings(this).edit().putBoolean("art_changing", false).apply()
                         status.text = L.t("Draw here.", "এখানে আঁকুন।")
                         toast(L.t("Secret art set", "গোপন আর্ট সেট হয়েছে"))
+                        if (wasChanging) {
+                            // they just proved the old art to get here:
+                            // show the section again with the new secret
+                            Extra.setArtRevealed(this, true)
+                            go(3)
+                        }
                     } else {
                         toast(L.t("Did not match — draw your art again", "মিলেনি — আবার আঁকুন"))
                     }
@@ -2222,6 +2256,12 @@ fun MainActivity.uninstallProtectCard(): View {
             val remove = tv("✕", 18f, C.danger)
             remove.setPadding(dp(8), dp(8), dp(8), dp(8))
             remove.setOnClickListener {
+                // Build 169: while protecting, apps can be added to this
+                // list but never removed from it.
+                if (Store.isSessionProtecting(this) || Store.isLocProtecting(this)) {
+                    toast(L.t("Cannot remove while a lock is running", "লক চলাকালীন সরানো যাবে না"))
+                    return@setOnClickListener
+                }
                 val newSet = Extra.uninstallProtectApps(this).toMutableSet()
                 newSet.remove(pkg)
                 Extra.setUninstallProtectApps(this, newSet)
@@ -2234,7 +2274,17 @@ fun MainActivity.uninstallProtectCard(): View {
     val pick = outlineBtn(L.t("Choose apps", "অ্যাপ বাছুন"), C.primary)
     pick.setOnClickListener {
         groupAppPicker(Extra.uninstallProtectApps(this)) { newSet ->
-            Extra.setUninstallProtectApps(this, newSet)
+            // Build 169: picker is add-only while protecting - anything
+            // unticked there stays protected until the lock ends.
+            if (Store.isSessionProtecting(this) || Store.isLocProtecting(this)) {
+                val merged = Extra.uninstallProtectApps(this) + newSet
+                if (merged.size != newSet.size) {
+                    toast(L.t("While a lock runs, apps can only be added here", "লক চলাকালীন এখানে শুধু যোগ করা যাবে"))
+                }
+                Extra.setUninstallProtectApps(this, merged)
+            } else {
+                Extra.setUninstallProtectApps(this, newSet)
+            }
             go(3)
         }
     }
@@ -3333,6 +3383,17 @@ fun MainActivity.limitChoiceDialog(pkg: String, label: String, current: Int, don
     dlg()
         .setTitle(label)
         .setItems(items.toTypedArray()) { _, which ->
+            // Build 169: while protecting, a limit can be set or lowered
+            // but never raised or removed. Re-read the current value -
+            // the dialog may have been opened before the lock engaged.
+            val curNow = Extra.dailyLimit(this, pkg)
+            val chosen = if (which < options.size) options[which] else 0
+            if ((Store.isSessionProtecting(this) || Store.isLocProtecting(this)) &&
+                curNow > 0 && (chosen == 0 || chosen > curNow)
+            ) {
+                toast(L.t("Cannot raise or remove the limit while a lock is running", "লক চলাকালীন লিমিট বাড়ানো বা তোলা যাবে না"))
+                return@setItems
+            }
             if (which < options.size) {
                 Extra.setDailyLimit(this, pkg, options[which])
                 toast(L.t("Limit set: ", "লিমিট দেওয়া হয়েছে: ") + label + " — " + fmtDur(options[which] * 60_000L) + L.t(" / day", " / দিন"))

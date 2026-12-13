@@ -379,16 +379,29 @@ object NtpTime {
         }.apply { isDaemon = true }.start()
     }
 
-    /** (NTP time minus wall clock, in ms; answering host) — null when every
-     * host fails. */
+    /** (NTP time minus wall clock, in ms; answering host) — null when no
+     * trustworthy answer arrives. Build 169: every host is asked and the
+     * answers must agree. One fake reply used to poison the clock; now a
+     * single answer is accepted only after strict packet validation
+     * (queryHost), and when two or more answer, at least two must agree
+     * within 2 s - the median of the agreeing answers is used. The offset
+     * itself is never bounded against the wall clock: a tampered clock is
+     * exactly the case this exists for. */
     private fun queryOffset(): Pair<Long, String>? {
+        val answers = ArrayList<Pair<Long, String>>()
         for (host in NTP_HOSTS) {
             try {
-                queryHost(host)?.let { return it to host }
+                queryHost(host)?.let { answers.add(it to host) }
             } catch (_: Exception) {
             }
         }
-        return null
+        if (answers.isEmpty()) return null
+        if (answers.size == 1) return answers[0]
+        val sorted = answers.sortedBy { it.first }
+        val median = sorted[sorted.size / 2].first
+        val agreeing = sorted.filter { kotlin.math.abs(it.first - median) <= 2000 }
+        if (agreeing.size < 2) return null
+        return agreeing[agreeing.size / 2]
     }
 
     /** One SNTP query to one host — null when it fails or times out. */
@@ -400,10 +413,27 @@ object NtpTime {
         socket.soTimeout = TIMEOUT_MS
         try {
             val sentAt = System.currentTimeMillis()
+            // Build 169: stamp our transmit time into the request; a real
+            // server echoes it back as the originate timestamp, a blind
+            // fake reply cannot know it.
+            writeNtpTimestamp(buffer, 40, sentAt)
             socket.send(DatagramPacket(buffer, buffer.size, address, NTP_PORT))
             val response = DatagramPacket(buffer, buffer.size)
             socket.receive(response)
             val receivedAt = System.currentTimeMillis()
+            if (response.length < 48) return null
+            // packet validation: leap indicator not "alarm" (3), mode is
+            // server (4) or broadcast (5), stratum 1..15 (0 = kiss-of-death)
+            val leap = (buffer[0].toInt() shr 6) and 0x3
+            val mode = buffer[0].toInt() and 0x7
+            val stratum = buffer[1].toInt() and 0xFF
+            if (leap == 3 || (mode != 4 && mode != 5) || stratum < 1 || stratum > 15) return null
+            // originate timestamp must echo our transmit stamp exactly
+            val stamp = ByteArray(8)
+            writeNtpTimestamp(stamp, 0, sentAt)
+            for (i in 0 until 8) if (buffer[24 + i] != stamp[i]) return null
+            // a reply that took absurdly long cannot time anything
+            if (receivedAt - sentAt > TIMEOUT_MS) return null
             // transmit timestamp: bytes 40-47 (seconds + fraction since 1900)
             val seconds = ((buffer[40].toLong() and 0xFF) shl 24) or
                 ((buffer[41].toLong() and 0xFF) shl 16) or
@@ -415,10 +445,21 @@ object NtpTime {
                 (buffer[47].toLong() and 0xFF)
             val ntpMillis = (seconds - NTP_EPOCH_OFFSET) * 1000 +
                 (fraction * 1000L / 0x100000000L)
+            // sanity: the claimed time must be in a plausible era
+            // (2024..2100), whatever the phone clock says
+            if (ntpMillis < 1704067200000L || ntpMillis > 4102444800000L) return null
             return ntpMillis - (sentAt + receivedAt) / 2
         } finally {
             socket.close()
         }
+    }
+
+    /** Writes [millis] (Unix epoch) as an NTP timestamp at [off]. */
+    private fun writeNtpTimestamp(buf: ByteArray, off: Int, millis: Long) {
+        val secs = millis / 1000 + NTP_EPOCH_OFFSET
+        val frac = (millis % 1000) * 0x100000000L / 1000
+        for (i in 0 until 4) buf[off + i] = (secs shr (24 - 8 * i)).toByte()
+        for (i in 0 until 4) buf[off + 4 + i] = (frac shr (24 - 8 * i)).toByte()
     }
 }
 
