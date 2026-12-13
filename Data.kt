@@ -336,7 +336,9 @@ object Dnd {
             if (nm.isNotificationPolicyAccessGranted) {
                 nm.setInterruptionFilter(prev)
                 p.edit().remove("dnd_prev").apply()
-            } // else keep dnd_prev: restored when permission returns
+            } else {
+                // keep dnd_prev: restored when permission returns
+            }
         } catch (e: Exception) {
             Log.e(TAG, "DND restore failed", e)
         }
