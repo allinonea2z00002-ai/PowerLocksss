@@ -226,6 +226,7 @@ object Pet {
             val o = JSONObject(Store.settings(ctx).getString(KEY, "{}"))
             State(o.optInt("fed", 0), o.optInt("pet", 0), o.optLong("lf", 0L), o.optLong("lp", 0L))
         } catch (e: Exception) {
+            backupCorruptJson(Store.settings(ctx), KEY, Store.settings(ctx).getString(KEY, null))
             State(0, 0, 0L, 0L)
         }
     }
@@ -349,6 +350,7 @@ object Story {
             val arr = JSONArray(Store.settings(ctx).getString(KEY, "[]"))
             for (i in 0 until arr.length()) try { out.add(arr.getInt(i)) } catch (_: Exception) { }
         } catch (e: Exception) {
+            backupCorruptJson(Store.settings(ctx), KEY, Store.settings(ctx).getString(KEY, null))
             Log.e(TAG, "story read failed", e)
         }
         return out

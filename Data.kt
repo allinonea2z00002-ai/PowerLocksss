@@ -350,12 +350,20 @@ object Dnd {
      * block this: DND was never applied for it, and apply() re-stores
      * the then-current mode when it engages.
      */
-    fun restoreIfPending(ctx: Context) = synchronized(dndLock) {
+    fun restoreIfPending(ctx: Context) {
         try {
+            // Build 181: protecting check BEFORE dndLock - checking it
+            // inside took the Store lock while finalize (holding Store
+            // lock) waits for dndLock in restore(): deadlock.
             if (!Store.lock(ctx).contains("dnd_prev")) return
             if (Store.isSessionProtecting(ctx) || Store.isLocProtecting(ctx)) return
             if (!isGranted(ctx)) return
-            restore(ctx)
+            synchronized(dndLock) {
+                // re-check with raw prefs only (no Store lock inside)
+                val p = Store.lock(ctx)
+                if (p.getBoolean("active", false) && p.getBoolean("u_locked", true)) return
+                restore(ctx)
+            }
         } catch (e: Exception) {
             Log.e(TAG, "DND restoreIfPending failed", e)
         }
@@ -1328,12 +1336,14 @@ object Store {
                 p.edit().putString("focus_days", obj.toString()).putLong("focus_total_min", total).apply()
             } catch (e: Exception) {
                 Log.e(TAG, "focus backfill failed", e)
+                backupCorruptJson(p, "focus_days", p.getString("focus_days", null))
                 p.edit().putString("focus_days", "{}").apply()
             }
         }
         val obj = try {
             JSONObject(p.getString("focus_days", "{}"))
         } catch (e: Exception) {
+            backupCorruptJson(p, "focus_days", p.getString("focus_days", null))
             JSONObject()
         }
         fun hasDay(daysAgo: Int) = obj.optInt(dayKey(daysAgo), 0) > 0
@@ -1364,6 +1374,7 @@ object Store {
                 out[k] = obj.optInt(k, 0)
             }
         } catch (e: Exception) {
+            backupCorruptJson(p, "focus_days", p.getString("focus_days", null))
             Log.e(TAG, "focus days read failed", e)
         }
         return out
@@ -1467,9 +1478,10 @@ object Badges {
             val keys = obj.keys()
             while (keys.hasNext()) {
                 val k = keys.next()
-                out[k] = obj.getLong(k)
+                try { out[k] = obj.getLong(k) } catch (_: Exception) { }
             }
         } catch (e: Exception) {
+            backupCorruptJson(Store.lock(ctx), "badges", Store.lock(ctx).getString("badges", null))
             Log.e(TAG, "badges read failed", e)
         }
         return out

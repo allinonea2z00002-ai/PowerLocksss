@@ -189,6 +189,7 @@ object FocusSound {
                 if (obj.has(ch)) out[ch] = obj.optDouble(ch, DEFAULT_MIX_VOLUME.toDouble()).toFloat().coerceIn(0f, 1f)
             }
         } catch (e: Exception) {
+            backupCorruptJson(Store.settings(ctx), "mixer", Store.settings(ctx).getString("mixer", null))
             Log.e(TAG, "mixer read failed", e)
         }
         return out

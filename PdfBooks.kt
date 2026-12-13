@@ -146,6 +146,7 @@ object PdfBooks {
                 if (f.isNotEmpty() && f != ALL_FOLDER && f !in out) out.add(f)
             }
         } catch (e: Exception) {
+            backupCorruptJson(Store.settings(ctx), FOLDERS_KEY, Store.settings(ctx).getString(FOLDERS_KEY, null))
             Log.e(TAG, "pdf folders load failed", e)
         }
         return out
@@ -904,6 +905,7 @@ private class PdfReader(private val act: MainActivity, private val book: PdfBook
                 m[k] = o.optInt(k)
             }
         } catch (_: Exception) {
+            backupCorruptJson(prefs, key, prefs.getString(key, null))
         }
         return m
     }
@@ -930,6 +932,7 @@ private class PdfReader(private val act: MainActivity, private val book: PdfBook
                 m[k] = set
             }
         } catch (_: Exception) {
+            backupCorruptJson(prefs, "pdf_bookmarks_v1", prefs.getString("pdf_bookmarks_v1", null))
         }
         return m
     }
