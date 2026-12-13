@@ -97,7 +97,7 @@ object Extra {
 
     /** Build number, bumped on every push — shown in Settings so the user can
      * confirm which build is installed. A String because L.num takes a String. */
-    const val BUILD_ID = "175"
+    const val BUILD_ID = "176"
 
     // ---------- extend time (never reduce) ----------
 
@@ -175,7 +175,8 @@ object Extra {
         try {
             val arr = JSONArray(Store.lock(ctx).getString("attempts", "[]"))
             for (i in 0 until arr.length()) {
-                val o = arr.getJSONObject(i)
+                // Build 176: one corrupt entry must not drop the rest
+                val o = try { arr.getJSONObject(i) } catch (_: Exception) { continue }
                 out.add(Pair(o.getLong("t"), o.getString("k")))
             }
         } catch (e: Exception) {
@@ -190,7 +191,8 @@ object Extra {
         try {
             val arr = JSONArray(Store.lock(ctx).getString("attempts", "[]"))
             for (i in 0 until arr.length()) {
-                val o = arr.getJSONObject(i)
+                // Build 176: one corrupt entry must not drop the rest
+                val o = try { arr.getJSONObject(i) } catch (_: Exception) { continue }
                 out.add(DiagEvent(o.getLong("t"), o.getString("k"), o.optString("p", ""), o.optString("d", "")))
             }
         } catch (e: Exception) {
@@ -680,7 +682,8 @@ object Extra {
         try {
             val arr = JSONArray(raw)
             for (i in 0 until arr.length()) {
-                val o = arr.getJSONObject(i)
+                // Build 176: one corrupt entry must not drop the rest
+                val o = try { arr.getJSONObject(i) } catch (_: Exception) { continue }
                 val pkgs = ArrayList<String>()
                 val pa = o.optJSONArray("pkgs")
                 if (pa != null) for (j in 0 until pa.length()) pkgs.add(pa.getString(j))
@@ -737,7 +740,8 @@ object Extra {
         try {
             val arr = JSONArray(Store.settings(ctx).getString("lock_profiles", "[]"))
             for (i in 0 until arr.length()) {
-                val o = arr.getJSONObject(i)
+                // Build 176: one corrupt entry must not drop the rest
+                val o = try { arr.getJSONObject(i) } catch (_: Exception) { continue }
                 val mode = o.optString("m", UNLOCK_TIME)
                 out.add(
                     LockProfile(
@@ -906,7 +910,8 @@ object Extra {
         try {
             val arr = JSONArray(Store.settings(ctx).getString("places", "[]"))
             for (i in 0 until arr.length()) {
-                val o = arr.getJSONObject(i)
+                // Build 176: one corrupt entry must not drop the rest
+                val o = try { arr.getJSONObject(i) } catch (_: Exception) { continue }
                 out.add(
                     Place(
                         o.getLong("id"), o.getString("n"), o.getDouble("la"), o.getDouble("lo"),
@@ -1547,8 +1552,8 @@ object PlaceWatcher {
             val action = if (turningOn) L.t("lock turns on", "লক চালু হবে") else L.t("lock turns off", "লক বন্ধ হবে")
             val title = pl.name + ": " + dir + " — " + action
             val text = if (etaMin != null) {
-                if (entering) L.t("Arriving in ~$etaMin min", "পৌঁছাতে ~$etaMin মিনিট")
-                else L.t("Leaving in ~$etaMin min", "ছাড়তে ~$etaMin মিনিট")
+                if (entering) L.t("Arriving in ~", "পৌঁছাতে ~") + L.num(etaMin.toString()) + L.t(" min", " মিনিট")
+                else L.t("Leaving in ~", "ছাড়তে ~") + L.num(etaMin.toString()) + L.t(" min", " মিনিট")
             } else {
                 L.t("Boundary within 10 m", "সীমানা ১০ মিটারের মধ্যে")
             }
@@ -2547,8 +2552,15 @@ private fun MainActivity.profileEditorDialog(existing: LockProfile?) {
         .create()
     if (existing != null) {
         d.setButton(AlertDialog.BUTTON_NEUTRAL, L.t("Delete", "মুছুন")) { _, _ ->
-            Extra.deleteLockProfile(this, existing.id)
-            go(3)
+            dlg()
+                .setTitle(L.t("Delete this profile?", "এই প্রোফাইল মুছবেন?"))
+                .setMessage(existing.name)
+                .setPositiveButton(L.t("Delete", "মুছুন")) { _, _ ->
+                    Extra.deleteLockProfile(this, existing.id)
+                    go(3)
+                }
+                .setNegativeButton(L.t("Cancel", "বাতিল"), null)
+                .show()
         }
     }
     d.show()
@@ -3749,9 +3761,16 @@ private fun MainActivity.groupEditorDialog(existing: AppGroup?, done: () -> Unit
         .setNegativeButton(L.t("Cancel", "বাতিল"), null)
     if (existing != null) {
         b.setNeutralButton(L.t("Delete", "মুছুন")) { _, _ ->
-            Extra.deleteAppGroup(this, existing.id)
-            toast(L.t("Group deleted: ", "গ্রুপ মোছা হয়েছে: ") + existing.name)
-            done()
+            dlg()
+                .setTitle(L.t("Delete this group?", "এই গ্রুপ মুছবেন?"))
+                .setMessage(existing.name)
+                .setPositiveButton(L.t("Delete", "মুছুন")) { _, _ ->
+                    Extra.deleteAppGroup(this, existing.id)
+                    toast(L.t("Group deleted: ", "গ্রুপ মোছা হয়েছে: ") + existing.name)
+                    done()
+                }
+                .setNegativeButton(L.t("Cancel", "বাতিল"), null)
+                .show()
         }
     }
     b.show()
@@ -4034,7 +4053,13 @@ fun MainActivity.historyCard(): View {
             c.addView(col, lp(MATCH, WRAP, t = dp(8)))
         }
         val clear = tv(L.t("Clear history", "হিস্ট্রি মুছুন"), 13f, C.danger, 1)
-        clear.setOnClickListener { Store.clearEvents(this); go(3) }
+        clear.setOnClickListener {
+            dlg()
+                .setTitle(L.t("Clear history?", "হিস্ট্রি মুছবেন?"))
+                .setPositiveButton(L.t("Delete", "মুছুন")) { _, _ -> Store.clearEvents(this); go(3) }
+                .setNegativeButton(L.t("Cancel", "বাতিল"), null)
+                .show()
+        }
         c.addView(clear, lp(MATCH, WRAP, t = dp(10)))
     }
     return c

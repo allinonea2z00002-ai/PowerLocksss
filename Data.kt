@@ -954,7 +954,8 @@ object Store {
             if (raw == null) return out
             val arr = JSONArray(raw)
             for (i in 0 until arr.length()) {
-                val o = arr.getJSONObject(i)
+                // Build 176: one corrupt entry must not drop the rest
+                val o = try { arr.getJSONObject(i) } catch (_: Exception) { continue }
                 out.add(RoutePoint(o.getDouble("la"), o.getDouble("lo"), o.getLong("t")))
             }
         } catch (e: Exception) {
@@ -1036,7 +1037,8 @@ object Store {
         try {
             val arr = JSONArray(locData(ctx).getString("events", "[]"))
             for (i in 0 until arr.length()) {
-                val o = arr.getJSONObject(i)
+                // Build 176: one corrupt entry must not drop the rest
+                val o = try { arr.getJSONObject(i) } catch (_: Exception) { continue }
                 out.add(PlaceEvent(o.getLong("id"), o.getString("n"), o.getLong("in"), o.optLong("out", 0)))
             }
         } catch (e: Exception) {
@@ -1089,7 +1091,8 @@ object Store {
         try {
             val arr = JSONArray(lock(ctx).getString("sessions", "[]"))
             for (i in 0 until arr.length()) {
-                val o = arr.getJSONObject(i)
+                // Build 176: one corrupt entry must not drop the rest
+                val o = try { arr.getJSONObject(i) } catch (_: Exception) { continue }
                 out.add(Session(o.getLong("s"), o.getLong("e"), o.getLong("d"), o.getBoolean("ok"), o.optString("src", "manual")))
             }
         } catch (e: Exception) {
@@ -1112,7 +1115,15 @@ object Store {
             o.put("src", x.src)
             arr.put(o)
         }
-        lock(ctx).edit().putString("sessions", arr.toString()).apply()
+        val le = lock(ctx).edit().putString("sessions", arr.toString())
+        // Build 176: lifetime completed count - the 500-session trim
+        // must not rewind garden/wheel progress
+        if (s.ok) {
+            val cur = if (lock(ctx).contains("completed_total")) lock(ctx).getInt("completed_total", 0)
+            else list.count { it.ok } - 1
+            le.putInt("completed_total", cur + 1)
+        }
+        le.apply()
         if (s.ok) recordFocus(ctx, s)
         if (s.ok) saveSessionSummary(ctx, s)
         if (s.ok) Badges.check(ctx)
@@ -1235,7 +1246,9 @@ object Store {
             }
         }
         val last7 = (6 downTo 0).map { obj.optInt(dayKey(it), 0) }
-        return FocusStats(streak, p.getLong("focus_total_min", 0), sessions(ctx).count { it.ok }, last7)
+        val completedTotal = if (p.contains("completed_total")) p.getInt("completed_total", 0)
+        else sessions(ctx).count { it.ok }
+        return FocusStats(streak, p.getLong("focus_total_min", 0), completedTotal, last7)
     }
 
     /** Focus minutes per day key (a day counts when a lock completed on it). */
@@ -1290,7 +1303,8 @@ object Store {
     fun sumRange(list: List<Session>, from: Long, to: Long): Long {
         var total = 0L
         for (s in list) {
-            if (s.start >= from && s.start < to) total += s.dur
+            // Build 176: stopped-early sessions are not focus time
+            if (s.ok && s.start >= from && s.start < to) total += s.dur
         }
         return total
     }
@@ -1302,7 +1316,8 @@ object Store {
         try {
             val arr = JSONArray(settings(ctx).getString("schedules", "[]"))
             for (i in 0 until arr.length()) {
-                val o = arr.getJSONObject(i)
+                // Build 176: one corrupt entry must not drop the rest
+                val o = try { arr.getJSONObject(i) } catch (_: Exception) { continue }
                 out.add(Schedule(o.getLong("id"), o.getInt("d"), o.getInt("s"), o.getInt("e"), o.getBoolean("on")))
             }
         } catch (e: Exception) {

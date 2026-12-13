@@ -102,7 +102,11 @@ object Scheduler {
             val now = System.currentTimeMillis()
             val w = activeWindowEnd(ctx, now)
             val suppress = Store.lock(ctx).getLong("suppress", 0)
-            if (w != null && now >= suppress && !Store.isActive(ctx)) {
+            // Build 176: suppress only applies to its own window (its
+            // value is that window's end) - a stale later value must
+            // not block a new window
+            val suppressed = w != null && suppress == w
+            if (w != null && !suppressed && !Store.isActive(ctx)) {
                 Store.startSession(ctx, w - now, "schedule")
             }
         } catch (e: Exception) {

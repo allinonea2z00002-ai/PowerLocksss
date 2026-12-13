@@ -89,7 +89,8 @@ object PdfBooks {
         try {
             val arr = JSONArray(Store.settings(ctx).getString(KEY, "[]") ?: "[]")
             for (i in 0 until arr.length()) {
-                val o = arr.getJSONObject(i)
+                // Build 176: one corrupt entry must not drop the rest
+                val o = try { arr.getJSONObject(i) } catch (_: Exception) { continue }
                 out.add(
                     PdfBook(
                         id = o.optString("id"),
@@ -926,26 +927,32 @@ private class PdfReader(private val act: MainActivity, private val book: PdfBook
             pv.pageNumText = L.num((pos + 1).toString())
             // Item height follows the zoom (set here, not only at create,
             // so a zoom change re-lays-out the visible items on rebind).
-            pv.layoutParams = RecyclerView.LayoutParams(MATCH, pageItemHeight()).apply {
+            pv.layoutParams = RecyclerView.LayoutParams(MATCH, pageItemHeight(pos)).apply {
                 bottomMargin = act.dp(12)
             }
             val cached = cache[pos]
+            // Build 176: item height already scales with zoom, so the
+            // bitmap itself stays at zoom 1 - zooming it too cropped
+            // the sides with no way to pan in scroll mode
             if (cached != null && !cached.isRecycled) {
-                pv.setPageBitmap(cached, zoomPct / 100f, false)
+                pv.setPageBitmap(cached, 1f, false)
             } else {
-                pv.setPageBitmap(null, zoomPct / 100f, false)
+                pv.setPageBitmap(null, 1f, false)
                 renderScrollPage(pos)
             }
         }
 
         override fun onViewRecycled(h: Holder) {
-            h.pv.setPageBitmap(null, zoomPct / 100f, false)
+            h.pv.setPageBitmap(null, 1f, false)
         }
     }
 
-    /** Height of one scroll item at the current zoom. */
-    private fun pageItemHeight(): Int {
-        return (screenW * pageAspect * zoomPct / 100f).toInt().coerceAtLeast(1)
+    /** Height of one scroll item at the current zoom. Build 176:
+     * mixed-size PDFs use each rendered page's own aspect. */
+    private fun pageItemHeight(pos: Int = pageIndex): Int {
+        val b = cache[pos]
+        val aspect = if (b != null && !b.isRecycled && b.width > 0) b.height.toFloat() / b.width else pageAspect
+        return (screenW * aspect * zoomPct / 100f).toInt().coerceAtLeast(1)
     }
 
     /** Renders one scroll page lazily on a background thread. The bitmap
@@ -972,7 +979,7 @@ private class PdfReader(private val act: MainActivity, private val book: PdfBook
                 // references — a recycled bitmap can never be left on screen.
                 val holder = scrollRv?.findViewHolderForAdapterPosition(pos)
                     as? PdfScrollAdapter.Holder
-                holder?.pv?.setPageBitmap(bmp, zoomPct / 100f, false)
+                holder?.pv?.setPageBitmap(bmp, 1f, false)
                 cachePut(pos, bmp)
             }
         }.start()
@@ -1358,11 +1365,25 @@ private class PdfReader(private val act: MainActivity, private val book: PdfBook
             L.t("Page ", "পৃষ্ঠা ") + L.num((it + 1).toString()) +
                 if (it == pageIndex) L.t(" (current)", " (এখন এখানে)") else ""
         }.toTypedArray()
-        act.dlg()
-            .setTitle(L.t("Bookmarks", "বুকমার্ক"))
-            .setItems(items) { _, which -> goToPage(pages[which]) }
+        // Build 176: long-press deletes a bookmark; jumping closes the
+        // settings sheet so the page is actually visible
+        val d = act.dlg()
+            .setTitle(L.t("Bookmarks — long-press to delete", "বুকমার্ক — মুছতে চেপে ধরুন"))
+            .setItems(items) { _, which ->
+                updateSheetOpen(false)
+                goToPage(pages[which])
+            }
             .setNegativeButton(L.t("Close", "বন্ধ করুন"), null)
-            .show()
+            .create()
+        d.show()
+        d.listView?.setOnItemLongClickListener { _, _, which, _ ->
+            bookmarks[book.id]?.remove(pages[which])
+            saveBookmarks()
+            updateChrome()
+            act.toast(L.t("Bookmark removed", "বুকমার্ক সরানো হয়েছে"))
+            d.dismiss()
+            true
+        }
     }
 
     private fun toggleBookmark() {

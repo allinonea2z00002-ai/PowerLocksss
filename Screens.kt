@@ -248,6 +248,10 @@ class HomeScreen(private val a: MainActivity) {
         // daily routine: task checklist + consequence lock
         col.addView(a.routineCard(), lp(MATCH, WRAP, t = a.dp(14)))
 
+        // Build 176: pet + lucky wheel were built but unreachable
+        col.addView(a.petCard(), lp(MATCH, WRAP, t = a.dp(14)))
+        col.addView(a.wheelCard(), lp(MATCH, WRAP, t = a.dp(14)))
+
         refreshChips()
         refreshModeChips()
         tick()
@@ -618,10 +622,16 @@ class HomeScreen(private val a: MainActivity) {
             val ends = fmtClock(now + sel)
             val mode = unlockMode()
             val dest = unlockDest()
+            // Build 176: preview follows the destination place's rule
+            val destRule = if (dest == null) null else Extra.places(a).firstOrNull {
+                kotlin.math.abs(it.lat - dest.lat) < 0.001 && kotlin.math.abs(it.lng - dest.lng) < 0.001
+            }?.mode
             previewText.text = when {
-                mode == UNLOCK_LOC && dest != null -> L.t("Opens when you arrive at ${dest.name}", "লক খুলবে: ${dest.name} পৌঁছালে")
+                mode == UNLOCK_LOC && dest != null && destRule == PLACE_MODE_OUTSIDE ->
+                    L.t("Locks when you leave ${dest.name}, opens when you return", "${dest.name} থেকে বেরোলেই লক হবে, ফিরলে খুলবে")
+                mode == UNLOCK_LOC && dest != null -> L.t("Locks at ${dest.name}, opens when you leave", "${dest.name}-এ লক হবে, বেরোলে খুলবে")
                 mode == UNLOCK_LOC -> L.t("Choose a destination on the map", "ম্যাপে গন্তব্য বাছুন")
-                mode == UNLOCK_EITHER && dest != null -> L.t("Duration ${fmtDur(sel)} · ends at $ends or at ${dest.name}", "সময় ${fmtDur(sel)} · শেষ হবে $ends অথবা ${dest.name} পৌঁছালে")
+                mode == UNLOCK_EITHER && dest != null -> L.t("Duration ${fmtDur(sel)} · ends at $ends or crossing ${dest.name} boundary", "সময় ${fmtDur(sel)} · শেষ হবে $ends অথবা ${dest.name}-এর সীমানা পার হলে")
                 mode == UNLOCK_EITHER -> L.t("Duration ${fmtDur(sel)} · ends at $ends · choose a destination on the map", "সময় ${fmtDur(sel)} · শেষ হবে $ends · ম্যাপে গন্তব্য বাছুন")
                 else -> L.t("Duration ${fmtDur(sel)} · ends at $ends", "সময় ${fmtDur(sel)} · শেষ হবে $ends")
             }
@@ -999,8 +1009,8 @@ class HomeScreen(private val a: MainActivity) {
         val initiallyLocked = mode == UNLOCK_EITHER || if (ruleOutside) !alreadyThere else alreadyThere
         val ruleText = when {
             ruleOutside && alreadyThere -> L.t(
-                "The lock will not start yet — it turns on by itself when you go ${fmtDistM(dest.radius.toFloat())} away from ${dest.name}, and opens and ends when you come back.",
-                "লকটা এখন চালু হবে না — ${dest.name} থেকে ${fmtDistM(dest.radius.toFloat())} দূরে গেলেই নিজে লক হবে, আবার ফিরলে খুলে লক শেষ হবে।"
+                "The lock will not start yet — it turns on by itself when you go about ${fmtDistM(dest.radius * 1.3f)} away from ${dest.name}, and opens and ends when you come back.",
+                "লকটা এখন চালু হবে না — ${dest.name} থেকে প্রায় ${fmtDistM(dest.radius * 1.3f)} দূরে গেলেই নিজে লক হবে, আবার ফিরলে খুলে লক শেষ হবে।"
             )
             ruleOutside -> L.t(
                 "The power menu will stay blocked until you arrive at ${dest.name} (within ${fmtDistM(dest.radius.toFloat())}).",
@@ -1017,8 +1027,8 @@ class HomeScreen(private val a: MainActivity) {
         }
         val body = if (mode == UNLOCK_EITHER) {
             L.t(
-                "The lock starts now. It opens after $d (at $ends) or when you cross ${fmtDistM(dest.radius.toFloat())} from ${dest.name} — whichever comes first.",
-                "লক এখনই চালু হবে। $d পর ($ends) অথবা ${dest.name} থেকে ${fmtDistM(dest.radius.toFloat())} পার হলেই খুলবে — যেটা আগে হয়।"
+                "The lock starts now. It opens after $d (at $ends) or when you cross about ${fmtDistM(dest.radius * 1.3f)} from ${dest.name} — whichever comes first.",
+                "লক এখনই চালু হবে। $d পর ($ends) অথবা ${dest.name} থেকে প্রায় ${fmtDistM(dest.radius * 1.3f)} পার হলেই খুলবে — যেটা আগে হয়।"
             )
         } else {
             ruleText

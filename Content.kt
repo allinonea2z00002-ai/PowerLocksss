@@ -171,7 +171,8 @@ object FunFacts {
 
     /** Today's fact (same all day) plus the user's tap offset. */
     fun current(ctx: Context): String {
-        val day = System.currentTimeMillis() / 86_400_000L
+        // Build 176: local midnight, not UTC (which flipped at 6am)
+        val day = Store.dayStart(System.currentTimeMillis(), 0) / 86_400_000L
         val off = Store.settings(ctx).getInt("fun_fact_off", 0)
         val q = ALL[((day + off) % ALL.size).toInt()]
         return L.t(q.first, q.second)
