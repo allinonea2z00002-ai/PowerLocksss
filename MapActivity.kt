@@ -635,6 +635,11 @@ class MapActivity : Activity() {
         PlaceWatcher.sync(this)
         PlaceWatcher.checkNow(this)
         val pl = places[idx]
+        // Build 173: a switched-off place cannot become the destination
+        if (!pl.enabled) {
+            toast(L.t("${pl.name} is switched off — turn it on first", "${pl.name} বন্ধ করা আছে — আগে চালু করুন"))
+            return
+        }
         Store.saveUnlockDest(this, UnlockTarget(pl.lat, pl.lng, pl.radius, pl.name))
         toast(L.t("Unlock destination set: ", "গন্তব্য সেট হয়েছে: ") + pl.name)
         finish()

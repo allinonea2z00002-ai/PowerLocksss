@@ -946,6 +946,10 @@ class PremiumSwitch(ctx: Context) : View(ctx) {
     }
 
     fun setCheckedImmediate(v: Boolean) {
+        // Build 173: cancel the running animation, otherwise it keeps
+        // drawing the switch toward the refused state
+        anim?.cancel()
+        anim = null
         checked = v
         f = if (v) 1f else 0f
         invalidate()

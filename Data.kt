@@ -502,6 +502,27 @@ object Store {
      * clock. Build 141: no give-up — after a reboot with no internet the
      * lock keeps waiting for network time instead of ending on the wall
      * clock, so changing the date/time cannot end the lock. */
+    /** Build 173: true when the phone rebooted since the session
+     * started. The elapsed clock alone cannot tell: after a reboot its
+     * value can pass the old startElapsed again and the stale anchors
+     * look valid (a 15-day lock could restart at ~15 days). The system
+     * boot count is exact; elapsed-backwards stays as fallback for
+     * sessions saved before this build. */
+    fun rebootedSinceStart(ctx: Context): Boolean {
+        val p = lock(ctx)
+        val savedBoot = p.getInt("boot_count", -1)
+        if (savedBoot >= 0) {
+            val nowBoot = try {
+                android.provider.Settings.Global.getInt(ctx.contentResolver, android.provider.Settings.Global.BOOT_COUNT, -1)
+            } catch (e: Exception) {
+                -1
+            }
+            if (nowBoot >= 0) return nowBoot != savedBoot
+        }
+        val startElapsed = p.getLong("startElapsed", 0)
+        return startElapsed > 0 && SystemClock.elapsedRealtime() < startElapsed
+    }
+
     fun needsNtpCheck(ctx: Context): Boolean {
         if (!settings(ctx).getBoolean("ntp_on", true)) return false
         val p = lock(ctx)
@@ -509,7 +530,7 @@ object Store {
         val startElapsed = p.getLong("startElapsed", 0)
         if (startElapsed <= 0) return false
         // no reboot: the elapsed clock decides, NTP is irrelevant
-        if (SystemClock.elapsedRealtime() >= startElapsed) return false
+        if (!rebootedSinceStart(ctx)) return false
         // fresh offset already? nothing to wait for
         if (ntpOffset(ctx) != null) return false
         return true
@@ -525,7 +546,7 @@ object Store {
         if (!p.getBoolean("active", false)) return 0
         val endElapsed = p.getLong("endElapsed", 0)
         val startElapsed = p.getLong("startElapsed", 0)
-        if (endElapsed > 0 && startElapsed > 0) {
+        if (endElapsed > 0 && startElapsed > 0 && !rebootedSinceStart(ctx)) {
             val nowElapsed = SystemClock.elapsedRealtime()
             if (nowElapsed >= startElapsed) return (endElapsed - nowElapsed).coerceAtLeast(0)
         }
@@ -559,7 +580,7 @@ object Store {
         val startElapsed = p.getLong("startElapsed", 0)
         if (endElapsed > 0 && startElapsed > 0) {
             val nowElapsed = SystemClock.elapsedRealtime()
-            if (nowElapsed >= startElapsed) return nowElapsed < endElapsed
+            if (!rebootedSinceStart(ctx) && nowElapsed >= startElapsed) return nowElapsed < endElapsed
             // Build 142: reboot since the session started. When the NTP
             // toggle is ON and no trusted network-time offset exists for
             // this boot, the wall clock cannot be trusted — the user may
@@ -771,6 +792,14 @@ object Store {
             .putLong("end", now + durationMs)
             .putLong("startElapsed", SystemClock.elapsedRealtime())
             .putLong("endElapsed", SystemClock.elapsedRealtime() + durationMs)
+            .putInt(
+                "boot_count",
+                try {
+                    android.provider.Settings.Global.getInt(ctx.contentResolver, android.provider.Settings.Global.BOOT_COUNT, -1)
+                } catch (e: Exception) {
+                    -1
+                }
+            )
             .putLong("total", durationMs)
             .putString("src", src)
             .putLong("lastDone", 0)

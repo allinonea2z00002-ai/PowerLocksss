@@ -97,7 +97,7 @@ object Extra {
 
     /** Build number, bumped on every push — shown in Settings so the user can
      * confirm which build is installed. A String because L.num takes a String. */
-    const val BUILD_ID = "172"
+    const val BUILD_ID = "173"
 
     // ---------- extend time (never reduce) ----------
 
@@ -1101,6 +1101,10 @@ object PlaceWatcher {
     // resets the count, which is the safe direction.
     private var arrivalHits = 0
     private var arrivalTargetKey: String? = null
+    // Build 173: the same fix arriving through two paths (watcher +
+    // last-known tick) counted twice, so one jittered fix could flip
+    // the lock. Only a strictly newer fix may count as the second hit.
+    private var lastArrivalFixTime = 0L
 
     // Build 158: location updates need 20-30 m of movement, so a phone
     // sitting still never re-evaluates — the lock state froze (user video
@@ -1259,7 +1263,7 @@ object PlaceWatcher {
         if (!Store.isActive(ctx)) { arrivalHits = 0; arrivalTargetKey = null; return }
         // Build 147: a new destination restarts the count.
         val key = "${target.lat},${target.lng}"
-        if (key != arrivalTargetKey) { arrivalTargetKey = key; arrivalHits = 0 }
+        if (key != arrivalTargetKey) { arrivalTargetKey = key; arrivalHits = 0; lastArrivalFixTime = 0L }
         val res = FloatArray(1)
         Location.distanceBetween(loc.latitude, loc.longitude, target.lat, target.lng, res)
         // Build 155: Home reads this for the big distance display.
@@ -1283,6 +1287,8 @@ object PlaceWatcher {
         if (Store.unlockMode(ctx) == UNLOCK_EITHER) {
             val crossed = if (Store.sessionStartInside(ctx)) outside else inside
             if (!crossed) { arrivalHits = 0; return }
+            if (loc.time <= lastArrivalFixTime) return
+            lastArrivalFixTime = loc.time
             arrivalHits++
             if (arrivalHits < 2) return
             arrivalHits = 0
@@ -1292,7 +1298,10 @@ object PlaceWatcher {
         val wantLocked = if (ruleOutside) outside else inside
         if (wantLocked == Store.sessionLocked(ctx)) { arrivalHits = 0; return }
         // Build 147: one jittered fix must not flip the lock — need 2
-        // consecutive fixes agreeing on the change.
+        // consecutive fixes agreeing on the change. Build 173: the two
+        // fixes must be distinct (see lastArrivalFixTime).
+        if (loc.time <= lastArrivalFixTime) return
+        lastArrivalFixTime = loc.time
         arrivalHits++
         if (arrivalHits < 2) return
         arrivalHits = 0
@@ -1632,11 +1641,13 @@ fun MainActivity.siteBlockCard(): View {
     // Build 169: while a lock is actually protecting, the three site
     // toggles can be turned ON (stronger) but never OFF. Armed waiting
     // does not freeze them - the phone is normal until the lock engages.
-    val protectingNow = Store.isSessionProtecting(this) || Store.isLocProtecting(this)
+    // Build 173: rechecked at tap time, not captured when the card was
+    // built - a lock starting while Settings sits open must freeze too
+    fun protectingNow() = Store.isSessionProtecting(this) || Store.isLocProtecting(this)
     val on = Extra.siteOn(this)
     lateinit var sw: PremiumSwitch
     sw = toggle(on) { v ->
-        if (!v && protectingNow) {
+        if (!v && protectingNow()) {
             sw.setCheckedImmediate(true)
             toast(L.t("Cannot turn off while a lock is running", "লক চলাকালীন বন্ধ করা যাবে না"))
         } else if (v) {
@@ -1689,7 +1700,7 @@ fun MainActivity.siteBlockCard(): View {
     val urlOn = Extra.siteUrlOn(this)
     lateinit var urlSw: PremiumSwitch
     urlSw = toggle(urlOn) { v ->
-        if (!v && protectingNow) {
+        if (!v && protectingNow()) {
             urlSw.setCheckedImmediate(true)
             toast(L.t("Cannot turn off while a lock is running", "লক চলাকালীন বন্ধ করা যাবে না"))
             return@toggle
@@ -1721,7 +1732,7 @@ fun MainActivity.siteBlockCard(): View {
     val kwOn = Extra.siteKwOn(this)
     lateinit var kwSw: PremiumSwitch
     kwSw = toggle(kwOn) { v ->
-        if (!v && protectingNow) {
+        if (!v && protectingNow()) {
             kwSw.setCheckedImmediate(true)
             toast(L.t("Cannot turn off while a lock is running", "লক চলাকালীন বন্ধ করা যাবে না"))
             return@toggle
@@ -2551,7 +2562,16 @@ fun MainActivity.focusCard(): View {
     val st = Store.settings(this)
     // Build 148: also locked during a location-only lock.
     val locked = Store.isActive(this) || Store.isLocProtecting(this)
-    val sw = toggle(st.getBoolean("focus_on", false)) { v -> st.edit().putBoolean("focus_on", v).apply() }
+    lateinit var sw: PremiumSwitch
+    sw = toggle(st.getBoolean("focus_on", false)) { v ->
+        // Build 173: freeze rechecked at tap time
+        if (!v && (Store.isActive(this) || Store.isLocProtecting(this))) {
+            sw.setCheckedImmediate(true)
+            toast(L.t("Cannot turn off while a lock is running", "লক চলাকালীন বন্ধ করা যাবে না"))
+            return@toggle
+        }
+        st.edit().putBoolean("focus_on", v).apply()
+    }
     if (locked) sw.isEnabled = false
     c.addView(
         row(
@@ -2646,7 +2666,15 @@ fun MainActivity.protectionIntroCard(): View {
     val st = Store.settings(this)
     // Build 148: also locked during a location-only lock.
     val locked = Store.isActive(this) || Store.isLocProtecting(this)
-    val sw = toggle(Extra.appBlockOn(this)) { v -> st.edit().putBoolean("ab_on", v).apply() }
+    lateinit var sw: PremiumSwitch
+    sw = toggle(Extra.appBlockOn(this)) { v ->
+        if (!v && (Store.isActive(this) || Store.isLocProtecting(this))) {
+            sw.setCheckedImmediate(true)
+            toast(L.t("Cannot turn off while a lock is running", "লক চলাকালীন বন্ধ করা যাবে না"))
+            return@toggle
+        }
+        st.edit().putBoolean("ab_on", v).apply()
+    }
     if (locked) sw.isEnabled = false
     c.addView(
         row(
@@ -2739,7 +2767,14 @@ fun MainActivity.whitelistCard(): View {
     val row = LinearLayout(this)
     row.gravity = Gravity.CENTER_VERTICAL
     row.addView(tv(L.t("Whitelist mode", "হোয়াইটলিস্ট মোড"), 16f, C.text, 1), lp(0, WRAP, weight = 1f))
-    val sw = toggle(Extra.whitelistOn(this)) { v ->
+    lateinit var sw: PremiumSwitch
+    sw = toggle(Extra.whitelistOn(this)) { v ->
+        // whitelist changes either way weaken/alter a running lock
+        if (Store.isActive(this) || Store.isLocProtecting(this)) {
+            sw.setCheckedImmediate(Extra.whitelistOn(this))
+            toast(L.t("Cannot change while a lock is running", "লক চলাকালীন বদলানো যাবে না"))
+            return@toggle
+        }
         Store.settings(this).edit().putBoolean("whitelist_on", v).apply()
         go(4)
     }
@@ -2751,6 +2786,13 @@ fun MainActivity.whitelistCard(): View {
     if (locked) pick.isEnabled = false
     pick.setOnClickListener {
         groupAppPicker(Extra.whitelistApps(this)) { newSet ->
+            // Build 173: recheck at save time - the picker may have been
+            // open when the lock started
+            if (Store.isActive(this) || Store.isLocProtecting(this)) {
+                toast(L.t("Cannot change while a lock is running", "লক চলাকালীন বদলানো যাবে না"))
+                go(4)
+                return@groupAppPicker
+            }
             Extra.setWhitelistApps(this, newSet)
             go(4)
         }
@@ -2836,7 +2878,10 @@ fun MainActivity.installAllowCard(): View {
             remove.setPadding(dp(8), dp(8), dp(8), dp(8))
             if (locked) remove.alpha = 0.3f
             remove.setOnClickListener {
-                if (locked) return@setOnClickListener
+                if (Store.isActive(this) || Store.isLocProtecting(this)) {
+                    toast(L.t("Cannot change while a lock is running", "লক চলাকালীন বদলানো যাবে না"))
+                    return@setOnClickListener
+                }
                 val newSet = Extra.installAllowApps(this).toMutableSet()
                 newSet.remove(pkg)
                 Extra.setInstallAllowApps(this, newSet)
@@ -2849,7 +2894,10 @@ fun MainActivity.installAllowCard(): View {
     val add = outlineBtn(L.t("Add by package name", "প্যাকেজ নাম দিয়ে অ্যাড করুন"), C.primary)
     if (locked) add.isEnabled = false
     add.setOnClickListener {
-        if (locked) return@setOnClickListener
+        if (Store.isActive(this) || Store.isLocProtecting(this)) {
+            toast(L.t("Cannot change while a lock is running", "লক চলাকালীন বদলানো যাবে না"))
+            return@setOnClickListener
+        }
         val input = edit(L.t("Package name, e.g. com.example.app", "প্যাকেজ নাম, যেমন com.example.app"), false)
         // Build 170: the installer shows the app name, so remember it too -
         // without it a not-yet-installed app can never be recognised.
@@ -3186,6 +3234,20 @@ private fun MainActivity.showAppBlockPicker(
         )
         .setView(body)
         .setPositiveButton(L.t("Save", "সংরক্ষণ")) { _, _ ->
+            // Build 173: the lock may have started while this picker was
+            // open - then saving is add-only, whatever was unticked stays
+            val protectingAtSave = Store.isSessionProtecting(this) || Store.isLocProtecting(this)
+            if (protectingAtSave) {
+                val current = when (mode) {
+                    "full" -> Extra.appBlockFull(this)
+                    "msg" -> Extra.appBlockMsg(this)
+                    else -> Extra.appBlockReels(this)
+                }
+                if (!chosen.containsAll(current)) {
+                    toast(L.t("While a lock runs, apps can only be added here", "লক চলাকালীন এখানে শুধু যোগ করা যাবে"))
+                }
+                chosen.addAll(current)
+            }
             // an app can only be in one list: full block wins over reels block;
             // the search list is independent (an app can block both its feed and its search),
             // manually added package names (not installed, so not in the picker)
@@ -3195,7 +3257,7 @@ private fun MainActivity.showAppBlockPicker(
                 "full" -> {
                     val keep = Extra.appBlockFull(this).filter { it in manual }
                     Extra.setAppBlockFull(this, chosen + keep)
-                    Extra.setAppBlockReels(this, Extra.appBlockReels(this) - chosen)
+                    if (!protectingAtSave) Extra.setAppBlockReels(this, Extra.appBlockReels(this) - chosen)
                 }
                 "msg" -> {
                     val keep = Extra.appBlockMsg(this).filter { it in manual }
@@ -3204,7 +3266,8 @@ private fun MainActivity.showAppBlockPicker(
                 else -> {
                     val keep = Extra.appBlockReels(this).filter { it in manual }
                     Extra.setAppBlockReels(this, chosen + keep)
-                    Extra.setAppBlockFull(this, Extra.appBlockFull(this) - chosen)
+                    // never downgrade full->reels while protecting
+                    if (!protectingAtSave) Extra.setAppBlockFull(this, Extra.appBlockFull(this) - chosen)
                 }
             }
             done()

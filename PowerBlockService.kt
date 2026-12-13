@@ -608,7 +608,8 @@ class PowerBlockService : AccessibilityService() {
     private fun sessionTimeLeft(): Boolean {
         if (endElapsedAt > 0 && startElapsedAt > 0) {
             val nowElapsed = SystemClock.elapsedRealtime()
-            if (nowElapsed >= startElapsedAt) return nowElapsed < endElapsedAt
+            // Build 173: boot-count reboot check, same as Store
+            if (!Store.rebootedSinceStart(this) && nowElapsed >= startElapsedAt) return nowElapsed < endElapsedAt
             if (Store.needsNtpCheck(this)) return true
             return Store.realNow(this) < endAt
         }
@@ -817,7 +818,13 @@ class PowerBlockService : AccessibilityService() {
             if (now - lastGuardScan < 120) return
             lastGuardScan = now
         }
+        // Build 173: same search-screen exclusion as the accessibility
+        // guard (build 169 missed this one) - searching Settings shows
+        // "PowerLock" in results without opening any protected page
+        val cls = e.className?.toString() ?: ""
+        if (cls.contains("search", ignoreCase = true)) return
         val root = rootInActiveWindow ?: return
+        if (hasEditableNode(root)) return
         if (root.findAccessibilityNodeInfosByText("PowerLock").isNotEmpty() && now - lastAction >= 300) {
             lastAction = now
             Extra.logAttempt(this, "settings", e.packageName?.toString() ?: "")

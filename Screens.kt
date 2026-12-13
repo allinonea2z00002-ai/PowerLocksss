@@ -907,22 +907,44 @@ class HomeScreen(private val a: MainActivity) {
         var target: UnlockTarget = dest
         var rule = PLACE_MODE_OUTSIDE
         var bestGap = Float.MAX_VALUE
+        var matchedDisabled: Place? = null
         for (pl in Extra.places(a)) {
             val res = FloatArray(1)
             Location.distanceBetween(dest.lat, dest.lng, pl.lat, pl.lng, res)
             if (res[0] <= dest.radius + pl.radius && res[0] < bestGap) {
+                if (!pl.enabled) {
+                    // Build 173: a switched-off place must not silently
+                    // become the destination with its rule
+                    if (res[0] < 100f) matchedDisabled = pl
+                    continue
+                }
                 bestGap = res[0]
                 target = UnlockTarget(pl.lat, pl.lng, pl.radius, pl.name)
                 rule = pl.mode
             }
         }
+        val disabledDest = matchedDisabled
+        if (disabledDest != null && bestGap == Float.MAX_VALUE) {
+            a.toast(L.t(
+                "${disabledDest.name} is switched off — turn it on in Settings or pick another destination",
+                "${disabledDest.name} বন্ধ করা আছে — সেটিংসে চালু করুন অথবা অন্য গন্তব্য বাছুন"
+            ))
+            return
+        }
         Extra.currentLocation(a) { loc ->
-            var alreadyThere = false
-            if (loc != null) {
-                val res = FloatArray(1)
-                Location.distanceBetween(loc.latitude, loc.longitude, target.lat, target.lng, res)
-                alreadyThere = res[0] <= target.radius
+            // Build 173: no trustworthy fix = do not guess the start
+            // side. Guessing "outside" made an either lock given at
+            // home open by itself on the first real fix.
+            if (loc == null || (loc.hasAccuracy() && loc.accuracy > 200f) || Extra.isMockFix(loc)) {
+                a.toast(L.t(
+                    "Location not found — turn on GPS and try again",
+                    "অবস্থান পাওয়া যাচ্ছে না — GPS চালু করে আবার চেষ্টা করুন"
+                ))
+                return@currentLocation
             }
+            val res = FloatArray(1)
+            Location.distanceBetween(loc.latitude, loc.longitude, target.lat, target.lng, res)
+            val alreadyThere = res[0] <= target.radius
             startLocationSession(mode, target, rule, alreadyThere)
         }
     }
@@ -2256,7 +2278,15 @@ class SettingsScreen(private val a: MainActivity) {
             p.start()
             pulser = p
         }
-        val sw = a.toggle(checked) { v ->
+        lateinit var sw: PremiumSwitch
+        sw = a.toggle(checked) { v ->
+            // Build 173: freeze rechecked at tap time - the card may
+            // have been built before the lock started
+            if (Store.isActive(a) || Store.isLocProtecting(a)) {
+                sw.setCheckedImmediate(!v)
+                a.toast(L.t("Cannot change while a lock is running", "লক চলাকালীন বদলানো যাবে না"))
+                return@toggle
+            }
             onChange(v)
             val la = ValueAnimator.ofFloat(glow.level, if (v) 1f else 0f)
             la.duration = 300
