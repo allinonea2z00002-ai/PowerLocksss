@@ -46,8 +46,10 @@ object FocusNotes {
     /** Newest first. */
     fun list(ctx: Context): List<FocusNote> {
         val out = ArrayList<FocusNote>()
+        var raw: String? = null
         try {
-            val arr = JSONArray(Store.settings(ctx).getString(KEY, "[]"))
+            raw = Store.settings(ctx).getString(KEY, "[]")
+            val arr = JSONArray(raw ?: "[]")
             for (i in 0 until arr.length()) {
                 try {
                     val o = arr.getJSONObject(i)
@@ -55,6 +57,7 @@ object FocusNotes {
                 } catch (_: Exception) { continue }
             }
         } catch (e: Exception) {
+            backupCorruptJson(Store.settings(ctx), KEY, raw)
             Log.e(TAG, "focus notes read failed", e)
         }
         return out
@@ -207,8 +210,10 @@ object TimeCapsules {
     /** Newest first. */
     fun list(ctx: Context): List<Capsule> {
         val out = ArrayList<Capsule>()
+        var raw: String? = null
         try {
-            val arr = JSONArray(Store.settings(ctx).getString(KEY, "[]"))
+            raw = Store.settings(ctx).getString(KEY, "[]")
+            val arr = JSONArray(raw ?: "[]")
             for (i in 0 until arr.length()) {
                 try {
                     val o = arr.getJSONObject(i)
@@ -221,6 +226,7 @@ object TimeCapsules {
                 } catch (_: Exception) { continue }
             }
         } catch (e: Exception) {
+            backupCorruptJson(Store.settings(ctx), KEY, raw)
             Log.e(TAG, "capsules read failed", e)
         }
         return out

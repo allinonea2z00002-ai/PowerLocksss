@@ -72,9 +72,17 @@ object Routine {
     fun setOn(ctx: Context, on: Boolean) {
         Store.settings(ctx).edit().putBoolean(KEY_ON, on).apply()
         // Turning off settles yesterday only: today stays open, so
-        // off->on the same day does not forgive today's tasks
+        // off->on the same day does not forgive today's tasks.
+        // But a yesterday that was fully done keeps its "full" credit:
+        // settling it as "off" here (before checkDayEnd ever ran) would
+        // erase a completed day from the full-days count.
         if (!on) {
-            if (!settled(ctx).containsKey(Store.dayKey(1))) markSettled(ctx, Store.dayKey(1), "off")
+            val yday = Store.dayKey(1)
+            if (!settled(ctx).containsKey(yday)) {
+                val snap = snapshotFor(ctx, yday)
+                val full = !snap.isNullOrEmpty() && snap.all { it in doneIds(ctx, yday) }
+                markSettled(ctx, yday, if (full) "full" else "off")
+            }
         }
         // Enabling starts the record today, so the first day is covered
         // from the moment the user opts in.
@@ -85,8 +93,10 @@ object Routine {
 
     fun list(ctx: Context): List<RoutineTask> {
         val out = ArrayList<RoutineTask>()
+        var raw: String? = null
         try {
-            val arr = JSONArray(Store.settings(ctx).getString(KEY_TASKS, "[]"))
+            raw = Store.settings(ctx).getString(KEY_TASKS, "[]")
+            val arr = JSONArray(raw ?: "[]")
             for (i in 0 until arr.length()) {
                 try {
                     val o = arr.getJSONObject(i)
@@ -94,6 +104,7 @@ object Routine {
                 } catch (_: Exception) { continue }
             }
         } catch (e: Exception) {
+            backupCorruptJson(Store.settings(ctx), KEY_TASKS, raw)
             Log.e(TAG, "routine tasks read failed", e)
         }
         return out
@@ -146,8 +157,10 @@ object Routine {
 
     private fun readIdMap(ctx: Context, key: String): MutableMap<String, MutableList<Long>> {
         val out = HashMap<String, MutableList<Long>>()
+        var raw: String? = null
         try {
-            val obj = JSONObject(Store.settings(ctx).getString(key, "{}"))
+            raw = Store.settings(ctx).getString(key, "{}")
+            val obj = JSONObject(raw ?: "{}")
             val keys = obj.keys()
             while (keys.hasNext()) {
                 val k = keys.next()
@@ -159,6 +172,7 @@ object Routine {
                 } catch (_: Exception) { continue }
             }
         } catch (e: Exception) {
+            backupCorruptJson(Store.settings(ctx), key, raw)
             Log.e(TAG, "routine $key read failed", e)
         }
         return out
@@ -220,14 +234,17 @@ object Routine {
      * the consequence lock started. A settled day is never re-evaluated. */
     fun settled(ctx: Context): Map<String, String> {
         val out = HashMap<String, String>()
+        var raw: String? = null
         try {
-            val obj = JSONObject(Store.settings(ctx).getString(KEY_SETTLED, "{}"))
+            raw = Store.settings(ctx).getString(KEY_SETTLED, "{}")
+            val obj = JSONObject(raw ?: "{}")
             val keys = obj.keys()
             while (keys.hasNext()) {
                 val k = keys.next()
                 try { out[k] = obj.getString(k) } catch (_: Exception) { continue }
             }
         } catch (e: Exception) {
+            backupCorruptJson(Store.settings(ctx), KEY_SETTLED, raw)
             Log.e(TAG, "routine settled read failed", e)
         }
         return out

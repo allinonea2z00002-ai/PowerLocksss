@@ -31,6 +31,30 @@ const val TAG = "PowerLock"
 /** Longest allowed session: 15 days, in minutes. */
 const val MAX_MIN = 15 * 24 * 60
 
+/**
+ * Whole-string JSON corruption backup: when a stored JSON list/map
+ * fails to parse as a whole, the raw string is copied to
+ * "<key>_corrupt" in the same prefs BEFORE any later save can
+ * overwrite the key with the empty fallback list — so the original
+ * data is never silently wiped and can be recovered by hand.
+ * Read functions call this from their catch block; every save path
+ * for these keys reads first, so the backup always lands before the
+ * overwrite. The same raw is written only once (repeat reads of the
+ * same corrupt value do not rewrite it); a different corrupt value
+ * replaces the older backup.
+ */
+fun backupCorruptJson(p: SharedPreferences, key: String, raw: String?) {
+    if (raw.isNullOrEmpty()) return
+    val bk = key + "_corrupt"
+    try {
+        if (p.getString(bk, null) != raw) p.edit().putString(bk, raw).apply()
+    } catch (e: Exception) {
+        // e.g. the backup key itself holds a wrong type: clear and retry once
+        try { p.edit().remove(bk).putString(bk, raw).apply() } catch (_: Exception) { }
+        Log.e(TAG, "corrupt backup failed for $key", e)
+    }
+}
+
 /** Language helper: every visible text is written as (English, Bangla). */
 object L {
     @Volatile
@@ -308,6 +332,28 @@ object Dnd {
             } // else keep dnd_prev: restored when permission returns
         } catch (e: Exception) {
             Log.e(TAG, "DND restore failed", e)
+        }
+    }
+
+    /**
+     * Permission-return trigger: if a previous mode is still stored
+     * (restore() could not run because policy access was revoked) and
+     * no lock is protecting now and access is granted again, restore
+     * it. Called from the KeepAlive heartbeat and MainActivity
+     * onCreate/onResume, so re-granting DND access in system Settings
+     * unsticks the phone's interruption mode without waiting for the
+     * next lock to end. An armed (not yet locking) session does not
+     * block this: DND was never applied for it, and apply() re-stores
+     * the then-current mode when it engages.
+     */
+    fun restoreIfPending(ctx: Context) {
+        try {
+            if (!Store.lock(ctx).contains("dnd_prev")) return
+            if (Store.isSessionProtecting(ctx) || Store.isLocProtecting(ctx)) return
+            if (!isGranted(ctx)) return
+            restore(ctx)
+        } catch (e: Exception) {
+            Log.e(TAG, "DND restoreIfPending failed", e)
         }
     }
 }
@@ -937,10 +983,13 @@ object Store {
     /** Stored day keys, newest first (max 30). */
     fun routeDays(ctx: Context): List<String> {
         val out = ArrayList<String>()
+        var raw: String? = null
         try {
-            val arr = JSONArray(locData(ctx).getString("route_days", "[]"))
+            raw = locData(ctx).getString("route_days", "[]")
+            val arr = JSONArray(raw ?: "[]")
             for (i in 0 until arr.length()) try { out.add(arr.getString(i)) } catch (_: Exception) { }
         } catch (e: Exception) {
+            backupCorruptJson(locData(ctx), "route_days", raw)
             Log.e(TAG, "route days read failed", e)
         }
         return out
@@ -949,10 +998,15 @@ object Store {
     /** Points recorded on one day ("yyyyMMdd"). */
     fun routeForDay(ctx: Context, day: String): List<RoutePoint> {
         val out = ArrayList<RoutePoint>()
+        var raw: String? = null
+        var srcKey = "route_$day"
         try {
             // one-time fallback: the first version kept only today under "route"
-            val raw = locData(ctx).getString("route_$day", null)
-                ?: if (day == todayKey()) locData(ctx).getString("route", null) else null
+            raw = locData(ctx).getString(srcKey, null)
+            if (raw == null && day == todayKey()) {
+                srcKey = "route"
+                raw = locData(ctx).getString("route", null)
+            }
             if (raw == null) return out
             val arr = JSONArray(raw)
             for (i in 0 until arr.length()) {
@@ -962,6 +1016,7 @@ object Store {
                 } catch (_: Exception) { continue }
             }
         } catch (e: Exception) {
+            backupCorruptJson(locData(ctx), srcKey, raw)
             Log.e(TAG, "route read failed", e)
         }
         return out
@@ -1037,8 +1092,10 @@ object Store {
     /** Entry/exit events, newest first (max 500, kept 30 days). outTime 0 means still inside. */
     fun placeEvents(ctx: Context): List<PlaceEvent> {
         val out = ArrayList<PlaceEvent>()
+        var raw: String? = null
         try {
-            val arr = JSONArray(locData(ctx).getString("events", "[]"))
+            raw = locData(ctx).getString("events", "[]")
+            val arr = JSONArray(raw ?: "[]")
             for (i in 0 until arr.length()) {
                 // Build 176: one corrupt entry must not drop the rest
                 try {
@@ -1047,6 +1104,7 @@ object Store {
                 } catch (_: Exception) { continue }
             }
         } catch (e: Exception) {
+            backupCorruptJson(locData(ctx), "events", raw)
             Log.e(TAG, "events read failed", e)
         }
         return out
@@ -1093,8 +1151,10 @@ object Store {
 
     fun sessions(ctx: Context): List<Session> {
         val out = ArrayList<Session>()
+        var raw: String? = null
         try {
-            val arr = JSONArray(lock(ctx).getString("sessions", "[]"))
+            raw = lock(ctx).getString("sessions", "[]")
+            val arr = JSONArray(raw ?: "[]")
             for (i in 0 until arr.length()) {
                 // Build 176: one corrupt entry must not drop the rest
                 try {
@@ -1103,6 +1163,7 @@ object Store {
                 } catch (_: Exception) { continue }
             }
         } catch (e: Exception) {
+            backupCorruptJson(lock(ctx), "sessions", raw)
             Log.e(TAG, "sessions read failed", e)
         }
         return out

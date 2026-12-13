@@ -687,9 +687,14 @@ class MapActivity : Activity() {
                     return@setPositiveButton
                 }
                 selectedId = null
-                saveMerged { fresh -> fresh.removeAll { it.id == id } }
+                // removeAll returns false when the place is already gone
+                // from the fresh list (deleted elsewhere): say so honestly
+                // instead of silently pretending this delete did it
+                val deleted = saveMerged { fresh -> fresh.removeAll { it.id == id } }
                 PlaceWatcher.sync(this)
                 PlaceWatcher.checkNow(this)
+                if (deleted) toast(L.t("Deleted: ", "মুছে গেছে: ") + pl.name)
+                else toast(L.t("This place was already gone — nothing deleted", "এই জায়গা আগেই মুছে গেছে — কিছু মোছা হয়নি"))
                 updatePanel()
                 pushDataJs()
             }

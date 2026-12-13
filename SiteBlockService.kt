@@ -307,6 +307,9 @@ class SiteBlockService : VpnService() {
             try { tun?.close() } catch (_: Exception) { }
             tun = null
             stopSelf()
+            // We stopped ourselves after a failure: NOT_STICKY, or the
+            // system resurrects the dead service and it fails in a loop
+            return START_NOT_STICKY
         }
         return START_STICKY
     }

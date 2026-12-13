@@ -81,8 +81,10 @@ object Garden {
 
     fun list(ctx: Context): List<GardenPlant> {
         val out = ArrayList<GardenPlant>()
+        var raw: String? = null
         try {
-            val arr = JSONArray(Store.settings(ctx).getString(KEY, "[]"))
+            raw = Store.settings(ctx).getString(KEY, "[]")
+            val arr = JSONArray(raw ?: "[]")
             for (i in 0 until arr.length()) {
                 try {
                     val o = arr.getJSONObject(i)
@@ -90,6 +92,7 @@ object Garden {
                 } catch (_: Exception) { continue }
             }
         } catch (e: Exception) {
+            backupCorruptJson(Store.settings(ctx), KEY, raw)
             Log.e(TAG, "garden read failed", e)
         }
         return out

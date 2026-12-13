@@ -98,7 +98,7 @@ object Extra {
 
     /** Build number, bumped on every push — shown in Settings so the user can
      * confirm which build is installed. A String because L.num takes a String. */
-    const val BUILD_ID = "178"
+    const val BUILD_ID = "179"
 
     // ---------- extend time (never reduce) ----------
 
@@ -745,7 +745,11 @@ object Extra {
     fun lockProfiles(ctx: Context): List<LockProfile> {
         val out = ArrayList<LockProfile>()
         try {
-            val arr = JSONArray(Store.settings(ctx).getString("lock_profiles", "[]"))
+            val raw = Store.settings(ctx).getString("lock_profiles", "[]")
+            val arr = try { JSONArray(raw) } catch (e: Exception) {
+                backupCorruptJson(Store.settings(ctx), "lock_profiles", raw)
+                throw e
+            }
             for (i in 0 until arr.length()) {
                 // Build 176: one corrupt entry must not drop the rest
                 try {
@@ -917,7 +921,11 @@ object Extra {
     fun places(ctx: Context): List<Place> {
         val out = ArrayList<Place>()
         try {
-            val arr = JSONArray(Store.settings(ctx).getString("places", "[]"))
+            val raw = Store.settings(ctx).getString("places", "[]")
+            val arr = try { JSONArray(raw) } catch (e: Exception) {
+                backupCorruptJson(Store.settings(ctx), "places", raw)
+                throw e
+            }
             for (i in 0 until arr.length()) {
                 // Build 176: one corrupt entry must not drop the rest
                 try {
@@ -935,6 +943,40 @@ object Extra {
             Log.e(TAG, "places read failed", e)
         }
         return out
+    }
+
+    /**
+     * Build 178: THE destination-place match, shared by the Home
+     * preview, lock start and the confirm recheck so all three always
+     * agree. The NEAREST saved place within 100 m of [dest] decides
+     * (enabled or not); no place within 100 m means a plain map pin.
+     * Callers take the rule/enabled state from the returned place,
+     * except a pin near a switched-off place (see [destIsPlace]).
+     */
+    fun destPlace(ctx: Context, dest: UnlockTarget): Place? {
+        var best: Place? = null
+        var bestGap = Float.MAX_VALUE
+        for (pl in places(ctx)) {
+            val res = FloatArray(1)
+            Location.distanceBetween(dest.lat, dest.lng, pl.lat, pl.lng, res)
+            if (res[0] <= 100f && res[0] < bestGap) {
+                bestGap = res[0]
+                best = pl
+            }
+        }
+        return best
+    }
+
+    /**
+     * Build 178: true when [dest] IS [place] itself (same centre,
+     * within 1 m), not merely a map pin dropped near it. A switched-off
+     * place only blocks the lock when the destination is that place;
+     * a nearby pin stays a pin (outside rule) and is not blocked.
+     */
+    fun destIsPlace(dest: UnlockTarget, place: Place): Boolean {
+        val res = FloatArray(1)
+        Location.distanceBetween(dest.lat, dest.lng, place.lat, place.lng, res)
+        return res[0] <= 1f
     }
 
     fun savePlaces(ctx: Context, list: List<Place>) {
@@ -1014,7 +1056,53 @@ object Extra {
     private fun freshLast(last: Location?): Location? =
         if (last != null && System.currentTimeMillis() - last.time < 120_000L) last else null
 
-    fun currentLocation(ctx: Context, cb: (Location?) -> Unit) {
+    fun currentLocation(ctx: Context, cb: (Location?) -> Unit) =
+        currentLocationImpl(ctx, freshOnly = false, cb)
+
+    /**
+     * Build 178: like [currentLocation] but ALWAYS requests a fresh
+     * fix — the under-2-minutes last-known short-circuit is skipped.
+     * The confirm recheck refuses fixes over 30 s old, so answering it
+     * from a 31–119 s last-known fix refused instantly on every retry
+     * until the fix aged past 2 minutes (the fresh-fix trap). A fresh
+     * request either delivers a new fix or times out after 20 s and
+     * falls back to the last-known fix while it is still under
+     * 2 minutes old, so the caller always gets an answer.
+     */
+    fun currentLocationFresh(ctx: Context, cb: (Location?) -> Unit) =
+        currentLocationImpl(ctx, freshOnly = true, cb)
+
+    /**
+     * Build 178: distance in metres from the last known fix (under
+     * 2 minutes old, accuracy within 200 m, never a mock fix) to a
+     * point, or null when no trustworthy fix is known. Display only —
+     * the Home preview uses it to say which way an either lock opens.
+     */
+    @SuppressLint("MissingPermission")
+    fun lastKnownDistM(ctx: Context, lat: Double, lng: Double): Float? {
+        if (!Perm.locationOn(ctx)) return null
+        return try {
+            val m = ctx.getSystemService(Context.LOCATION_SERVICE) as LocationManager
+            var best: Location? = null
+            for (p in listOf(LocationManager.GPS_PROVIDER, LocationManager.NETWORK_PROVIDER, LocationManager.PASSIVE_PROVIDER)) {
+                val l = m.getLastKnownLocation(p)
+                val b = best
+                if (l != null && !isMockFix(l) && l.time <= System.currentTimeMillis() + 60_000L &&
+                    (b == null || l.time > b.time)) best = l
+            }
+            val loc = freshLast(best) ?: return null
+            if (loc.hasAccuracy() && loc.accuracy > 200f) return null
+            val res = FloatArray(1)
+            Location.distanceBetween(loc.latitude, loc.longitude, lat, lng, res)
+            res[0]
+        } catch (e: Exception) {
+            Log.e(TAG, "last known distance failed", e)
+            null
+        }
+    }
+
+    @SuppressLint("MissingPermission")
+    private fun currentLocationImpl(ctx: Context, freshOnly: Boolean, cb: (Location?) -> Unit) {
         val m = ctx.getSystemService(Context.LOCATION_SERVICE) as LocationManager
         var best: Location? = null
         try {
@@ -1029,7 +1117,9 @@ object Extra {
             Log.e(TAG, "last location failed", e)
         }
         val last: Location? = best
-        if (last != null && System.currentTimeMillis() - last.time < 120_000L) {
+        // Build 178: a fresh-only request never short-circuits to the
+        // last-known fix, however recent it is.
+        if (!freshOnly && last != null && System.currentTimeMillis() - last.time < 120_000L) {
             cb(last)
             return
         }
@@ -1045,6 +1135,10 @@ object Extra {
                     return
                 }
                 if (location.time > System.currentTimeMillis() + 60_000L) return
+                // Build 178: a fresh-only request ignores a delivered
+                // fix already over 30 s old (a cached fix) and keeps
+                // waiting for a real one until the 20 s timeout.
+                if (freshOnly && System.currentTimeMillis() - location.time > 30_000L) return
                 done = true
                 try {
                     m.removeUpdates(this)
@@ -1119,6 +1213,10 @@ object PlaceWatcher {
     @Volatile var targetDistM: Float = -1f
         private set
     @Volatile var targetDistKey: String? = null
+        private set
+    // Build 178: when targetDistM was measured, so the Home preview
+    // never states an opening direction from a stale distance.
+    @Volatile var targetDistAtMs: Long = 0L
         private set
 
     // Build 147: arrival needs 2 consecutive inside fixes — one jittered
@@ -1303,6 +1401,7 @@ object PlaceWatcher {
         // Build 155: Home reads this for the big distance display.
         targetDistM = res[0]
         targetDistKey = key
+        targetDistAtMs = System.currentTimeMillis()
         // Build 159: the session follows the destination place's rule
         // for one cycle (user design 2026-12-11). OUTSIDE rule (home):
         // open at home, locked away — given at home it waits armed,
@@ -1513,8 +1612,10 @@ object PlaceWatcher {
             if (Store.isLocProtecting(ctx)) Store.setLocProtecting(ctx, false)
             // location-unlock session: arrived at the destination? end the session
             checkUnlockArrival(ctx, loc)
-            // today's route: only while a session is actually running
-            if (Store.isActive(ctx)) Store.addRoutePoint(ctx, loc.latitude, loc.longitude)
+            // Build 178: today's route only while the session is
+            // actually locking — an armed session waiting to engage
+            // must not record where the phone goes before it locks.
+            if (Store.isSessionProtecting(ctx)) Store.addRoutePoint(ctx, loc.latitude, loc.longitude)
         } catch (e: Exception) {
             Log.e(TAG, "place check failed", e)
         }
@@ -1529,13 +1630,34 @@ object PlaceWatcher {
                 ctx, 0, Intent(ctx, MainActivity::class.java),
                 PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
             )
-            // bypass-DND channel so our own DND does not silence engage
-            val engageChannel = if (Store.soundVib(ctx)) "powerlock_engage" else "powerlock_done_quiet"
+            // bypass-DND channel so our own DND does not silence engage.
+            // Build 178: a channel created before notification-policy
+            // (DND) access was granted keeps canBypassDnd=false forever —
+            // re-creating the same ID does not change it, and Android
+            // restores a deleted channel's old settings if the same ID
+            // comes back. So once policy access is granted, migrate to
+            // a new channel ID that can really bypass, and drop the old
+            // one. If the new channel already exists it is used as-is
+            // (the user may have turned bypass off there on purpose).
+            var engageChannel = if (Store.soundVib(ctx)) "powerlock_engage" else "powerlock_done_quiet"
             if (Store.soundVib(ctx)) {
-                val ch = NotificationChannel(engageChannel, L.t("Lock engaged", "লক চালু"), NotificationManager.IMPORTANCE_HIGH)
-                ch.enableVibration(true)
-                try { ch.setBypassDnd(true) } catch (_: Exception) { }
-                nm.createNotificationChannel(ch)
+                val oldCh = nm.getNotificationChannel("powerlock_engage")
+                val bypassCh = nm.getNotificationChannel("powerlock_engage_bypass")
+                if (bypassCh != null ||
+                    (oldCh != null && !oldCh.canBypassDnd() && nm.isNotificationPolicyAccessGranted)
+                ) {
+                    engageChannel = "powerlock_engage_bypass"
+                }
+                val existing = if (engageChannel == "powerlock_engage_bypass") bypassCh else oldCh
+                if (existing == null) {
+                    val ch = NotificationChannel(engageChannel, L.t("Lock engaged", "লক চালু"), NotificationManager.IMPORTANCE_HIGH)
+                    ch.enableVibration(true)
+                    try { ch.setBypassDnd(true) } catch (_: Exception) { }
+                    nm.createNotificationChannel(ch)
+                }
+                if (engageChannel == "powerlock_engage_bypass" && oldCh != null) {
+                    try { nm.deleteNotificationChannel("powerlock_engage") } catch (_: Exception) { }
+                }
             }
             val nb = Notification.Builder(ctx, engageChannel)
                 .setSmallIcon(android.R.drawable.ic_menu_mylocation)
@@ -1699,12 +1821,14 @@ fun MainActivity.siteBlockCard(): View {
     // Build 148: also locked during a location-only lock — removing a
     // blocked domain/keyword mid-lock would weaken the site block.
     val locked = Store.isActive(this) || Store.isLocProtecting(this)
-    // Build 169: while a lock is actually protecting, the three site
-    // toggles can be turned ON (stronger) but never OFF. Armed waiting
-    // does not freeze them - the phone is normal until the lock engages.
+    // Build 169: while a lock is protecting, the three site toggles
+    // can be turned ON (stronger) but never OFF.
+    // Build 178: an ARMED session freezes them too (isActive, not just
+    // isSessionProtecting) — weakening the block while waiting for the
+    // lock to engage would leave the engaged lock weaker than given.
     // Build 173: rechecked at tap time, not captured when the card was
     // built - a lock starting while Settings sits open must freeze too
-    fun protectingNow() = Store.isSessionProtecting(this) || Store.isLocProtecting(this)
+    fun protectingNow() = Store.isActive(this) || Store.isLocProtecting(this)
     val on = Extra.siteOn(this)
     lateinit var sw: PremiumSwitch
     sw = toggle(on) { v ->
@@ -2416,8 +2540,9 @@ fun MainActivity.uninstallProtectCard(): View {
             remove.setPadding(dp(8), dp(8), dp(8), dp(8))
             remove.setOnClickListener {
                 // Build 169: while protecting, apps can be added to this
-                // list but never removed from it.
-                if (Store.isSessionProtecting(this) || Store.isLocProtecting(this)) {
+                // list but never removed from it. Build 178: an armed
+                // session (isActive) freezes removal too.
+                if (Store.isActive(this) || Store.isLocProtecting(this)) {
                     toast(L.t("Cannot remove while a lock is running", "লক চলাকালীন সরানো যাবে না"))
                     return@setOnClickListener
                 }
@@ -2435,7 +2560,8 @@ fun MainActivity.uninstallProtectCard(): View {
         groupAppPicker(Extra.uninstallProtectApps(this)) { newSet ->
             // Build 169: picker is add-only while protecting - anything
             // unticked there stays protected until the lock ends.
-            if (Store.isSessionProtecting(this) || Store.isLocProtecting(this)) {
+            // Build 178: armed (isActive) counts too.
+            if (Store.isActive(this) || Store.isLocProtecting(this)) {
                 val merged = Extra.uninstallProtectApps(this) + newSet
                 if (merged.size != newSet.size) {
                     toast(L.t("While a lock runs, apps can only be added here", "লক চলাকালীন এখানে শুধু যোগ করা যাবে"))
@@ -3692,9 +3818,10 @@ fun MainActivity.limitChoiceDialog(pkg: String, label: String, current: Int, don
             // Build 169: while protecting, a limit can be set or lowered
             // but never raised or removed. Re-read the current value -
             // the dialog may have been opened before the lock engaged.
+            // Build 178: an armed session (isActive) freezes it too.
             val curNow = Extra.dailyLimit(this, pkg)
             val chosen = if (which < options.size) options[which] else 0
-            if ((Store.isSessionProtecting(this) || Store.isLocProtecting(this)) &&
+            if ((Store.isActive(this) || Store.isLocProtecting(this)) &&
                 curNow > 0 && (chosen == 0 || chosen > curNow)
             ) {
                 toast(L.t("Cannot raise or remove the limit while a lock is running", "লক চলাকালীন লিমিট বাড়ানো বা তোলা যাবে না"))

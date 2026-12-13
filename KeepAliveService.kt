@@ -41,6 +41,7 @@ class KeepAliveService : Service() {
             // Build 174: revive the site-block VPN if the system killed
             // it mid-lock (sync is a no-op when it should not run)
             SiteBlockService.sync(this)
+            Dnd.restoreIfPending(this) // DND access re-granted while no lock runs: unstick the stored mode
             LockWidget.refresh(this) // keep the widget countdown fresh while the app is closed
         } catch (e: Exception) {
             Log.e(TAG, "heartbeat failed", e)
@@ -186,7 +187,7 @@ class KeepAliveService : Service() {
             handler.removeCallbacks(heartbeatTask)
             handler.post(heartbeatTask) // fresh heartbeat every 60s so the accessibility service can tell we are alive
             FocusSound.sync(this) // resume the focus sound after a restart if a lock is running
-            if (Store.isSessionProtecting(this)) FocusSound.restoreMix(this)
+            FocusSound.restoreMix(this) // mixer is manual-only: restore whether or not a lock runs (like MainActivity)
             // location lock no longer uses sessions: end any old location session, the flag takes over
             if (Store.isLocationSession(this)) Store.stopSession(this, force = true)
             PlaceWatcher.sync(this) // resume location watching after a restart/reboot

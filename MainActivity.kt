@@ -109,6 +109,7 @@ class MainActivity : Activity() {
         Store.kickService(this) // restart the foreground service if it was swiped away
         SiteBlockService.sync(this) // restart the site-block VPN if a lock is running
         FocusSound.restoreMix(this) // mixer sounds left on before a restart
+        Dnd.restoreIfPending(this) // DND access re-granted while no lock runs: unstick the stored mode
         Watchdog.enqueue(this) // safety net: restart the service every 15 min if it dies
         CapsuleAlarms.rescheduleAll(this) // re-arm time-capsule alarms (force-stop cancels them)
         PlaceWatcher.checkNow(this) // already at a saved place? lock right away
@@ -197,6 +198,7 @@ class MainActivity : Activity() {
 
     override fun onResume() {
         super.onResume()
+        Dnd.restoreIfPending(this) // back from system Settings: DND access may have just been re-granted
         handler.post(ticker)
         if (tab == 3) go(3, false) // refresh permission status after returning from system settings
     }

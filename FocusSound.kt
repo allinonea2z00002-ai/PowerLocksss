@@ -105,6 +105,7 @@ object FocusSound {
         val mix = mixVolumes(ctx)
         if (mix.isEmpty()) return
         synchronized(this) {
+            generation++ // a sync() that read Store before this must not stop the restored mix
             appCtx = ctx.applicationContext
             if (!ensureFocus(ctx)) return
             for ((ch, vol) in mix) {
@@ -116,6 +117,9 @@ object FocusSound {
     /** The user picked a sound in Settings: start right away even on silent/vibrate. */
     @Synchronized
     fun startExplicit(ctx: Context) {
+        // Bump the token: a sync() that captured the old generation and
+        // read "not protecting" before this preview must not kill it
+        generation++
         if (choice(ctx) != OFF) startInternal(ctx, explicit = true)
     }
 
@@ -206,6 +210,7 @@ object FocusSound {
     @Synchronized
     fun startMixSound(ctx: Context, ch: String, vol: Float): Boolean {
         if (ch !in SOUNDS) return false
+        generation++ // explicit mixer start wins over any stale sync() still in flight
         val v = vol.coerceIn(0f, 1f)
         appCtx = ctx.applicationContext
         stopSingle() // the mix and the lock sound never play together

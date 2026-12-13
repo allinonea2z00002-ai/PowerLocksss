@@ -626,18 +626,43 @@ class HomeScreen(private val a: MainActivity) {
             val ends = fmtClock(now + sel)
             val mode = unlockMode()
             val dest = unlockDest()
-            // Build 176: preview follows the destination place's rule
-            val destRule = if (dest == null) null else Extra.places(a).firstOrNull { pl ->
-                val rr = FloatArray(1)
-                Location.distanceBetween(dest.lat, dest.lng, pl.lat, pl.lng, rr)
-                rr[0] <= 100f
-            }?.mode ?: PLACE_MODE_OUTSIDE // plain map pin: lock while away
+            // Build 178: preview uses the same destination match as
+            // lock start and the confirm recheck (Extra.destPlace:
+            // nearest place within 100 m decides, else a plain pin
+            // with the outside rule), so preview and lock agree. A
+            // pin near a switched-off place stays a pin; only a
+            // destination that IS the switched-off place warns.
+            val matched = if (dest == null) null else Extra.destPlace(a, dest)
+            val destIsPlace = dest != null && matched != null && Extra.destIsPlace(dest, matched)
+            val disabledDest = if (destIsPlace && matched != null && !matched.enabled) matched else null
+            val effDest = if (dest != null && matched != null && matched.enabled)
+                UnlockTarget(matched.lat, matched.lng, matched.radius, matched.name) else dest
+            val destRule = if (matched != null && matched.enabled) matched.mode else PLACE_MODE_OUTSIDE
+            val effName = effDest?.name ?: ""
+            // Build 178: either opens by crossing from the start side,
+            // so the direction needs the current distance: the
+            // watcher's target distance while it is fresh, else the
+            // last known fix. Unknown distance = neutral both-ways.
+            val curDist: Float? = if (mode != UNLOCK_EITHER || effDest == null) null else {
+                val key = "${effDest.lat},${effDest.lng}"
+                if (PlaceWatcher.targetDistKey == key && PlaceWatcher.targetDistM >= 0f &&
+                    now - PlaceWatcher.targetDistAtMs < 120_000L
+                ) PlaceWatcher.targetDistM
+                else Extra.lastKnownDistM(a, effDest.lat, effDest.lng)
+            }
+            val startInside = curDist != null && effDest != null && curDist <= effDest.radius
             previewText.text = when {
+                disabledDest != null && mode != UNLOCK_TIME ->
+                    L.t("${disabledDest.name} is switched off — turn it on in Settings or pick another destination", "${disabledDest.name} বন্ধ করা আছে — সেটিংসে চালু করুন অথবা অন্য গন্তব্য বাছুন")
                 mode == UNLOCK_LOC && dest != null && destRule == PLACE_MODE_OUTSIDE ->
-                    L.t("Locks when you leave ${dest.name}, opens when you return", "${dest.name} থেকে বেরোলেই লক হবে, ফিরলে খুলবে")
-                mode == UNLOCK_LOC && dest != null -> L.t("Locks at ${dest.name}, opens when you leave", "${dest.name}-এ লক হবে, বেরোলে খুলবে")
+                    L.t("Locks when you leave $effName, opens when you return", "$effName থেকে বেরোলেই লক হবে, ফিরলে খুলবে")
+                mode == UNLOCK_LOC && dest != null -> L.t("Locks at $effName, opens when you leave", "$effName-এ লক হবে, বেরোলে খুলবে")
                 mode == UNLOCK_LOC -> L.t("Choose a destination on the map", "ম্যাপে গন্তব্য বাছুন")
-                mode == UNLOCK_EITHER && dest != null -> L.t("Duration ${fmtDur(sel)} · ends at $ends or crossing ${dest.name} boundary", "সময় ${fmtDur(sel)} · শেষ হবে $ends অথবা ${dest.name}-এর সীমানা পার হলে")
+                mode == UNLOCK_EITHER && dest != null && curDist != null && startInside ->
+                    L.t("Duration ${fmtDur(sel)} · ends at $ends or when you leave $effName", "সময় ${fmtDur(sel)} · শেষ হবে $ends অথবা $effName ছাড়লে")
+                mode == UNLOCK_EITHER && dest != null && curDist != null ->
+                    L.t("Duration ${fmtDur(sel)} · ends at $ends or when you arrive at $effName", "সময় ${fmtDur(sel)} · শেষ হবে $ends অথবা $effName পৌঁছালে")
+                mode == UNLOCK_EITHER && dest != null -> L.t("Duration ${fmtDur(sel)} · ends at $ends or crossing $effName boundary (arriving or leaving)", "সময় ${fmtDur(sel)} · শেষ হবে $ends অথবা $effName-এর সীমানা পার হলে (পৌঁছালে বা ছাড়লে)")
                 mode == UNLOCK_EITHER -> L.t("Duration ${fmtDur(sel)} · ends at $ends · choose a destination on the map", "সময় ${fmtDur(sel)} · শেষ হবে $ends · ম্যাপে গন্তব্য বাছুন")
                 else -> L.t("Duration ${fmtDur(sel)} · ends at $ends", "সময় ${fmtDur(sel)} · শেষ হবে $ends")
             }
@@ -920,34 +945,28 @@ class HomeScreen(private val a: MainActivity) {
         // for one cycle. A destination matching a saved place uses
         // that place (centre, radius, mode) live; a plain map pin
         // uses the arrival rule (lock while away from the pin).
+        // Build 178: the match is Extra.destPlace (nearest within
+        // 100 m), the same helper the preview and confirm recheck
+        // use. A switched-off place blocks only when the destination
+        // IS that place; a pin near it stays a pin and is not blocked.
         var target: UnlockTarget = dest
         var rule = PLACE_MODE_OUTSIDE
-        var bestGap = Float.MAX_VALUE
-        var nearest: Place? = null
-        for (pl in Extra.places(a)) {
-            val res = FloatArray(1)
-            Location.distanceBetween(dest.lat, dest.lng, pl.lat, pl.lng, res)
-            // only the destination place itself (same centre) lends its
-            // rule; the NEAREST match decides, enabled or not
-            if (res[0] <= 100f && res[0] < bestGap) {
-                bestGap = res[0]
-                nearest = pl
-            }
-        }
-        val near = nearest
+        val near = Extra.destPlace(a, dest)
+        val destIsPlace = near != null && Extra.destIsPlace(dest, near)
         if (near != null && near.enabled) {
             target = UnlockTarget(near.lat, near.lng, near.radius, near.name)
             rule = near.mode
         }
-        val disabledDest = if (near != null && !near.enabled) near else null
-        if (disabledDest != null) {
+        if (destIsPlace && near != null && !near.enabled) {
             a.toast(L.t(
-                "${disabledDest.name} is switched off — turn it on in Settings or pick another destination",
-                "${disabledDest.name} বন্ধ করা আছে — সেটিংসে চালু করুন অথবা অন্য গন্তব্য বাছুন"
+                "${near.name} is switched off — turn it on in Settings or pick another destination",
+                "${near.name} বন্ধ করা আছে — সেটিংসে চালু করুন অথবা অন্য গন্তব্য বাছুন"
             ))
             return
         }
-        Extra.currentLocation(a) { loc ->
+        // Build 178: force a fresh fix for the start side too, so a
+        // stale last-known fix cannot put the lock on the wrong side.
+        Extra.currentLocationFresh(a) { loc ->
             // Build 173: no trustworthy fix = do not guess the start
             // side. Guessing "outside" made an either lock given at
             // home open by itself on the first real fix.
@@ -956,12 +975,12 @@ class HomeScreen(private val a: MainActivity) {
                     "Location not found — turn on GPS and try again",
                     "অবস্থান পাওয়া যাচ্ছে না — GPS চালু করে আবার চেষ্টা করুন"
                 ))
-                return@currentLocation
+                return@currentLocationFresh
             }
             val res = FloatArray(1)
             Location.distanceBetween(loc.latitude, loc.longitude, target.lat, target.lng, res)
             val alreadyThere = res[0] <= target.radius
-            startLocationSession(mode, target, rule, alreadyThere, destIsPlace = near != null)
+            startLocationSession(mode, target, rule, alreadyThere, destIsPlace = destIsPlace)
         }
     }
 
@@ -1055,38 +1074,63 @@ class HomeScreen(private val a: MainActivity) {
             .setTitle(L.t("Start protection?", "প্রটেকশন শুরু করবেন?"))
             .setMessage(L.num(body + extra + bgWarn))
             .setPositiveButton(L.t("Start", "শুরু করুন")) { _, _ ->
+                // Build 178: Accessibility may have been turned off
+                // while the dialog sat open — without it the lock
+                // cannot protect, so abort instead of starting hollow.
+                if (!Perm.accessibilityOn(a)) {
+                    a.toast(L.t("Enable Accessibility first", "আগে Accessibility চালু করুন"))
+                    return@setPositiveButton
+                }
                 // re-check location at confirm: the dialog may have sat
-                // open while crossing the boundary
-                Extra.currentLocation(a) { loc ->
+                // open while crossing the boundary. Build 178: force a
+                // fresh fix — answering from a 31-119 s last-known fix
+                // hit the 30 s age check below on every retry.
+                Extra.currentLocationFresh(a) { loc ->
                     if (loc == null || (loc.hasAccuracy() && loc.accuracy > 200f) || Extra.isMockFix(loc) ||
                         System.currentTimeMillis() - loc.time > 30_000L || loc.time > System.currentTimeMillis() + 60_000L
                     ) {
                         a.toast(L.t("Location not found — turn on GPS and try again", "অবস্থান পাওয়া যাচ্ছে না — GPS চালু করে আবার চেষ্টা করুন"))
-                        return@currentLocation
+                        return@currentLocationFresh
                     }
-                    // place may have been disabled/deleted while dialog sat open
-                    val exactPlace = Extra.places(a).firstOrNull { pl ->
-                        val rr = FloatArray(1)
-                        Location.distanceBetween(dest.lat, dest.lng, pl.lat, pl.lng, rr)
-                        rr[0] <= 100f
+                    // Build 178: recheck Accessibility again after the
+                    // fresh-fix wait, right before starting.
+                    if (!Perm.accessibilityOn(a)) {
+                        a.toast(L.t("Enable Accessibility first", "আগে Accessibility চালু করুন"))
+                        return@currentLocationFresh
                     }
-                    if (destIsPlace && exactPlace == null) {
+                    // Place may have been disabled/deleted/edited while
+                    // the dialog sat open. Build 178: same match as
+                    // preview and lock start (Extra.destPlace), and the
+                    // fresh place values (centre, radius, mode) are
+                    // reloaded for the session. The matched place only
+                    // governs when the destination IS that place —
+                    // destIsPlace, or dest already sits on its centre
+                    // (a pin that adopted an enabled place at start).
+                    // A pin whose nearest place is switched off, but
+                    // which is not that place, stays a pin: no block.
+                    val matched = Extra.destPlace(a, dest)
+                    val matchedIsDest = matched != null && (destIsPlace || Extra.destIsPlace(dest, matched))
+                    if (destIsPlace && matched == null) {
                         a.toast(L.t("${dest.name} was deleted — pick a destination again", "${dest.name} মুছে গেছে — আবার গন্তব্য বাছুন"))
-                        return@currentLocation
+                        return@currentLocationFresh
                     }
-                    if (exactPlace != null && !exactPlace.enabled) {
-                        a.toast(L.t("${exactPlace.name} is switched off — turn it on first", "${exactPlace.name} বন্ধ করা আছে — আগে চালু করুন"))
-                        return@currentLocation
+                    if (matchedIsDest && matched != null && !matched.enabled) {
+                        a.toast(L.t("${matched.name} is switched off — turn it on first", "${matched.name} বন্ধ করা আছে — আগে চালু করুন"))
+                        return@currentLocationFresh
                     }
+                    val effDest = if (matchedIsDest && matched != null)
+                        UnlockTarget(matched.lat, matched.lng, matched.radius, matched.name) else dest
+                    val effRule = if (matchedIsDest && matched != null) matched.mode else rule
+                    val effRuleOutside = effRule == PLACE_MODE_OUTSIDE
                     val res = FloatArray(1)
-                    Location.distanceBetween(loc.latitude, loc.longitude, dest.lat, dest.lng, res)
-                    val nowThere = res[0] <= dest.radius
-                    val nowLocked = mode == UNLOCK_EITHER || if (ruleOutside) !nowThere else nowThere
+                    Location.distanceBetween(loc.latitude, loc.longitude, effDest.lat, effDest.lng, res)
+                    val nowThere = res[0] <= effDest.radius
+                    val nowLocked = mode == UNLOCK_EITHER || if (effRuleOutside) !nowThere else nowThere
                     val dur = if (mode == UNLOCK_LOC) MAX_MIN * 60_000L else ms
-                    val started = Store.startSession(a, dur, "manual", dest, mode, rule = rule, initiallyLocked = nowLocked, startInside = nowThere)
+                    val started = Store.startSession(a, dur, "manual", effDest, mode, rule = effRule, initiallyLocked = nowLocked, startInside = nowThere)
                     if (!started) {
                         a.toast(L.t("Could not start — a lock is already running", "শুরু করা যায়নি — আগেই লক চলছে"))
-                        return@currentLocation
+                        return@currentLocationFresh
                     }
                     PlaceWatcher.sync(a)
                     PlaceWatcher.checkUnlockNow(a)

@@ -23,6 +23,7 @@ import android.view.MotionEvent
 import android.view.ScaleGestureDetector
 import android.view.View
 import android.view.ViewGroup
+import android.view.ViewTreeObserver
 import android.widget.FrameLayout
 import android.widget.HorizontalScrollView
 import android.widget.LinearLayout
@@ -33,6 +34,7 @@ import android.widget.TextView
 import androidx.recyclerview.widget.LinearLayoutManager
 import androidx.recyclerview.widget.RecyclerView
 import kotlin.math.abs
+import kotlin.math.roundToInt
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
@@ -671,7 +673,11 @@ private class PdfPageView(ctx: Context) : View(ctx) {
     })
 
     private val scaler = ScaleGestureDetector(ctx, object : ScaleGestureDetector.SimpleOnScaleGestureListener() {
+        override fun onScaleBegin(det: ScaleGestureDetector): Boolean = true
+
         override fun onScale(det: ScaleGestureDetector): Boolean {
+            // Float zoom: slow pinch increments accumulate here instead
+            // of being truncated to whole percents on every event.
             zoom = (zoom * det.scaleFactor).coerceIn(1f, 3f)
             clampPan()
             onZoomChanged?.invoke(zoom)
@@ -733,8 +739,20 @@ private class PdfPageView(ctx: Context) : View(ctx) {
 
     override fun onTouchEvent(ev: MotionEvent): Boolean {
         if (!gesturesEnabled) return false
+        // A second finger mid-drag must reach the scale detector:
+        // feed it first, stop any parent stealing the stream, and
+        // cancel the pan/tap detector so it cannot fight the pinch
+        // or fire a tap/fling when the fingers lift.
+        if (ev.pointerCount > 1) parent?.requestDisallowInterceptTouchEvent(true)
         scaler.onTouchEvent(ev)
-        gesture.onTouchEvent(ev)
+        if (ev.actionMasked == MotionEvent.ACTION_POINTER_DOWN) {
+            val cancel = MotionEvent.obtain(ev)
+            cancel.action = MotionEvent.ACTION_CANCEL
+            gesture.onTouchEvent(cancel)
+            cancel.recycle()
+        } else if (ev.pointerCount == 1) {
+            gesture.onTouchEvent(ev)
+        }
         return true
     }
 
@@ -773,6 +791,12 @@ private class PdfReader(private val act: MainActivity, private val book: PdfBook
     private var closed = false
 
     private var zoomPct = prefs.getInt("pdf_zoom_v1", 100).coerceIn(100, 300)
+    // Float zoom percent: pinch scale factors multiply this, so a slow
+    // pinch (factor ~1.004/event) accumulates instead of truncating
+    // back to the same whole percent on every event. zoomPct is its
+    // rounded whole-percent view; setZoomPct() keeps the two in sync
+    // whenever zoom is set from buttons/slider instead of a pinch.
+    private var zoomFloat = zoomPct.toFloat()
     private var bright = prefs.getInt("pdf_bright_v1", 0).coerceIn(0, 70)
     private var theme = prefs.getString("pdf_theme", "white") ?: "white"
     private var autoTurnSec = prefs.getInt("pdf_autoturn_v1", 0)
@@ -797,11 +821,39 @@ private class PdfReader(private val act: MainActivity, private val book: PdfBook
     // renders during a fast fling. A scroll render is only stale when the
     // mode changes or the zoom changes (both bump scrollGen).
     private var scrollGen = 0
+    // True while an auto-turn smooth scroll is running, so its own
+    // onScrolled events do not reset the auto-turn timer. Cleared on
+    // scroll-state IDLE (finished) or DRAGGING (user grabbed the list),
+    // with a timed fallback in goToPage if no scroll ever starts.
+    private var autoScrolling = false
+    // One-shot after-layout anchor restore (see restoreScrollAnchor).
+    private var scrollLayoutGen = 0
+    private var scrollLayoutListener: ViewTreeObserver.OnGlobalLayoutListener? = null
+
+    /** Where the scroll list was: first visible page, how far the
+     * viewport top sits into that page (fraction of its height), the
+     * page's own height/width aspect, and the horizontal pan. Captured
+     * before a zoom/notify and restored after, so the reader stays at
+     * the same point in the same page. */
+    private class ScrollAnchor(
+        val pos: Int, val fraction: Float, val aspect: Float, val hsvX: Int
+    )
 
     private val lastPage = loadIntMap("pdf_lastpage_v1")
     private val bookmarks = loadBookmarks()
 
     private val cache = HashMap<Int, Bitmap>()
+    // Guards every cache read/write (UI thread puts/evicts, background
+    // render threads probe containsKey). Lock order: cacheLock is a
+    // leaf — never acquire renderLock (or start a render) while holding
+    // it, and renderBitmap/cleanup never take cacheLock while holding
+    // renderLock, so the two cannot deadlock.
+    private val cacheLock = Any()
+    // Replaced/cleared bitmaps that were still on screen when they left
+    // the cache: recycling is deferred until they are no longer shown
+    // (flushed from cachePut/scroll), never done while displayed.
+    // Guarded by cacheLock; entries are (page, bitmap).
+    private val pendingRecycle = ArrayList<Pair<Int, Bitmap>>()
     private val renderLock = Any()
     private var generation = 0
 
@@ -892,37 +944,114 @@ private class PdfReader(private val act: MainActivity, private val book: PdfBook
 
     // ---------- rendering (PdfRenderer only, background thread) ----------
 
-    private fun cachePut(i: Int, b: Bitmap) {
-        val old = cache.put(i, b)
-        if (old != null && old !== b) {
-            try {
-                old.recycle()
-            } catch (_: Exception) {
+    private fun recycleQuietly(b: Bitmap) {
+        try {
+            if (!b.isRecycled) b.recycle()
+        } catch (_: Exception) {
+        }
+    }
+
+    /** Pages whose bitmap is on screen right now and must never be
+     * recycled: page mode the current page; scroll mode the visible
+     * range (the layout manager's actual range unioned with the last
+     * listener range, plus the current page, so a stale range during
+     * a jump/zoom can never expose a shown page to eviction).
+     * UI thread only (layout manager state). */
+    private fun displayedPages(): Set<Int> {
+        if (readMode != "scroll" || scrollLm == null) return setOf(pageIndex)
+        val out = HashSet<Int>()
+        val lo = minOf(scrollFirstVisible, scrollLastVisible)
+        val hi = maxOf(scrollFirstVisible, scrollLastVisible)
+        for (pg in lo..hi) out.add(pg)
+        val lm = scrollLm
+        if (lm != null) {
+            val first = lm.findFirstVisibleItemPosition()
+            val last = lm.findLastVisibleItemPosition()
+            if (first != RecyclerView.NO_POSITION) {
+                for (pg in first..last.coerceAtLeast(first)) out.add(pg)
             }
         }
-        // total cache cap ~48MB: evict farthest-from-current first
-        fun bytes(b: Bitmap) = if (b.isRecycled) 0L else b.width.toLong() * b.height * 4
-        var total = cache.values.sumOf { bytes(it) }
-        if (total > 48_000_000L) {
-            val sorted = cache.entries.sortedByDescending { kotlin.math.abs(it.key - pageIndex) }
-            for (e in sorted) {
-                if (total <= 48_000_000L) break
-                if (e.key == i) continue
-                total -= bytes(e.value)
-                try { e.value.recycle() } catch (_: Exception) { }
-                cache.remove(e.key)
-            }
-        }
-        val keep = cacheKeepSet()
-        val it = cache.entries.iterator()
+        out.add(pageIndex)
+        return out
+    }
+
+    /** True while [b] is the bitmap actually shown for [page]: held by
+     * the page view, held by that page's scroll holder, or still the
+     * cached bitmap of a displayed page. Caller holds cacheLock. */
+    private fun isBitmapShown(page: Int, b: Bitmap, displayed: Set<Int>): Boolean {
+        if (pageView.bitmap === b) return true
+        val holder = scrollRv?.findViewHolderForAdapterPosition(page)
+            as? PdfScrollAdapter.Holder
+        if (holder?.pv?.bitmap === b) return true
+        return page in displayed && cache[page] === b
+    }
+
+    /** Recycle deferred bitmaps that are no longer shown. Caller holds
+     * cacheLock; UI thread only (holder/page-view identity checks). */
+    private fun flushPendingRecycleLocked() {
+        if (pendingRecycle.isEmpty()) return
+        val displayed = displayedPages()
+        val it = pendingRecycle.iterator()
         while (it.hasNext()) {
-            val e = it.next()
-            if (e.key !in keep) {
-                try {
-                    e.value.recycle()
-                } catch (_: Exception) {
-                }
+            val (page, b) = it.next()
+            if (!isBitmapShown(page, b, displayed)) {
+                recycleQuietly(b)
                 it.remove()
+            }
+        }
+    }
+
+    private fun flushPendingRecycle() {
+        synchronized(cacheLock) { flushPendingRecycleLocked() }
+    }
+
+    private fun cacheGet(i: Int): Bitmap? = synchronized(cacheLock) { cache[i] }
+
+    private fun cacheContains(i: Int): Boolean =
+        synchronized(cacheLock) { cache.containsKey(i) }
+
+    /** UI thread only. Eviction (size cap and keep-set) never removes
+     * or recycles a displayed page; if the displayed pages alone bust
+     * the cap, the cap stays exceeded until they scroll away. An old
+     * bitmap replaced for a displayed page is deferred to
+     * pendingRecycle, not recycled while shown. */
+    private fun cachePut(i: Int, b: Bitmap) {
+        synchronized(cacheLock) {
+            flushPendingRecycleLocked()
+            val displayed = displayedPages()
+            val old = cache.put(i, b)
+            if (old != null && old !== b) {
+                if (i in displayed || old === pageView.bitmap) {
+                    pendingRecycle.add(i to old)
+                } else {
+                    recycleQuietly(old)
+                }
+            }
+            // total cache cap ~48MB: evict farthest-from-current first,
+            // but never a page that is on screen
+            fun bytes(b: Bitmap) = if (b.isRecycled) 0L else b.width.toLong() * b.height * 4
+            var total = cache.values.sumOf { bytes(it) }
+            if (total > 48_000_000L) {
+                val sorted = cache.entries.sortedByDescending { kotlin.math.abs(it.key - pageIndex) }
+                for (e in sorted) {
+                    if (total <= 48_000_000L) break
+                    if (e.key == i || e.key in displayed) continue
+                    if (isBitmapShown(e.key, e.value, displayed)) continue
+                    total -= bytes(e.value)
+                    recycleQuietly(e.value)
+                    cache.remove(e.key)
+                }
+            }
+            val keep = cacheKeepSet()
+            val it = cache.entries.iterator()
+            while (it.hasNext()) {
+                val e = it.next()
+                if (e.key !in keep && e.key !in displayed &&
+                    !isBitmapShown(e.key, e.value, displayed)
+                ) {
+                    recycleQuietly(e.value)
+                    it.remove()
+                }
             }
         }
     }
@@ -967,7 +1096,7 @@ private class PdfReader(private val act: MainActivity, private val book: PdfBook
             pv.layoutParams = RecyclerView.LayoutParams(pageItemWidth(), pageItemHeight(pos)).apply {
                 bottomMargin = act.dp(12)
             }
-            val cached = cache[pos]
+            val cached = cacheGet(pos)
             // item width AND height scale with zoom inside a horizontal
             // scroller, so text really enlarges and sides are reachable
             // by panning; bitmap drawn at zoom 1 to fill the item
@@ -989,7 +1118,7 @@ private class PdfReader(private val act: MainActivity, private val book: PdfBook
     private fun pageItemWidth(): Int = (screenW * zoomPct / 100f).toInt().coerceAtLeast(1)
 
     private fun pageItemHeight(pos: Int = pageIndex): Int {
-        val b = cache[pos]
+        val b = cacheGet(pos)
         val aspect = if (b != null && !b.isRecycled && b.width > 0) b.height.toFloat() / b.width else pageAspect
         return (screenW * aspect * zoomPct / 100f).toInt().coerceAtLeast(1)
     }
@@ -1003,7 +1132,7 @@ private class PdfReader(private val act: MainActivity, private val book: PdfBook
         val gen = scrollGen
         val z = zoomPct
         Thread {
-            if (closed || cache.containsKey(pos)) return@Thread
+            if (closed || cacheContains(pos)) return@Thread
             val bmp = renderBitmap(pos) ?: return@Thread
             uiHandler.post {
                 if (closed || gen != scrollGen || z != zoomPct) {
@@ -1013,9 +1142,10 @@ private class PdfReader(private val act: MainActivity, private val book: PdfBook
                     }
                     return@post
                 }
-                // Set the holder first, then cache: cachePut recycles the
-                // previous bitmap for this page, which the holder no longer
-                // references — a recycled bitmap can never be left on screen.
+                // Set the holder first, then cache: cachePut defers
+                // recycling the previous bitmap for this displayed page
+                // until nothing shows it — a recycled bitmap can never
+                // be left on screen.
                 val holder = scrollRv?.findViewHolderForAdapterPosition(pos)
                     as? PdfScrollAdapter.Holder
                 holder?.pv?.setPageBitmap(bmp, 1f, false)
@@ -1027,7 +1157,7 @@ private class PdfReader(private val act: MainActivity, private val book: PdfBook
     /** Prefetch the pages just outside the visible scroll window. */
     private fun prefetchScroll() {
         for (n in listOf(scrollFirstVisible - 1, scrollLastVisible + 1)) {
-            if (n !in 0 until pageCount || cache.containsKey(n)) continue
+            if (n !in 0 until pageCount || cacheContains(n)) continue
             renderScrollPage(n)
         }
     }
@@ -1047,31 +1177,142 @@ private class PdfReader(private val act: MainActivity, private val book: PdfBook
                 updateChrome()
                 prefetchScroll()
             }
-            if (dy != 0) scheduleAutoTurn() // manual scroll resets timer
+            // Manual scroll resets the auto-turn timer; auto-turn's
+            // own smooth scroll must not reset itself.
+            if (dy != 0 && !autoScrolling) scheduleAutoTurn()
             scheduleHide()
+            flushPendingRecycle()
         }
+
+        override fun onScrollStateChanged(rv: RecyclerView, newState: Int) {
+            // IDLE: auto scroll finished. DRAGGING: user grabbed the
+            // list mid-auto-scroll, so later movement is manual again.
+            if (newState == RecyclerView.SCROLL_STATE_IDLE ||
+                newState == RecyclerView.SCROLL_STATE_DRAGGING
+            ) {
+                autoScrolling = false
+            }
+        }
+    }
+
+    /** Capture the scroll anchor BEFORE a zoom change / notify: first
+     * visible page plus how far into it the viewport top sits, as a
+     * fraction of the item's current (old-zoom) height. The fraction
+     * and the item's own aspect survive the zoom, so the same point
+     * of the page can be put back at the new height even though the
+     * cache (and its per-page aspects) is dropped. */
+    private fun captureScrollAnchor(): ScrollAnchor {
+        val lm = scrollLm
+        val first = lm?.findFirstVisibleItemPosition() ?: RecyclerView.NO_POSITION
+        val pos = if (first == RecyclerView.NO_POSITION) pageIndex else first
+        val child = lm?.findViewByPosition(pos)
+        val fraction = (if (child != null && child.height > 0) {
+            (-child.top).toFloat() / child.height
+        } else {
+            0f
+        }).coerceIn(-1f, 1f)
+        val aspect = if (child != null && child.width > 0 && child.height > 0) {
+            child.height.toFloat() / child.width
+        } else {
+            pageAspect
+        }
+        return ScrollAnchor(pos, fraction, aspect, scrollHsv?.scrollX ?: 0)
+    }
+
+    /** Restore [anchor] around/after a notifyDataSetChanged: applied
+     * at once (layout manager pending position), then again after the
+     * next layout at the new width — a plain post{} can run before
+     * layout, when the horizontal centre would clamp to the old
+     * content width. [centre] centres the zoomed page horizontally
+     * after layout; otherwise the previous pan is restored. */
+    private fun restoreScrollAnchor(anchor: ScrollAnchor, centre: Boolean) {
+        val rv = scrollRv ?: return
+        val lm = scrollLm ?: return
+        fun apply() {
+            val newH = pageItemWidth() * anchor.aspect
+            val offsetPx = -(anchor.fraction * newH).toInt()
+            lm.scrollToPositionWithOffset(anchor.pos, offsetPx)
+            scrollFirstVisible = anchor.pos
+            if (scrollLastVisible < anchor.pos) scrollLastVisible = anchor.pos
+            val hsv = scrollHsv
+            if (hsv != null) {
+                val maxX = (rv.width - hsv.width).coerceAtLeast(0)
+                hsv.scrollTo(if (centre) maxX / 2 else anchor.hsvX.coerceIn(0, maxX), 0)
+            }
+        }
+        apply()
+        val gen = ++scrollLayoutGen
+        scrollLayoutListener?.let { old ->
+            try {
+                rv.viewTreeObserver.takeIf { it.isAlive }
+                    ?.removeOnGlobalLayoutListener(old)
+            } catch (_: Exception) {
+            }
+        }
+        var settled = false
+        lateinit var listener: ViewTreeObserver.OnGlobalLayoutListener
+        fun settle() {
+            if (settled || gen != scrollLayoutGen) return
+            settled = true
+            apply()
+            try {
+                rv.viewTreeObserver.takeIf { it.isAlive }
+                    ?.removeOnGlobalLayoutListener(listener)
+            } catch (_: Exception) {
+            }
+            if (scrollLayoutListener === listener) scrollLayoutListener = null
+        }
+        listener = object : ViewTreeObserver.OnGlobalLayoutListener {
+            override fun onGlobalLayout() {
+                if (gen != scrollLayoutGen) {
+                    try {
+                        rv.viewTreeObserver.takeIf { it.isAlive }
+                            ?.removeOnGlobalLayoutListener(this)
+                    } catch (_: Exception) {
+                    }
+                    return
+                }
+                // Wait until the list has actually been laid out at
+                // the new zoom width before centring on it.
+                if (rv.width > 0 && rv.width != pageItemWidth()) return
+                settle()
+            }
+        }
+        scrollLayoutListener = listener
+        rv.viewTreeObserver.addOnGlobalLayoutListener(listener)
+        // Fallbacks if no layout change follows (same width): post runs
+        // after the pending layout in that case; the delayed one only
+        // fires if the width never matched (e.g. capped by parent).
+        rv.post { if (rv.width == pageItemWidth()) settle() }
+        rv.postDelayed({ settle() }, 500)
     }
 
     /** Zoom changed while scrolling: bitmaps were rendered at the old
      * width and item heights follow the zoom, so drop the cache and
-     * rebind the list at the current page. */
+     * rebind the list. The anchor (page + intra-page offset) is
+     * captured before the drop/notify and restored after layout, and
+     * the page is centred horizontally once its new width is laid
+     * out. Displayed bitmaps leaving the cache are deferred, not
+     * recycled while their holder still shows them. */
     private fun refreshScrollZoom() {
+        val anchor = captureScrollAnchor()
         scrollGen++
-        for ((_, b) in cache) {
-            try {
-                b.recycle()
-            } catch (_: Exception) {
+        synchronized(cacheLock) {
+            flushPendingRecycleLocked()
+            val displayed = displayedPages()
+            for ((k, b) in cache) {
+                if (k in displayed || b === pageView.bitmap) {
+                    pendingRecycle.add(k to b)
+                } else {
+                    recycleQuietly(b)
+                }
             }
+            cache.clear()
         }
-        cache.clear()
-        // resize the list to the new page width, keep centre roughly
         scrollRv?.layoutParams = FrameLayout.LayoutParams(pageItemWidth(), MATCH)
         scrollAdapter?.notifyDataSetChanged()
-        scrollRv?.post { scrollLm?.scrollToPosition(pageIndex) }
-        scrollHsv?.post {
-            val extra = (pageItemWidth() - screenW).coerceAtLeast(0)
-            scrollHsv?.scrollTo(extra / 2, 0)
-        }
+        restoreScrollAnchor(anchor, centre = true)
+        scheduleAutoTurn() // zooming counts as interaction
     }
 
     /** Switches page/scroll mode, saves the choice, and re-positions the
@@ -1089,17 +1330,15 @@ private class PdfReader(private val act: MainActivity, private val book: PdfBook
         if (mode == "scroll") {
             pageView.visibility = View.GONE
             scrollHsv?.visibility = View.VISIBLE
-            // width may be stale from page-mode zoom: reset + centre
+            // width may be stale from page-mode zoom: reset, then
+            // restore the current page and centre after layout
             scrollRv?.layoutParams = FrameLayout.LayoutParams(pageItemWidth(), MATCH)
-            scrollHsv?.post {
-                val extra = (pageItemWidth() - screenW).coerceAtLeast(0)
-                scrollHsv?.scrollTo(extra / 2, 0)
-            }
             navRow.visibility = View.GONE
             scrollFirstVisible = pageIndex
             scrollLastVisible = pageIndex
-            scrollLm?.scrollToPosition(pageIndex)
+            val anchor = ScrollAnchor(pageIndex, 0f, pageAspect, 0)
             scrollAdapter?.notifyDataSetChanged()
+            restoreScrollAnchor(anchor, centre = true)
             prefetchScroll()
             scheduleAutoTurn()
         } else {
@@ -1151,7 +1390,7 @@ private class PdfReader(private val act: MainActivity, private val book: PdfBook
 
     private fun renderPage(i: Int, force: Boolean, resetPan: Boolean) {
         if (i !in 0 until pageCount) return
-        val cached = if (!force) cache[i] else null
+        val cached = if (!force) cacheGet(i) else null
         if (cached != null && !cached.isRecycled) {
             pageView.setPageBitmap(cached, zoomPct / 100f, resetPan)
             prefetchNeighbours()
@@ -1178,7 +1417,7 @@ private class PdfReader(private val act: MainActivity, private val book: PdfBook
 
     private fun prefetchNeighbours() {
         for (n in listOf(pageIndex - 1, pageIndex + 1)) {
-            if (n !in 0 until pageCount || cache.containsKey(n)) continue
+            if (n !in 0 until pageCount || cacheContains(n)) continue
             Thread {
                 val bmp = renderBitmap(n) ?: return@Thread
                 uiHandler.post {
@@ -1237,8 +1476,22 @@ private class PdfReader(private val act: MainActivity, private val book: PdfBook
         if (readMode == "scroll") {
             scrollFirstVisible = pageIndex
             scrollLastVisible = pageIndex
-            if (manual) scrollLm?.scrollToPosition(pageIndex)
-            else scrollRv?.smoothScrollToPosition(pageIndex)
+            if (manual) {
+                autoScrolling = false
+                scrollLm?.scrollToPosition(pageIndex)
+            } else {
+                // Auto-turn's own scroll: flagged so onScrolled does
+                // not reset the timer it just scheduled. Cleared on
+                // IDLE/DRAGGING, or here if no scroll ever starts
+                // (already at the page) and the list is idle.
+                autoScrolling = true
+                scrollRv?.smoothScrollToPosition(pageIndex)
+                uiHandler.postDelayed({
+                    if (scrollRv?.scrollState == RecyclerView.SCROLL_STATE_IDLE) {
+                        autoScrolling = false
+                    }
+                }, 1500)
+            }
         } else {
             renderPage(pageIndex, force = false, resetPan = true)
         }
@@ -1377,8 +1630,13 @@ private class PdfReader(private val act: MainActivity, private val book: PdfBook
         nightOverlay.visibility = View.GONE
         pageView.setNight(theme == "night")
         // Scroll items draw their own night inversion per bind — rebind
-        // the visible ones when the theme changes.
-        if (readMode == "scroll") scrollAdapter?.notifyDataSetChanged()
+        // the visible ones when the theme changes, keeping the anchor
+        // (page + offset + pan) stable across the notify.
+        if (readMode == "scroll") {
+            val anchor = captureScrollAnchor()
+            scrollAdapter?.notifyDataSetChanged()
+            restoreScrollAnchor(anchor, centre = false)
+        }
         val names = listOf("white", "sepia", "night")
         for ((idx, v) in themeChips.withIndex()) act.styleChip(v, names[idx] == theme)
     }
@@ -1393,10 +1651,18 @@ private class PdfReader(private val act: MainActivity, private val book: PdfBook
         if (brightSeek.progress != 70 - bright) brightSeek.progress = 70 - bright
     }
 
-    private fun applyZoom(pct: Int, rerender: Boolean) {
+    /** Set zoom from buttons/slider: whole percent, and the float
+     * pinch accumulator restarts from exactly this value. */
+    private fun setZoomPct(pct: Int) {
         zoomPct = pct.coerceIn(100, 300)
+        zoomFloat = zoomPct.toFloat()
+    }
+
+    private fun applyZoom(pct: Int, rerender: Boolean) {
+        setZoomPct(pct)
         pageView.updateZoom(zoomPct / 100f)
         updateZoomLabels()
+        scheduleAutoTurn() // zooming counts as interaction
         if (rerender) {
             if (readMode == "scroll") refreshScrollZoom()
             else renderPage(pageIndex, force = true, resetPan = false)
@@ -1486,14 +1752,19 @@ private class PdfReader(private val act: MainActivity, private val book: PdfBook
         pageView.onDoubleTapPage = { toggleBars() }
         pageView.onFlingPage = { next -> goToPage(if (next) pageIndex + 1 else pageIndex - 1) }
         pageView.onZoomChanged = { z ->
-            zoomPct = (z * 100).toInt().coerceIn(100, 300)
+            // Keep the float remainder; only the label/persisted
+            // percent is rounded, never truncated per event.
+            zoomFloat = (z * 100f).coerceIn(100f, 300f)
+            zoomPct = zoomFloat.roundToInt().coerceIn(100, 300)
             updateZoomLabels()
         }
         pageView.onZoomEnded = {
             persistZoom()
             renderPage(pageIndex, force = true, resetPan = false)
         }
-        pageView.onUserInteract = { scheduleHide() }
+        // Pan, pinch, tap and fling all count as interaction: they
+        // reset both the bars auto-hide and the auto-turn timer.
+        pageView.onUserInteract = { scheduleHide(); scheduleAutoTurn() }
 
         // Scroll mode (build 140): a vertical RecyclerView of pages under
         // the same overlays and bars. Only the visible pages +1 neighbour
@@ -1515,9 +1786,19 @@ private class PdfReader(private val act: MainActivity, private val book: PdfBook
             }
         })
         val scrollScaler = ScaleGestureDetector(act, object : ScaleGestureDetector.SimpleOnScaleGestureListener() {
+            override fun onScaleBegin(det: ScaleGestureDetector): Boolean {
+                scheduleAutoTurn() // pinch counts as interaction
+                return true
+            }
+
             override fun onScale(det: ScaleGestureDetector): Boolean {
-                zoomPct = (zoomPct * det.scaleFactor).toInt().coerceIn(100, 300)
+                // Float accumulator: a slow pinch's ~1.004 factors
+                // compound instead of truncating to the same whole
+                // percent on every event and never zooming.
+                zoomFloat = (zoomFloat * det.scaleFactor).coerceIn(100f, 300f)
+                zoomPct = zoomFloat.roundToInt().coerceIn(100, 300)
                 updateZoomLabels()
+                scheduleAutoTurn()
                 return true
             }
 
@@ -1526,9 +1807,46 @@ private class PdfReader(private val act: MainActivity, private val book: PdfBook
                 refreshScrollZoom()
             }
         })
+        // One touch feed for the pinch/double-tap detectors, called
+        // from every point an event can pass through: the horizontal
+        // scroller's intercept check, its own touch listener (after it
+        // intercepts a horizontal pan or a pinch), and the list's
+        // touch listener. Deduped per event so a detector never sees
+        // the same event twice. This is what lets a second finger
+        // landing mid-drag (vertical list scroll or horizontal pan)
+        // still reach the scale detector: previously, once the
+        // scroller intercepted the drag, the list stopped receiving
+        // events and the pinch was lost.
+        var lastTouchKey = ""
+        var pinchActive = false
+        val feedScrollTouch = { ev: MotionEvent ->
+            val key = ev.eventTime.toString() + ":" + ev.actionMasked + ":" +
+                ev.pointerCount + ":" + ev.getX(0) + ":" + ev.getY(0)
+            if (key != lastTouchKey) {
+                lastTouchKey = key
+                scrollScaler.onTouchEvent(ev)
+                scrollGestures.onTouchEvent(ev)
+                if (ev.actionMasked == MotionEvent.ACTION_MOVE) {
+                    // Manual pan/scroll/pinch movement resets auto-turn
+                    scheduleAutoTurn()
+                    scheduleHide()
+                }
+                if (ev.actionMasked == MotionEvent.ACTION_POINTER_DOWN &&
+                    ev.pointerCount > 1
+                ) {
+                    scrollRv?.stopScroll()
+                }
+            }
+            if (ev.pointerCount > 1) pinchActive = true
+            if (ev.actionMasked == MotionEvent.ACTION_UP ||
+                ev.actionMasked == MotionEvent.ACTION_CANCEL
+            ) {
+                pinchActive = false
+            }
+            pinchActive
+        }
         scrollRv?.setOnTouchListener { v, ev ->
-            scrollScaler.onTouchEvent(ev)
-            scrollGestures.onTouchEvent(ev)
+            feedScrollTouch(ev)
             // two fingers = pinch: stop parents stealing the gesture
             if (ev.pointerCount > 1) v.parent?.requestDisallowInterceptTouchEvent(true)
             else if (ev.actionMasked == MotionEvent.ACTION_UP || ev.actionMasked == MotionEvent.ACTION_CANCEL) {
@@ -1537,8 +1855,22 @@ private class PdfReader(private val act: MainActivity, private val book: PdfBook
             false
         }
         // horizontal scroller around the list: zoomed pages are wider
-        // than the screen and pan sideways instead of cropping
-        val hsv = HorizontalScrollView(act)
+        // than the screen and pan sideways instead of cropping. Its
+        // intercept check sees every event before the list does, so
+        // it feeds the detectors and steals the stream the moment a
+        // second finger lands; while pinching, its touch listener
+        // consumes events so neither scroller moves under the pinch.
+        val hsv = object : HorizontalScrollView(act) {
+            override fun onInterceptTouchEvent(ev: MotionEvent): Boolean {
+                feedScrollTouch(ev)
+                if (ev.pointerCount > 1) {
+                    scrollRv?.stopScroll()
+                    return true
+                }
+                return super.onInterceptTouchEvent(ev)
+            }
+        }
+        hsv.setOnTouchListener { _, ev -> feedScrollTouch(ev) }
         hsv.isHorizontalScrollBarEnabled = false
         hsv.visibility = View.GONE
         hsv.addView(scrollRv, FrameLayout.LayoutParams(pageItemWidth(), MATCH))
@@ -1729,14 +2061,16 @@ private class PdfReader(private val act: MainActivity, private val book: PdfBook
         zoomSeek.setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
             override fun onProgressChanged(s: SeekBar?, p: Int, fromUser: Boolean) {
                 if (!fromUser) return
-                zoomPct = 100 + p
+                setZoomPct(100 + p)
                 pageView.updateZoom(zoomPct / 100f)
                 updateZoomLabels()
+                scheduleAutoTurn() // zooming counts as interaction
             }
 
             override fun onStartTrackingTouch(s: SeekBar?) {}
             override fun onStopTrackingTouch(s: SeekBar?) {
                 persistZoom()
+                scheduleAutoTurn()
                 if (readMode == "scroll") refreshScrollZoom()
                 else renderPage(pageIndex, force = true, resetPan = false)
             }
@@ -1910,13 +2244,24 @@ private class PdfReader(private val act: MainActivity, private val book: PdfBook
             }
             pfd = null
         }
-        for ((_, b) in cache) {
+        // Reader is closing: nothing stays displayed, so cached and
+        // deferred bitmaps alike are recycled now, under cacheLock.
+        // (renderLock above is released first — locks never nest.)
+        scrollLayoutGen++
+        scrollLayoutListener?.let { old ->
             try {
-                b.recycle()
+                scrollRv?.viewTreeObserver?.takeIf { it.isAlive }
+                    ?.removeOnGlobalLayoutListener(old)
             } catch (_: Exception) {
             }
         }
-        cache.clear()
+        scrollLayoutListener = null
+        synchronized(cacheLock) {
+            for ((_, b) in cache) recycleQuietly(b)
+            cache.clear()
+            for ((_, b) in pendingRecycle) recycleQuietly(b)
+            pendingRecycle.clear()
+        }
         try {
             pageView.bitmap = null
         } catch (_: Exception) {
