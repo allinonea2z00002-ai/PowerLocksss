@@ -58,6 +58,8 @@ class SiteBlockService : VpnService() {
         /** True while the tunnel is up (used by the Settings card). */
         @Volatile
         var isRunning = false
+        @Volatile var failCount = 0
+        @Volatile var lastFailAt = 0L
             private set
 
         /** Virtual DNS server: the only address routed into the tunnel. */
@@ -228,6 +230,10 @@ class SiteBlockService : VpnService() {
                 // returns, the heartbeat sync starts us again. The lock
                 // itself is never touched here.
                 val want = Extra.siteOn(ctx) && Store.isSessionProtecting(ctx) && vpnGranted(ctx)
+                // Permanent establish failure: back off heartbeat retries
+                // (max 1 per 5 min after 3 fails; reload/user action bypasses).
+                if (want && !reload && failCount >= 3 &&
+                    System.currentTimeMillis() - lastFailAt < 300_000L) return
                 if (want) {
                     // only start when not already running: re-starting a
                     // healthy tunnel every heartbeat could kill it
@@ -292,9 +298,11 @@ class SiteBlockService : VpnService() {
             }
             if (!establishTunnel()) {
                 running.set(false); isRunning = false
+                failCount++; lastFailAt = System.currentTimeMillis()
                 stopSelf()
                 return START_NOT_STICKY
             }
+            failCount = 0
             running.set(true)
             isRunning = true
             val t = Thread({ runLoop() }, "siteblock-dns")
@@ -304,6 +312,7 @@ class SiteBlockService : VpnService() {
         } catch (e: Exception) {
             Log.e(TAG, "SiteBlockService start failed", e)
             running.set(false); isRunning = false
+            failCount++; lastFailAt = System.currentTimeMillis()
             try { tun?.close() } catch (_: Exception) { }
             tun = null
             stopSelf()

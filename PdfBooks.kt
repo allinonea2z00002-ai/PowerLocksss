@@ -89,8 +89,9 @@ object PdfBooks {
      * Books saved before folders (with a category) land in "সব বই". */
     fun all(ctx: Context): List<PdfBook> {
         val out = ArrayList<PdfBook>()
+        val raw = Store.settings(ctx).getString(KEY, "[]") ?: "[]"
         try {
-            val arr = JSONArray(Store.settings(ctx).getString(KEY, "[]") ?: "[]")
+            val arr = JSONArray(raw)
             for (i in 0 until arr.length()) {
                 // Build 176: one corrupt entry must not drop the rest
                 try {
@@ -108,6 +109,7 @@ object PdfBooks {
                 } catch (_: Exception) { continue }
             }
         } catch (e: Exception) {
+            backupCorruptJson(Store.settings(ctx), KEY, raw)
             Log.e(TAG, "pdf books load failed", e)
         }
         return out.filter { it.id.isNotEmpty() && it.fileName.isNotEmpty() }
@@ -843,6 +845,9 @@ private class PdfReader(private val act: MainActivity, private val book: PdfBook
     private val bookmarks = loadBookmarks()
 
     private val cache = HashMap<Int, Bitmap>()
+    // Per-page aspect surviving cache eviction (mixed-size PDFs):
+    // scroll item heights/anchors must not fall back to page 0 aspect.
+    private val pageAspects = HashMap<Int, Float>()
     // Guards every cache read/write (UI thread puts/evicts, background
     // render threads probe containsKey). Lock order: cacheLock is a
     // leaf — never acquire renderLock (or start a render) while holding
@@ -1016,6 +1021,7 @@ private class PdfReader(private val act: MainActivity, private val book: PdfBook
      * bitmap replaced for a displayed page is deferred to
      * pendingRecycle, not recycled while shown. */
     private fun cachePut(i: Int, b: Bitmap) {
+        if (b.width > 0) pageAspects[i] = b.height.toFloat() / b.width
         synchronized(cacheLock) {
             flushPendingRecycleLocked()
             val displayed = displayedPages()
@@ -1119,7 +1125,9 @@ private class PdfReader(private val act: MainActivity, private val book: PdfBook
 
     private fun pageItemHeight(pos: Int = pageIndex): Int {
         val b = cacheGet(pos)
-        val aspect = if (b != null && !b.isRecycled && b.width > 0) b.height.toFloat() / b.width else pageAspect
+        val aspect = if (b != null && !b.isRecycled && b.width > 0) {
+            (b.height.toFloat() / b.width).also { pageAspects[pos] = it }
+        } else pageAspects[pos] ?: pageAspect
         return (screenW * aspect * zoomPct / 100f).toInt().coerceAtLeast(1)
     }
 
@@ -1211,7 +1219,7 @@ private class PdfReader(private val act: MainActivity, private val book: PdfBook
         } else {
             0f
         }).coerceIn(-1f, 1f)
-        val aspect = if (child != null && child.width > 0 && child.height > 0) {
+        val aspect = pageAspects[pos] ?: if (child != null && child.width > 0 && child.height > 0) {
             child.height.toFloat() / child.width
         } else {
             pageAspect
@@ -1284,7 +1292,17 @@ private class PdfReader(private val act: MainActivity, private val book: PdfBook
         // after the pending layout in that case; the delayed one only
         // fires if the width never matched (e.g. capped by parent).
         rv.post { if (rv.width == pageItemWidth()) settle() }
-        rv.postDelayed({ settle() }, 500)
+        // Bounded retry until laid out at the new width; never settle
+        // (centre) on a wrong width. After ~2 s give up centring —
+        // the vertical anchor from apply() already stands.
+        var tries = 0
+        lateinit var retry: Runnable
+        retry = Runnable {
+            if (settled || gen != scrollLayoutGen) return@Runnable
+            if (rv.width == pageItemWidth()) settle()
+            else if (++tries < 20) rv.postDelayed(retry, 100)
+        }
+        rv.postDelayed(retry, 100)
     }
 
     /** Zoom changed while scrolling: bitmaps were rendered at the old
@@ -1336,7 +1354,7 @@ private class PdfReader(private val act: MainActivity, private val book: PdfBook
             navRow.visibility = View.GONE
             scrollFirstVisible = pageIndex
             scrollLastVisible = pageIndex
-            val anchor = ScrollAnchor(pageIndex, 0f, pageAspect, 0)
+            val anchor = ScrollAnchor(pageIndex, 0f, pageAspects[pageIndex] ?: pageAspect, 0)
             scrollAdapter?.notifyDataSetChanged()
             restoreScrollAnchor(anchor, centre = true)
             prefetchScroll()
@@ -1820,8 +1838,14 @@ private class PdfReader(private val act: MainActivity, private val book: PdfBook
         var lastTouchKey = ""
         var pinchActive = false
         val feedScrollTouch = { ev: MotionEvent ->
-            val key = ev.eventTime.toString() + ":" + ev.actionMasked + ":" +
-                ev.pointerCount + ":" + ev.getX(0) + ":" + ev.getY(0)
+            val key = buildString {
+                append(ev.eventTime).append(':').append(ev.actionMasked)
+                    .append(':').append(ev.actionIndex).append(':').append(ev.pointerCount)
+                for (i in 0 until ev.pointerCount) {
+                    append(':').append(ev.getPointerId(i))
+                        .append(',').append(ev.getX(i)).append(',').append(ev.getY(i))
+                }
+            }
             if (key != lastTouchKey) {
                 lastTouchKey = key
                 scrollScaler.onTouchEvent(ev)

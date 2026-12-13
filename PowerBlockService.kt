@@ -3282,7 +3282,13 @@ class PowerBlockService : AccessibilityService() {
     private fun showOverlay() {
         handler.removeCallbacks(hideTask)
         handler.postDelayed(hideTask, 1400)
-        if (isShieldAttached()) return // never more than one shield
+        if (isShieldAttached()) {
+            // Refresh the custom message even while attached.
+            blockMsg = Extra.blockMessage(this)
+            overlayMsg?.text = blockMsg
+            overlayMsg?.visibility = if (blockMsg.isBlank()) View.GONE else View.VISIBLE
+            return // never more than one shield
+        }
         try {
             val v = ensureOverlay()
             val sessionOn = active && sessionTimeLeft()

@@ -102,9 +102,11 @@ object FocusSound {
 
     /** Restore mixer sounds left on before a restart/process death. */
     fun restoreMix(ctx: Context) {
-        val mix = mixVolumes(ctx)
-        if (mix.isEmpty()) return
         synchronized(this) {
+            // Read the mix map under the lock: a stop landing between
+            // the read and the lock must not be undone by stale data.
+            val mix = mixVolumes(ctx)
+            if (mix.isEmpty()) return
             generation++ // a sync() that read Store before this must not stop the restored mix
             appCtx = ctx.applicationContext
             if (!ensureFocus(ctx)) return

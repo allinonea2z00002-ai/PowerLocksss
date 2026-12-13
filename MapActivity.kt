@@ -650,6 +650,17 @@ class MapActivity : Activity() {
             return
         }
         if (sessionPlaceFrozen(places[idx])) return
+        // Disabled check BEFORE persisting edits: a refused destination
+        // must not silently save radius/mode changes.
+        val freshPlace = Extra.places(this).firstOrNull { it.id == id }
+        if (freshPlace == null) {
+            toast(L.t("This place was deleted — destination not set", "এই জায়গা মুছে গেছে — গন্তব্য সেট হয়নি"))
+            updatePanel(); pushDataJs(); return
+        }
+        if (!freshPlace.enabled) {
+            toast(L.t("${freshPlace.name} is switched off — turn it on first", "${freshPlace.name} বন্ধ করা আছে — আগে চালু করুন"))
+            return
+        }
         // persist any radius/mode edits first, so the target matches the place
         val appliedDest = saveMerged { fresh ->
             val i = fresh.indexOfFirst { it.id == id }

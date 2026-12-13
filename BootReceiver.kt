@@ -16,7 +16,7 @@ class BootReceiver : BroadcastReceiver() {
             Watchdog.enqueue(context) // safety net: restart the service every 15 min if it dies
             // the location lock has no session, so it must restart the service too
             if (Store.isActive(context) || Store.isLocProtecting(context)) Store.kickService(context)
-            FocusSound.restoreMix(context) // mixer is manual-only: restore whether or not a lock runs (like MainActivity)
+            if (Store.isSessionProtecting(context) || Store.isLocProtecting(context)) FocusSound.restoreMix(context) // no sudden sound from background after reboot
         } catch (e: Exception) {
             Log.e(TAG, "BootReceiver failed", e)
         }

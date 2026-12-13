@@ -293,6 +293,10 @@ object Perm {
  * the feature turns itself off instead of crashing.
  */
 object Dnd {
+    // One lock for apply/restore/restoreIfPending: a pending restore
+    // must never interleave with apply and open DND inside a lock.
+    private val dndLock = Any()
+
     fun isGranted(ctx: Context): Boolean {
         return try {
             (ctx.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager).isNotificationPolicyAccessGranted
@@ -304,7 +308,7 @@ object Dnd {
     fun isOn(ctx: Context): Boolean = Store.settings(ctx).getBoolean("dnd_on", false)
 
     /** Called when a lock starts: silence notifications/calls (alarms still ring). */
-    fun apply(ctx: Context) {
+    fun apply(ctx: Context) = synchronized(dndLock) {
         try {
             if (!isOn(ctx)) return
             val nm = ctx.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
@@ -320,7 +324,7 @@ object Dnd {
     }
 
     /** Called when a lock ends: restore the previous interruption mode. */
-    fun restore(ctx: Context) {
+    fun restore(ctx: Context) = synchronized(dndLock) {
         try {
             val p = Store.lock(ctx)
             if (!p.contains("dnd_prev")) return
@@ -346,7 +350,7 @@ object Dnd {
      * block this: DND was never applied for it, and apply() re-stores
      * the then-current mode when it engages.
      */
-    fun restoreIfPending(ctx: Context) {
+    fun restoreIfPending(ctx: Context) = synchronized(dndLock) {
         try {
             if (!Store.lock(ctx).contains("dnd_prev")) return
             if (Store.isSessionProtecting(ctx) || Store.isLocProtecting(ctx)) return
@@ -852,6 +856,13 @@ object Store {
             .putLong("total", durationMs)
             .putString("src", src)
             .putLong("lastDone", 0)
+            // Armed-freeze ratchet snapshot: strengthening after start
+            // may be reverted to these values while armed, never below.
+            .putBoolean("snap_site_on", st.getBoolean("site_on", false))
+            .putBoolean("snap_site_url_on", st.getBoolean("site_url_on", false))
+            .putBoolean("snap_site_kw_on", st.getBoolean("site_kw_on", true))
+            .putString("snap_dl_limits", st.getString("dl_limits", "{}"))
+            .putString("snap_uninstall", st.getString("uninstall_protect_apps", ""))
         if (unlock != null && mode != UNLOCK_TIME) {
             e.putString("u_mode", mode)
                 .putLong("u_lat", unlock.lat.toRawBits())
@@ -895,6 +906,27 @@ object Store {
 
     /** True while a running session was started in strict mode (no early stop). */
     fun isStrict(ctx: Context): Boolean = isActive(ctx) && lock(ctx).getBoolean("s_strict", false)
+
+    /** Session-start snapshot of a site toggle; null for old sessions. */
+    fun armedSnapshotBool(ctx: Context, pref: String): Boolean? {
+        val p = lock(ctx)
+        val k = "snap_" + pref
+        return if (p.contains(k)) p.getBoolean(k, false) else null
+    }
+
+    /** Session-start daily limit for [pkg] (0 = none); null = no snapshot. */
+    fun armedSnapshotLimit(ctx: Context, pkg: String): Int? {
+        val raw = lock(ctx).getString("snap_dl_limits", null) ?: return null
+        return try { JSONObject(raw).optInt(pkg, 0) } catch (_: Exception) { null }
+    }
+
+    /** Session-start uninstall-protect set (empty for old sessions:
+     * removal then stays frozen by the protecting check; armed old
+     * sessions simply allow reverting additions). */
+    fun armedSnapshotUninstall(ctx: Context): Set<String> {
+        val s = lock(ctx).getString("snap_uninstall", "") ?: ""
+        return s.split(",").filter { it.isNotEmpty() }.toSet()
+    }
 
     /** True when the running session was started by the location lock (only those may be auto-stopped). */
     fun isLocationSession(ctx: Context): Boolean =
@@ -1381,8 +1413,9 @@ object Store {
 
     fun schedules(ctx: Context): List<Schedule> {
         val out = ArrayList<Schedule>()
+        val raw = settings(ctx).getString("schedules", "[]")
         try {
-            val arr = JSONArray(settings(ctx).getString("schedules", "[]"))
+            val arr = JSONArray(raw)
             for (i in 0 until arr.length()) {
                 try {
                     val o = arr.getJSONObject(i)
@@ -1390,6 +1423,7 @@ object Store {
                 } catch (_: Exception) { continue }
             }
         } catch (e: Exception) {
+            backupCorruptJson(settings(ctx), "schedules", raw)
             Log.e(TAG, "schedules read failed", e)
         }
         return out

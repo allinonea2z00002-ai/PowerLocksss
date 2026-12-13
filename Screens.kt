@@ -646,9 +646,9 @@ class HomeScreen(private val a: MainActivity) {
             val curDist: Float? = if (mode != UNLOCK_EITHER || effDest == null) null else {
                 val key = "${effDest.lat},${effDest.lng}"
                 if (PlaceWatcher.targetDistKey == key && PlaceWatcher.targetDistM >= 0f &&
-                    now - PlaceWatcher.targetDistAtMs < 120_000L
+                    now - PlaceWatcher.targetDistAtMs < 30_000L
                 ) PlaceWatcher.targetDistM
-                else Extra.lastKnownDistM(a, effDest.lat, effDest.lng)
+                else Extra.lastKnownDistM(a, effDest.lat, effDest.lng, maxAgeMs = 30_000L)
             }
             val startInside = curDist != null && effDest != null && curDist <= effDest.radius
             previewText.text = when {
@@ -980,7 +980,7 @@ class HomeScreen(private val a: MainActivity) {
             val res = FloatArray(1)
             Location.distanceBetween(loc.latitude, loc.longitude, target.lat, target.lng, res)
             val alreadyThere = res[0] <= target.radius
-            startLocationSession(mode, target, rule, alreadyThere, destIsPlace = destIsPlace)
+            startLocationSession(mode, target, rule, alreadyThere, destIsPlace = destIsPlace, origDest = dest, adoptedPlaceId = if (near != null && near.enabled) near.id else null)
         }
     }
 
@@ -1017,7 +1017,7 @@ class HomeScreen(private val a: MainActivity) {
             .show()
     }
 
-    private fun startLocationSession(mode: String, dest: UnlockTarget, rule: Int, alreadyThere: Boolean, destIsPlace: Boolean = false) {
+    private fun startLocationSession(mode: String, dest: UnlockTarget, rule: Int, alreadyThere: Boolean, destIsPlace: Boolean = false, origDest: UnlockTarget = dest, adoptedPlaceId: Long? = null) {
         val ms = a.selectedMin * 60_000L
         val ends = fmtClock(System.currentTimeMillis() + ms)
         val d = fmtDur(ms)
@@ -1086,8 +1086,11 @@ class HomeScreen(private val a: MainActivity) {
                 // fresh fix — answering from a 31-119 s last-known fix
                 // hit the 30 s age check below on every retry.
                 Extra.currentLocationFresh(a) { loc ->
+                    // Accept the timeout fallback fix (<=120 s) for the
+                    // side decision: refusing it looped 20 s per retry.
+                    // If the side changed vs the dialog, terms re-show below.
                     if (loc == null || (loc.hasAccuracy() && loc.accuracy > 200f) || Extra.isMockFix(loc) ||
-                        System.currentTimeMillis() - loc.time > 30_000L || loc.time > System.currentTimeMillis() + 60_000L
+                        System.currentTimeMillis() - loc.time > 120_000L || loc.time > System.currentTimeMillis() + 60_000L
                     ) {
                         a.toast(L.t("Location not found — turn on GPS and try again", "অবস্থান পাওয়া যাচ্ছে না — GPS চালু করে আবার চেষ্টা করুন"))
                         return@currentLocationFresh
@@ -1108,23 +1111,53 @@ class HomeScreen(private val a: MainActivity) {
                     // (a pin that adopted an enabled place at start).
                     // A pin whose nearest place is switched off, but
                     // which is not that place, stays a pin: no block.
-                    val matched = Extra.destPlace(a, dest)
-                    val matchedIsDest = matched != null && (destIsPlace || Extra.destIsPlace(dest, matched))
-                    if (destIsPlace && matched == null) {
+                    // Recheck against the ORIGINAL destination + adopted
+                    // place id (same match as preview/start). Any change
+                    // in place/rule/radius/side/duration since the dialog
+                    // was shown: do not start on stale terms — re-show
+                    // the dialog with the new terms for fresh approval.
+                    val matched = Extra.destPlace(a, origDest)
+                    val adopted = if (adoptedPlaceId != null)
+                        Extra.places(a).firstOrNull { it.id == adoptedPlaceId } else null
+                    if (destIsPlace && adopted == null) {
                         a.toast(L.t("${dest.name} was deleted — pick a destination again", "${dest.name} মুছে গেছে — আবার গন্তব্য বাছুন"))
                         return@currentLocationFresh
                     }
-                    if (matchedIsDest && matched != null && !matched.enabled) {
-                        a.toast(L.t("${matched.name} is switched off — turn it on first", "${matched.name} বন্ধ করা আছে — আগে চালু করুন"))
+                    if (adopted != null && !adopted.enabled) {
+                        a.toast(L.t("${adopted.name} is switched off — turn it on first", "${adopted.name} বন্ধ করা আছে — আগে চালু করুন"))
                         return@currentLocationFresh
                     }
-                    val effDest = if (matchedIsDest && matched != null)
-                        UnlockTarget(matched.lat, matched.lng, matched.radius, matched.name) else dest
-                    val effRule = if (matchedIsDest && matched != null) matched.mode else rule
+                    // Effective terms now, by the same rule as lock start:
+                    // adopted enabled place governs; else pin outside rule.
+                    val effDest = if (adopted != null)
+                        UnlockTarget(adopted.lat, adopted.lng, adopted.radius, adopted.name) else origDest
+                    val effRule = adopted?.mode ?: PLACE_MODE_OUTSIDE
                     val effRuleOutside = effRule == PLACE_MODE_OUTSIDE
                     val res = FloatArray(1)
                     Location.distanceBetween(loc.latitude, loc.longitude, effDest.lat, effDest.lng, res)
                     val nowThere = res[0] <= effDest.radius
+                    val termsChanged = effDest.lat != dest.lat || effDest.lng != dest.lng ||
+                        effDest.radius != dest.radius || effDest.name != dest.name ||
+                        effRule != rule || nowThere != alreadyThere ||
+                        (mode != UNLOCK_LOC && a.selectedMin * 60_000L != ms) ||
+                        (adoptedPlaceId == null && matched != null && matched.enabled)
+                    if (termsChanged) {
+                        a.toast(L.t("Terms changed — check and confirm again", "শর্ত বদলে গেছে — দেখে আবার নিশ্চিত করুন"))
+                        val newAdopted = when {
+                            adopted != null -> adopted
+                            matched != null && matched.enabled -> matched
+                            else -> null
+                        }
+                        val nd = if (newAdopted != null)
+                            UnlockTarget(newAdopted.lat, newAdopted.lng, newAdopted.radius, newAdopted.name) else origDest
+                        val nr = FloatArray(1)
+                        Location.distanceBetween(loc.latitude, loc.longitude, nd.lat, nd.lng, nr)
+                        startLocationSession(mode, nd, newAdopted?.mode ?: PLACE_MODE_OUTSIDE,
+                            nr[0] <= nd.radius,
+                            destIsPlace = newAdopted != null && Extra.destIsPlace(origDest, newAdopted),
+                            origDest = origDest, adoptedPlaceId = newAdopted?.id)
+                        return@currentLocationFresh
+                    }
                     val nowLocked = mode == UNLOCK_EITHER || if (effRuleOutside) !nowThere else nowThere
                     val dur = if (mode == UNLOCK_LOC) MAX_MIN * 60_000L else ms
                     val started = Store.startSession(a, dur, "manual", effDest, mode, rule = effRule, initiallyLocked = nowLocked, startInside = nowThere)

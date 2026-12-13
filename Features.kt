@@ -98,7 +98,7 @@ object Extra {
 
     /** Build number, bumped on every push — shown in Settings so the user can
      * confirm which build is installed. A String because L.num takes a String. */
-    const val BUILD_ID = "179"
+    const val BUILD_ID = "180"
 
     // ---------- extend time (never reduce) ----------
 
@@ -148,9 +148,11 @@ object Extra {
             if (now - last < 3000L) return
             lastLog[kind] = now
             val p = Store.lock(ctx)
+            val rawAttempts = p.getString("attempts", "[]")
             val old = try {
-                JSONArray(p.getString("attempts", "[]"))
+                JSONArray(rawAttempts)
             } catch (e: Exception) {
+                backupCorruptJson(p, "attempts", rawAttempts)
                 JSONArray()
             }
             val out = JSONArray()
@@ -173,8 +175,9 @@ object Extra {
 
     fun attempts(ctx: Context): List<Pair<Long, String>> {
         val out = ArrayList<Pair<Long, String>>()
+        val raw = Store.lock(ctx).getString("attempts", "[]")
         try {
-            val arr = JSONArray(Store.lock(ctx).getString("attempts", "[]"))
+            val arr = JSONArray(raw)
             for (i in 0 until arr.length()) {
                 try {
                     val o = arr.getJSONObject(i)
@@ -182,6 +185,7 @@ object Extra {
                 } catch (_: Exception) { continue }
             }
         } catch (e: Exception) {
+            backupCorruptJson(Store.lock(ctx), "attempts", raw)
             Log.e(TAG, "attempts read failed", e)
         }
         return out
@@ -190,8 +194,9 @@ object Extra {
     /** Full diagnostics rows (time, kind, app package, what matched). Old rows yield "" for p/d. */
     fun attemptsFull(ctx: Context): List<DiagEvent> {
         val out = ArrayList<DiagEvent>()
+        val raw = Store.lock(ctx).getString("attempts", "[]")
         try {
-            val arr = JSONArray(Store.lock(ctx).getString("attempts", "[]"))
+            val arr = JSONArray(raw)
             for (i in 0 until arr.length()) {
                 try {
                     val o = arr.getJSONObject(i)
@@ -199,6 +204,7 @@ object Extra {
                 } catch (_: Exception) { continue }
             }
         } catch (e: Exception) {
+            backupCorruptJson(Store.lock(ctx), "attempts", raw)
             Log.e(TAG, "attemptsFull read failed", e)
         }
         return out
@@ -342,8 +348,9 @@ object Extra {
     /** Per-app daily minute limits: {package: minutes}. 0 / absent = no limit. */
     fun dailyLimits(ctx: Context): Map<String, Int> {
         val out = HashMap<String, Int>()
+        val raw = Store.settings(ctx).getString("dl_limits", "{}")
         try {
-            val obj = JSONObject(Store.settings(ctx).getString("dl_limits", "{}"))
+            val obj = JSONObject(raw)
             val keys = obj.keys()
             while (keys.hasNext()) {
                 val k = keys.next()
@@ -351,6 +358,7 @@ object Extra {
                 if (v > 0) out[k] = v
             }
         } catch (e: Exception) {
+            backupCorruptJson(Store.settings(ctx), "dl_limits", raw)
             Log.e(TAG, "daily limits read failed", e)
         }
         return out
@@ -358,8 +366,11 @@ object Extra {
 
     /** Set a daily minute limit for one app (min <= 0 removes it). */
     fun setDailyLimit(ctx: Context, pkg: String, min: Int) {
+        val raw = Store.settings(ctx).getString("dl_limits", "{}")
         try {
-            val obj = JSONObject(Store.settings(ctx).getString("dl_limits", "{}"))
+            val obj = try { JSONObject(raw) } catch (e: Exception) {
+                backupCorruptJson(Store.settings(ctx), "dl_limits", raw); JSONObject()
+            }
             if (min > 0) obj.put(pkg, min) else obj.remove(pkg)
             Store.settings(ctx).edit().putString("dl_limits", obj.toString()).apply()
         } catch (e: Exception) {
@@ -523,6 +534,7 @@ object Extra {
             }
             out.sorted()
         } catch (e: Exception) {
+            backupCorruptJson(Store.settings(ctx), "site_domains", raw)
             Log.e(TAG, "site domains read failed", e)
             SITE_DEFAULT_DOMAINS
         }
@@ -606,6 +618,7 @@ object Extra {
             }
             out.sorted()
         } catch (e: Exception) {
+            backupCorruptJson(Store.settings(ctx), "site_keywords", raw)
             Log.e(TAG, "site keywords read failed", e)
             SITE_DEFAULT_KEYWORDS
         }
@@ -697,6 +710,7 @@ object Extra {
                 } catch (_: Exception) { continue }
             }
         } catch (e: Exception) {
+            backupCorruptJson(Store.settings(ctx), "app_groups", raw)
             Log.e(TAG, "app groups read failed", e)
         }
         return out
@@ -850,12 +864,14 @@ object Extra {
             Store.saveUnlockDest(ctx, null)
         }
         if (p.mode != UNLOCK_TIME && p.destName != null) {
-            val stillThere = places(ctx).any {
+            // Reload the live place: fresh centre/radius/name, and a
+            // switched-off place is not resurrected as destination.
+            val live = places(ctx).firstOrNull {
                 kotlin.math.abs(it.lat - p.destLat) < 0.001 &&
                     kotlin.math.abs(it.lng - p.destLng) < 0.001
             }
-            if (stillThere) {
-                Store.saveUnlockDest(ctx, UnlockTarget(p.destLat, p.destLng, p.destRadius, p.destName))
+            if (live != null && live.enabled) {
+                Store.saveUnlockDest(ctx, UnlockTarget(live.lat, live.lng, live.radius, live.name))
             } else {
                 Store.saveUnlockDest(ctx, null)
             }
@@ -1054,7 +1070,8 @@ object Extra {
      * same gate the unlock path already uses. A stale fix is not a fix: the
      * caller must treat it as "no location" and hold the lock state. */
     private fun freshLast(last: Location?): Location? =
-        if (last != null && System.currentTimeMillis() - last.time < 120_000L) last else null
+        if (last != null && last.time <= System.currentTimeMillis() + 60_000L &&
+            System.currentTimeMillis() - last.time < 120_000L) last else null
 
     fun currentLocation(ctx: Context, cb: (Location?) -> Unit) =
         currentLocationImpl(ctx, freshOnly = false, cb)
@@ -1079,7 +1096,7 @@ object Extra {
      * the Home preview uses it to say which way an either lock opens.
      */
     @SuppressLint("MissingPermission")
-    fun lastKnownDistM(ctx: Context, lat: Double, lng: Double): Float? {
+    fun lastKnownDistM(ctx: Context, lat: Double, lng: Double, maxAgeMs: Long = 120_000L): Float? {
         if (!Perm.locationOn(ctx)) return null
         return try {
             val m = ctx.getSystemService(Context.LOCATION_SERVICE) as LocationManager
@@ -1091,6 +1108,7 @@ object Extra {
                     (b == null || l.time > b.time)) best = l
             }
             val loc = freshLast(best) ?: return null
+            if (System.currentTimeMillis() - loc.time > maxAgeMs) return null
             if (loc.hasAccuracy() && loc.accuracy > 200f) return null
             val res = FloatArray(1)
             Location.distanceBetween(loc.latitude, loc.longitude, lat, lng, res)
@@ -1135,6 +1153,9 @@ object Extra {
                     return
                 }
                 if (location.time > System.currentTimeMillis() + 60_000L) return
+                // A vague fix does not end the request: keep waiting for
+                // a usable one until timeout (fallback then decides).
+                if (location.hasAccuracy() && location.accuracy > 200f) return
                 // Build 178: a fresh-only request ignores a delivered
                 // fix already over 30 s old (a cached fix) and keeps
                 // waiting for a real one until the 20 s timeout.
@@ -1572,7 +1593,11 @@ object PlaceWatcher {
                 if (prevIn == null) lastInside[pl.id] = nowIn
                 else if (prevIn != nowIn) {
                     lastInside[pl.id] = nowIn
-                    if (nowIn) Store.recordEnter(ctx, pl) else Store.recordExit(ctx, pl)
+                    // Entry/exit history only while actually protecting,
+                    // not during an armed wait.
+                    if (Store.isSessionProtecting(ctx) || Store.isLocProtecting(ctx)) {
+                        if (nowIn) Store.recordEnter(ctx, pl) else Store.recordExit(ctx, pl)
+                    }
                 }
                 // ---- boundary alert: 10 m before entering / leaving ----
                 val edge = 10f
@@ -1641,22 +1666,30 @@ object PlaceWatcher {
             // (the user may have turned bypass off there on purpose).
             var engageChannel = if (Store.soundVib(ctx)) "powerlock_engage" else "powerlock_done_quiet"
             if (Store.soundVib(ctx)) {
-                val oldCh = nm.getNotificationChannel("powerlock_engage")
-                val bypassCh = nm.getNotificationChannel("powerlock_engage_bypass")
-                if (bypassCh != null ||
-                    (oldCh != null && !oldCh.canBypassDnd() && nm.isNotificationPolicyAccessGranted)
-                ) {
-                    engageChannel = "powerlock_engage_bypass"
+                // Pick the first channel that can really bypass DND;
+                // a channel created before policy access keeps
+                // canBypassDnd=false forever, so migrate IDs (incl.
+                // a third ID if the bypass channel itself is stuck).
+                val ids = listOf("powerlock_engage", "powerlock_engage_bypass", "powerlock_engage_bypass2")
+                val granted = nm.isNotificationPolicyAccessGranted
+                var chosen: String? = null
+                for (id in ids) {
+                    val ch = nm.getNotificationChannel(id)
+                    if (ch == null) { chosen = id; break }
+                    if (ch.canBypassDnd() || !granted) { chosen = id; break }
+                    // stuck non-bypass channel: try next ID
                 }
-                val existing = if (engageChannel == "powerlock_engage_bypass") bypassCh else oldCh
-                if (existing == null) {
+                engageChannel = chosen ?: ids.last()
+                if (nm.getNotificationChannel(engageChannel) == null) {
                     val ch = NotificationChannel(engageChannel, L.t("Lock engaged", "লক চালু"), NotificationManager.IMPORTANCE_HIGH)
                     ch.enableVibration(true)
                     try { ch.setBypassDnd(true) } catch (_: Exception) { }
                     nm.createNotificationChannel(ch)
                 }
-                if (engageChannel == "powerlock_engage_bypass" && oldCh != null) {
-                    try { nm.deleteNotificationChannel("powerlock_engage") } catch (_: Exception) { }
+                for (id in ids) {
+                    if (id != engageChannel) {
+                        try { nm.deleteNotificationChannel(id) } catch (_: Exception) { }
+                    }
                 }
             }
             val nb = Notification.Builder(ctx, engageChannel)
@@ -1829,10 +1862,18 @@ fun MainActivity.siteBlockCard(): View {
     // Build 173: rechecked at tap time, not captured when the card was
     // built - a lock starting while Settings sits open must freeze too
     fun protectingNow() = Store.isActive(this) || Store.isLocProtecting(this)
+    // Armed ratchet: while armed (active, not yet protecting) a toggle
+    // strengthened after session start may be reverted to its snapshot
+    // value, but never weakened below it. While protecting: no OFF.
+    fun siteOffAllowed(pref: String): Boolean {
+        if (Store.isSessionProtecting(this) || Store.isLocProtecting(this)) return false
+        if (!Store.isActive(this)) return true
+        return Store.armedSnapshotBool(this, pref) == false
+    }
     val on = Extra.siteOn(this)
     lateinit var sw: PremiumSwitch
     sw = toggle(on) { v ->
-        if (!v && protectingNow()) {
+        if (!v && !siteOffAllowed("site_on")) {
             sw.setCheckedImmediate(true)
             toast(L.t("Cannot turn off while a lock is running", "লক চলাকালীন বন্ধ করা যাবে না"))
         } else if (v) {
@@ -1885,7 +1926,7 @@ fun MainActivity.siteBlockCard(): View {
     val urlOn = Extra.siteUrlOn(this)
     lateinit var urlSw: PremiumSwitch
     urlSw = toggle(urlOn) { v ->
-        if (!v && protectingNow()) {
+        if (!v && !siteOffAllowed("site_url_on")) {
             urlSw.setCheckedImmediate(true)
             toast(L.t("Cannot turn off while a lock is running", "লক চলাকালীন বন্ধ করা যাবে না"))
             return@toggle
@@ -1917,7 +1958,7 @@ fun MainActivity.siteBlockCard(): View {
     val kwOn = Extra.siteKwOn(this)
     lateinit var kwSw: PremiumSwitch
     kwSw = toggle(kwOn) { v ->
-        if (!v && protectingNow()) {
+        if (!v && !siteOffAllowed("site_kw_on")) {
             kwSw.setCheckedImmediate(true)
             toast(L.t("Cannot turn off while a lock is running", "লক চলাকালীন বন্ধ করা যাবে না"))
             return@toggle
@@ -2542,7 +2583,9 @@ fun MainActivity.uninstallProtectCard(): View {
                 // Build 169: while protecting, apps can be added to this
                 // list but never removed from it. Build 178: an armed
                 // session (isActive) freezes removal too.
-                if (Store.isActive(this) || Store.isLocProtecting(this)) {
+                val armedOnly = Store.isActive(this) && !Store.isSessionProtecting(this)
+                if (Store.isSessionProtecting(this) || Store.isLocProtecting(this) ||
+                    (armedOnly && pkg in Store.armedSnapshotUninstall(this))) {
                     toast(L.t("Cannot remove while a lock is running", "লক চলাকালীন সরানো যাবে না"))
                     return@setOnClickListener
                 }
@@ -2561,8 +2604,15 @@ fun MainActivity.uninstallProtectCard(): View {
             // Build 169: picker is add-only while protecting - anything
             // unticked there stays protected until the lock ends.
             // Build 178: armed (isActive) counts too.
-            if (Store.isActive(this) || Store.isLocProtecting(this)) {
+            if (Store.isSessionProtecting(this) || Store.isLocProtecting(this)) {
                 val merged = Extra.uninstallProtectApps(this) + newSet
+                if (merged.size != newSet.size) {
+                    toast(L.t("While a lock runs, apps can only be added here", "লক চলাকালীন এখানে শুধু যোগ করা যাবে"))
+                }
+                Extra.setUninstallProtectApps(this, merged)
+            } else if (Store.isActive(this)) {
+                // armed: may drop apps added after start, never snapshot ones
+                val merged = newSet + Store.armedSnapshotUninstall(this)
                 if (merged.size != newSet.size) {
                     toast(L.t("While a lock runs, apps can only be added here", "লক চলাকালীন এখানে শুধু যোগ করা যাবে"))
                 }
@@ -3821,9 +3871,15 @@ fun MainActivity.limitChoiceDialog(pkg: String, label: String, current: Int, don
             // Build 178: an armed session (isActive) freezes it too.
             val curNow = Extra.dailyLimit(this, pkg)
             val chosen = if (which < options.size) options[which] else 0
-            if ((Store.isActive(this) || Store.isLocProtecting(this)) &&
-                curNow > 0 && (chosen == 0 || chosen > curNow)
-            ) {
+            // Armed ratchet: revert up to snapshot limit allowed
+            // (snapshot 0/absent = no limit at start, removal allowed);
+            // while protecting, never raise/remove.
+            val snap = Store.armedSnapshotLimit(this, pkg)
+            val armedOnly = Store.isActive(this) && !Store.isSessionProtecting(this)
+            val weakening = curNow > 0 && (chosen == 0 || chosen > curNow)
+            val beyondSnap = if (snap == null) true else (chosen == 0 && snap > 0) || (snap > 0 && chosen > snap)
+            if (weakening && (Store.isSessionProtecting(this) || Store.isLocProtecting(this) ||
+                (armedOnly && beyondSnap))) {
                 toast(L.t("Cannot raise or remove the limit while a lock is running", "লক চলাকালীন লিমিট বাড়ানো বা তোলা যাবে না"))
                 return@setItems
             }
