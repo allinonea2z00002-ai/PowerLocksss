@@ -98,7 +98,7 @@ object Extra {
 
     /** Build number, bumped on every push — shown in Settings so the user can
      * confirm which build is installed. A String because L.num takes a String. */
-    const val BUILD_ID = "182"
+    const val BUILD_ID = "183"
 
     // ---------- extend time (never reduce) ----------
 
@@ -995,7 +995,24 @@ object Extra {
         return res[0] <= 1f
     }
 
-    fun savePlaces(ctx: Context, list: List<Place>) {
+    /**
+     * Saves places. While a session is active (armed or protecting)
+     * or location protection runs, existing places are frozen:
+     * deleting, disabling or editing one (radius/mode/coords/name)
+     * would weaken a FUTURE location lock from inside a running one,
+     * so the whole save is refused (false). Adding a place and
+     * enabling a disabled one (strengthening) stay allowed.
+     */
+    fun savePlaces(ctx: Context, list: List<Place>): Boolean {
+        if (Store.isActive(ctx) || Store.isLocProtecting(ctx)) {
+            for (o in places(ctx)) {
+                val n = list.firstOrNull { it.id == o.id } ?: return false // deleted
+                val samePlace = n.name == o.name && n.lat == o.lat && n.lng == o.lng &&
+                    n.radius == o.radius && n.min == o.min && n.mode == o.mode
+                if (!samePlace) return false // edited
+                if (o.enabled && !n.enabled) return false // disabled
+            }
+        }
         // Build 170: if the saved unlock destination was one of the
         // places and that place is being deleted, clear the destination
         // too - otherwise the next lock silently uses a deleted place.
@@ -1029,6 +1046,7 @@ object Extra {
             arr.put(o)
         }
         Store.settings(ctx).edit().putString("places", arr.toString()).apply()
+        return true
     }
 
     /** Build 146: true when a fix came from a mock (fake-GPS) provider. A mock
@@ -4187,9 +4205,12 @@ fun MainActivity.locationCard(onPlaceChanged: () -> Unit = { go(3) }): View {
         lateinit var placeSw: PremiumSwitch
         placeSw = toggle(pl.enabled) { v ->
             ifPlaceNotLocking(pl) {
-                Extra.savePlaces(this, Extra.places(this).map {
-                    if (it.id == pl.id) it.copy(enabled = v) else it
-                })
+                if (!Extra.savePlaces(this, Extra.places(this).map {
+                        if (it.id == pl.id) it.copy(enabled = v) else it
+                    })
+                ) {
+                    toast(L.t("Cannot weaken places while a lock is running", "লক চলাকালীন জায়গা দুর্বল করা যাবে না"))
+                }
                 PlaceWatcher.sync(this)
                 onPlaceChanged()
             }
@@ -4355,7 +4376,9 @@ private fun MainActivity.deletePlaceDialog(pl: Place, done: () -> Unit) {
         .setTitle(L.t("Delete this place?", "এই জায়গা মুছবেন?"))
         .setMessage(pl.name)
         .setPositiveButton(L.t("Delete", "মুছুন")) { _, _ ->
-            Extra.savePlaces(this, Extra.places(this).filter { it.id != pl.id })
+            if (!Extra.savePlaces(this, Extra.places(this).filter { it.id != pl.id })) {
+                toast(L.t("Cannot delete places while a lock is running", "লক চলাকালীন জায়গা মোছা যাবে না"))
+            }
             PlaceWatcher.sync(this)
             PlaceWatcher.checkNow(this)
             done()
@@ -5220,7 +5243,9 @@ fun MainActivity.routineCard(): View {
     )
     toggleRow.addView(tcol, lp(0, WRAP, weight = 1f))
     toggleRow.addView(toggle(on) { checked ->
-        Routine.setOn(this, checked)
+        if (!Routine.setOn(this, checked)) {
+            toast(L.t("Cannot turn the routine off while a lock is running", "লক চলাকালীন রুটিন বন্ধ করা যাবে না"))
+        }
         go(0)
     })
     c.addView(toggleRow)
@@ -5279,7 +5304,9 @@ fun MainActivity.routineCard(): View {
         del.setPadding(dp(8), dp(8), dp(4), dp(8))
         del.pressFeedback()
         del.setOnClickListener {
-            Routine.delete(this, t.id)
+            if (!Routine.delete(this, t.id)) {
+                toast(L.t("Cannot delete tasks while a lock is running", "লক চলাকালীন কাজ মোছা যাবে না"))
+            }
             go(0)
         }
         r.addView(del)
@@ -5336,6 +5363,8 @@ private fun MainActivity.editTaskDialog(t: RoutineTask) {
         if (Routine.update(this, t.id, et.text.toString())) {
             dialog.dismiss()
             go(0)
+        } else if (Routine.frozen(this)) {
+            toast(L.t("Cannot edit tasks while a lock is running", "লক চলাকালীন কাজ বদলানো যাবে না"))
         } else {
             toast(L.t("Write something first", "আগে কিছু লিখুন"))
         }

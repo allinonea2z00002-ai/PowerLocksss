@@ -80,6 +80,26 @@ class SiteBlockService : VpnService() {
         /** Extra on [ACTION_SITE_BLOCKED]: the blocked domain. */
         const val EXTRA_BLOCKED_DOMAIN = "blocked_domain"
 
+        /** DNS-over-HTTPS provider hostnames blocked with NXDOMAIN. */
+        private val DOH_DOMAINS = setOf(
+            "dns.google", "dns.google.com",
+            "cloudflare-dns.com", "mozilla.cloudflare-dns.com",
+            "security.cloudflare-dns.com", "family.cloudflare-dns.com",
+            "chrome.cloudflare-dns.com", "one.one.one.one",
+            "dns.quad9.net", "dns9.quad9.net", "dns10.quad9.net",
+            "dns11.quad9.net", "dns12.quad9.net",
+            "doh.opendns.com", "dns.opendns.com",
+            "dns.nextdns.io", "doh.cleanbrowsing.org",
+            "dns.adguard.com", "dns.adguard-dns.com",
+            "family.adguard-dns.com", "unfiltered.adguard-dns.com",
+            "doh.dns.sb", "dns.dns.sb", "doh.pub", "dns.alidns.com",
+            "doh.360.cn", "dns.360.cn", "doh.applied-privacy.net",
+            "dns.switch.ch", "doh.dnscrypt.info", "dns.dnscrypt.info",
+            "doh.ffmuc.net", "dns.ffmuc.net", "doh.libredns.gr",
+            "dns.libredns.gr", "doh.tiar.app", "dns.tiar.app",
+            "use-application-dns.net"
+        )
+
         /** Built-in adult-domain blocklist asset (one domain per line). */
         private const val BLOCKLIST_ASSET = "adult_blocklist.txt"
 
@@ -129,13 +149,33 @@ class SiteBlockService : VpnService() {
 
         /** Starts the one-time background load of the built-in blocklist. */
         private fun ensureBlocklistLoaded(ctx: Context) {
+            if (blocklist.isNotEmpty()) return
             if (!blocklistLoadStarted.compareAndSet(false, true)) return
             val appCtx = ctx.applicationContext
             val t = Thread({
                 loadBlocklistSync(appCtx)
+                // a failed load must not poison the process: allow retry
+                if (blocklist.isEmpty()) blocklistLoadStarted.set(false)
             }, "siteblock-list-load")
             t.isDaemon = true
             t.start()
+        }
+
+        /** True once the built-in blocklist is actually in memory. */
+        fun blocklistReady(): Boolean = blocklist.isNotEmpty()
+
+        /** Blocking load with retries; true when the list is ready.
+         * Callers must be off the main thread. */
+        fun loadBlocklistBlocking(ctx: Context): Boolean {
+            var attempt = 0
+            while (blocklist.isEmpty() && attempt < 3) {
+                loadBlocklistSync(ctx.applicationContext)
+                if (blocklist.isEmpty()) {
+                    attempt++
+                    try { Thread.sleep(200) } catch (_: Exception) { }
+                }
+            }
+            return blocklist.isNotEmpty()
         }
 
         /**
@@ -242,6 +282,7 @@ class SiteBlockService : VpnService() {
                 if (want && !reload && failCount >= 3 &&
                     System.currentTimeMillis() - lastFailAt < 300_000L) return
                 if (want) {
+                    preloadBlocklist(ctx) // warm the list before the tunnel answers
                     // only start when not already running: re-starting a
                     // healthy tunnel every heartbeat could kill it
                     if (!isRunning || reload) ctx.startForegroundService(Intent(ctx, SiteBlockService::class.java))
@@ -295,8 +336,11 @@ class SiteBlockService : VpnService() {
             blocked = Extra.siteDomains(this)
             keywords = Extra.siteKeywords(this)
             kwOn = Extra.siteKwOn(this)
-            ensureBlocklistLoaded(this) // background thread; the VPN never waits for it
-            KeywordBlock.preload(this) // built-in keywords load the same way
+            // Lists load in runLoop BEFORE the first packet is answered:
+            // answering with an empty blocklist let blocked sites resolve
+            // (and get cached by the browser) in the first moments.
+            ensureBlocklistLoaded(this)
+            KeywordBlock.preload(this)
             if (running.get()) return START_STICKY // already up: the list is refreshed, nothing else to do
             if (!Extra.siteOn(this) || !Store.isSessionProtecting(this)) {
                 running.set(false); isRunning = false
@@ -413,6 +457,18 @@ class SiteBlockService : VpnService() {
         } catch (e: Exception) {
             Log.e(TAG, "site block timeout failed", e)
         }
+        // Fail closed: never answer a query before the blocklist (and,
+        // when on, the built-in keywords) are in memory. Queries queue
+        // in the tunnel meanwhile and clients retry; a permanently
+        // unreadable asset stalls DNS during the lock instead of
+        // silently allowing blocked sites. Retries until loaded or
+        // the service stops.
+        while (running.get() &&
+            (!loadBlocklistBlocking(this) || (kwOn && !KeywordBlock.loadBlocking(this)))
+        ) {
+            Log.e(TAG, "site block lists not ready - holding DNS answers")
+            try { Thread.sleep(1000) } catch (_: Exception) { }
+        }
         while (running.get()) {
             val len = try {
                 input.read(buf)
@@ -466,9 +522,19 @@ class SiteBlockService : VpnService() {
         if (dnsLen < 12) return null
         val dnsOff = udpOff + 8
         val q = parseQuestion(pkt, dnsOff, dnsLen) ?: run {
-            // unparsable question (e.g. compressed QNAME): forward untouched
+            // Unparsable question: forward untouched ONLY once the lists
+            // are ready - before that it could be a blocked name we
+            // cannot read, so drop it (client retries).
+            if (!blocklistReady()) return null
             val ans = forwardUpstream(pkt, dnsOff, dnsLen, sock) ?: return null
             return wrapResponse(pkt, ihl, srcPort, dstPort, ans)
+        }
+        if (!blocklistReady() || (kwOn && !KeywordBlock.ready())) {
+            // Defence in depth (runLoop already gates; also covers the
+            // keyword block being strengthened on mid-lock): SERVFAIL,
+            // never an allowed answer, until the lists are loaded.
+            val fail = buildResponse(pkt, dnsOff, q, rcode = 2, answers = emptyList())
+            return wrapResponse(pkt, ihl, srcPort, dstPort, fail)
         }
         val list = blocked
         val answer: ByteArray? = when {
@@ -521,11 +587,29 @@ class SiteBlockService : VpnService() {
 
     /** Exact match or any subdomain of a blocked domain — user list or built-in blocklist — or any keyword in the domain when the keyword block is on. */
     private fun isBlocked(domain: String, list: List<String>): Boolean {
+        // DNS-over-HTTPS endpoints: NXDOMAIN so Secure DNS cannot
+        // bootstrap and the browser falls back to system DNS (this
+        // tunnel). Without this, Chrome's DoH queries travel inside
+        // HTTPS, never enter the tunnel, and the site block is bypassed.
+        if (isDohDomain(domain)) return true
         for (d in list) {
             if (domain == d || domain.endsWith(".$d")) return true
         }
         if (kwOn && KeywordBlock.matches(this, domain, keywords)) return true
         return isInBlocklist(domain)
+    }
+
+    /** Known DoH provider hostnames (+ the Firefox canary, whose
+     * NXDOMAIN disables DoH auto-enable). Suffix match, so provider
+     * subdomains are covered too. IP-literal DoH (hardcoded provider
+     * IPs) cannot be stopped by DNS alone; routing those IPs into the
+     * tunnel was rejected - it would also capture legitimate traffic
+     * to the same anycast addresses and the upstream resolver itself. */
+    private fun isDohDomain(domain: String): Boolean {
+        for (d in DOH_DOMAINS) {
+            if (domain == d || domain.endsWith(".$d")) return true
+        }
+        return false
     }
 
     /** Suffix match against the built-in blocklist (see [suffixMatch]). */
@@ -906,6 +990,9 @@ object KeywordBlock {
     /** Starts the one-time background load of the built-in keyword asset. */
     fun preload(ctx: Context) = ensureAssetLoaded(ctx)
 
+    /** True once the built-in keywords are in the live matcher. */
+    fun ready(): Boolean = assetKeywords != null && matcherHasAsset && matcher != null
+
     /**
      * Cleans one raw line from the built-in keyword asset: trimmed,
      * lowercased, with the formatting artifacts the source lists
@@ -929,30 +1016,58 @@ object KeywordBlock {
     }
 
     private fun ensureAssetLoaded(ctx: Context) {
+        if (assetKeywords != null) return
         if (!assetLoadStarted.compareAndSet(false, true)) return
         val appCtx = ctx.applicationContext
         val t = Thread({
-            try {
-                val seen = LinkedHashSet<String>()
-                appCtx.assets.open(KEYWORD_ASSET).bufferedReader().useLines { lines ->
-                    for (raw in lines) {
-                        val w = cleanKeyword(raw)
-                        if (w.isNotEmpty()) seen.add(w)
-                    }
-                }
-                val list = seen.toList()
-                assetKeywords = list
-                Log.i(TAG, "keyword blocklist loaded: ${list.size} keywords")
-                // build the matcher now, so the first check after a lock
-                // start is already covered by the full list
-                val custom = Extra.siteKeywords(appCtx)
-                triggerRebuild(custom, custom.hashCode())
-            } catch (e: Exception) {
-                Log.e(TAG, "keyword blocklist load failed", e)
-            }
+            loadAssetSync(appCtx)
+            if (assetKeywords == null) assetLoadStarted.set(false) // allow retry
         }, "keyword-list-load")
         t.isDaemon = true
         t.start()
+    }
+
+    /** Loads the asset + builds the matcher on the calling thread.
+     * True when ready. Off-main-thread callers only. */
+    @Synchronized
+    fun loadBlocking(ctx: Context): Boolean {
+        if (assetKeywords == null) loadAssetSync(ctx.applicationContext)
+        val asset = assetKeywords ?: return false
+        val custom = Extra.siteKeywords(ctx)
+        val fp = custom.hashCode()
+        if (matcher == null || matcherFingerprint != fp || !matcherHasAsset) {
+            try {
+                val patterns = HashSet<String>()
+                patterns.addAll(asset)
+                patterns.addAll(custom)
+                matcher = Matcher(patterns)
+                matcherHasAsset = true
+                matcherFingerprint = fp
+            } catch (e: Exception) {
+                Log.e(TAG, "keyword matcher build failed", e)
+                return false
+            }
+        }
+        return true
+    }
+
+    private fun loadAssetSync(appCtx: Context) {
+        try {
+            val seen = LinkedHashSet<String>()
+            appCtx.assets.open(KEYWORD_ASSET).bufferedReader().useLines { lines ->
+                for (raw in lines) {
+                    val w = cleanKeyword(raw)
+                    if (w.isNotEmpty()) seen.add(w)
+                }
+            }
+            val list = seen.toList()
+            assetKeywords = list
+            Log.i(TAG, "keyword blocklist loaded: " + list.size + " keywords")
+            val custom = Extra.siteKeywords(appCtx)
+            triggerRebuild(custom, custom.hashCode())
+        } catch (e: Exception) {
+            Log.e(TAG, "keyword blocklist load failed", e)
+        }
     }
 
     /**

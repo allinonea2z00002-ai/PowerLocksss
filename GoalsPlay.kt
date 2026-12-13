@@ -69,7 +69,15 @@ object Routine {
 
     fun isOn(ctx: Context): Boolean = Store.settings(ctx).getBoolean(KEY_ON, false)
 
-    fun setOn(ctx: Context, on: Boolean) {
+    /** False when refused by the future-lock freeze (turning OFF, or
+     * deleting/editing a task, while a session is active/armed or
+     * location protection runs - that would weaken the consequence
+     * lock from inside a running lock). Turning ON / adding tasks
+     * (strengthening) stays allowed. */
+    fun frozen(ctx: Context): Boolean = Store.isActive(ctx) || Store.isLocProtecting(ctx)
+
+    fun setOn(ctx: Context, on: Boolean): Boolean {
+        if (!on && frozen(ctx)) return false
         Store.settings(ctx).edit().putBoolean(KEY_ON, on).apply()
         // Turning off settles yesterday only: today stays open, so
         // off->on the same day does not forgive today's tasks.
@@ -87,6 +95,7 @@ object Routine {
         // Enabling starts the record today, so the first day is covered
         // from the moment the user opts in.
         if (on) snapshotToday(ctx)
+        return true
     }
 
     // ----- tasks -----
@@ -137,8 +146,9 @@ object Routine {
         return true
     }
 
-    /** Returns false when the text is blank or the task is gone. */
+    /** Returns false when blank, gone, or frozen (edit during a lock). */
     fun update(ctx: Context, id: Long, text: String): Boolean {
+        if (frozen(ctx)) return false
         val t = text.trim()
         if (t.isEmpty()) return false
         val cur = list(ctx)
@@ -147,8 +157,11 @@ object Routine {
         return true
     }
 
-    fun delete(ctx: Context, id: Long) {
+    /** False when frozen (delete during a lock). */
+    fun delete(ctx: Context, id: Long): Boolean {
+        if (frozen(ctx)) return false
         saveTasks(ctx, list(ctx).filter { it.id != id })
+        return true
     }
 
     // ----- per-day maps (day key -> task ids), pruned to 90 days -----

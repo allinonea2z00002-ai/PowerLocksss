@@ -1327,7 +1327,9 @@ class ScheduleScreen(private val a: MainActivity) {
         )
         bottom.addView(a.toggle(s.enabled) { on ->
             val all = Store.schedules(a).map { if (it.id == s.id) it.copy(enabled = on) else it }
-            Store.saveSchedules(a, all)
+            if (!Store.saveSchedules(a, all)) {
+                a.toast(L.t("Cannot weaken schedules while a lock is running", "লক চলাকালীন সময়সূচি দুর্বল করা যাবে না"))
+            }
             Scheduler.onAlarm(a)
             list.post { refresh() }
         })
@@ -1337,7 +1339,9 @@ class ScheduleScreen(private val a: MainActivity) {
             a.dlg()
                 .setTitle(L.t("Delete schedule?", "সময়সূচি মুছবেন?"))
                 .setPositiveButton(L.t("Delete", "মুছুন")) { _, _ ->
-                    Store.saveSchedules(a, Store.schedules(a).filter { it.id != s.id })
+                    if (!Store.saveSchedules(a, Store.schedules(a).filter { it.id != s.id })) {
+                        a.toast(L.t("Cannot delete schedules while a lock is running", "লক চলাকালীন সময়সূচি মোছা যাবে না"))
+                    }
                     Scheduler.onAlarm(a)
                     refresh()
                 }
@@ -1424,10 +1428,13 @@ class ScheduleScreen(private val a: MainActivity) {
                 } else {
                     all.map { if (it.id == existing.id) Schedule(it.id, days, sMin, eMin, it.enabled) else it }
                 }
-                Store.saveSchedules(a, updated)
-                Scheduler.onAlarm(a)
-                d.dismiss()
-                refresh()
+                if (!Store.saveSchedules(a, updated)) {
+                    a.toast(L.t("Cannot edit schedules while a lock is running", "লক চলাকালীন সময়সূচি বদলানো যাবে না"))
+                } else {
+                    Scheduler.onAlarm(a)
+                    d.dismiss()
+                    refresh()
+                }
             }
         }
     }
@@ -2920,12 +2927,22 @@ class SettingsScreen(private val a: MainActivity) {
         )
         // silence notifications during a lock (DND) — if the permission was
         // revoked, the toggle turns itself off with a toast, never a crash
-        if (Dnd.isOn(a) && !Dnd.isGranted(a)) {
+        if (Dnd.isOn(a) && !Dnd.isGranted(a) && !Store.isActive(a) && !Store.isLocProtecting(a)) {
+            // not while a lock runs: auto-off would weaken it (and the
+            // armed engage); keep the setting, apply() no-ops until the
+            // permission returns
             Store.settings(a).edit().putBoolean("dnd_on", false).apply()
             a.toast(L.t("Do Not Disturb permission was revoked — silencing turned off", "Do Not Disturb পারমিশন তুলে নেওয়া হয়েছে — নোটিফিকেশন বন্ধের অপশন বন্ধ করা হলো"))
         }
         lateinit var dndSw: PremiumSwitch
         dndSw = a.toggle(Dnd.isOn(a)) { v ->
+            if (!v && (Store.isActive(a) || Store.isLocProtecting(a))) {
+                // freeze: turning silencing off inside a running/armed
+                // lock weakens this and the next engage
+                dndSw.setCheckedImmediate(true)
+                a.toast(L.t("Cannot turn off while a lock is running", "লক চলাকালীন বন্ধ করা যাবে না"))
+                return@toggle
+            }
             if (v && !Dnd.isGranted(a)) {
                 dndSw.setCheckedImmediate(false)
                 a.toast(L.t("Allow Do Not Disturb access first, then turn this on again", "আগে Do Not Disturb অনুমতি দিন, তারপর আবার চালু করুন"))

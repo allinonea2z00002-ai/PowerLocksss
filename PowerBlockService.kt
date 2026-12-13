@@ -9,6 +9,7 @@ import android.widget.TextView
 import android.accessibilityservice.AccessibilityService
 import android.content.Intent
 import android.content.pm.PackageManager // build 117: resolveDialerPkg needs it
+import android.content.pm.PackageInstaller
 import android.content.pm.ApplicationInfo // build 119: isSystemComponent needs it
 import android.net.Uri
 import android.content.SharedPreferences
@@ -734,8 +735,19 @@ class PowerBlockService : AccessibilityService() {
             ) {
                 hideBlockOverlay()
             }
+            // Guard FIRST, outside the else-if routing: Settings (or the
+            // installer / security centre) can also sit in the search,
+            // reels, full-block, focus or limit lists, and those branches
+            // used to consume the event so the Accessibility-page guard
+            // never ran - the master kill-switch stayed reachable.
+            // Non-exclusive: if the guard does not fire (normal Settings
+            // page), the routing below still applies its own block.
+            if (protecting() && isGuarded(pkg)) {
+                onAccessibilityGuard(e)
+                if (guardOn) onGuarded(e)
+            }
             if (pkg.contains("systemui")) {
-                // the power menu: even when the flag is not set yet, the location lock may apply
+                // the power menu: even when the flag has not caught up yet, the location lock may apply
                 onSystemUi(e)
             } else if (limitReached(pkg)) {
                 onLimitBlockedApp(e)
@@ -753,15 +765,9 @@ class PowerBlockService : AccessibilityService() {
                 if (abMsg.contains(pkg)) onMsgSearchApp(e)
             } else if (focusOn && focusApps.contains(pkg)) {
                 onFocusApp(e)
-            } else if (isGuarded(pkg)) {
-                // Build 151: the Accessibility service page is the master
-                // kill-switch — while any lock is running, kick Home off it
-                // at once, even if the app-settings guard was OFF at lock
-                // start. No lock running: the page opens normally and the
-                // toggle works.
-                if (protecting()) onAccessibilityGuard(e)
-                if (guardOn) onGuarded(e)
             }
+            // isGuarded branch removed: the guard now runs before this
+            // routing (see above) so no list membership can bypass it.
         } catch (ex: Exception) {
             Log.e(TAG, "onAccessibilityEvent failed", ex)
         }
@@ -1535,24 +1541,85 @@ class PowerBlockService : AccessibilityService() {
         if (pageText.contains("uninstall") || pageText.contains("আনইনস্টল")) return
         // The installer shows Install for a new app and Update for an app
         // that is already on the phone. PowerLock itself is blocked either
-        // way — updating it mid-lock would remove the lock.
-        val isPowerLock = pageText.contains("powerlock")
+        // way — updating it mid-lock would remove the lock. The label is
+        // NOT trusted: a renamed PowerLock update ("Calculator") has no
+        // "powerlock" text. Identify the target by PACKAGE instead: the
+        // install session the installer staged (appPackageName, visible
+        // for our own package via the manifest <queries> entry), or the
+        // package name shown in the installer details.
         val isUpdate = pageText.contains("update") || pageText.contains("আপডেট")
         val isInstall = pageText.contains("install") || pageText.contains("ইনস্টল")
         if (!isInstall && !isUpdate) return
+        val targetPkg = installerTargetPackage(pkg, pageText)
+        val isPowerLock = pageText.contains("powerlock") ||
+            pageText.contains(normaliseName(packageName)) ||
+            targetPkg == packageName
         if (isPowerLock) {
             blockInstall(pkg, "PowerLock")
             return
         }
-        // Updates to other apps are allowed — the user's GitHub APKs are
-        // updates to apps already on the phone.
-        if (isUpdate) return
+        // Updates to other apps are allowed only when positively
+        // identified as another package (or allowlisted): an update we
+        // cannot identify could be a renamed PowerLock, so fail closed.
+        if (isUpdate) {
+            if (targetPkg != null && targetPkg != packageName) return
+            if (isInstallAllowed(pageText)) return
+            blockInstall(pkg, "Update")
+            return
+        }
         // A new install: allowed only if the package is on the install
         // allowlist. The installer shows the app name, not the package —
         // so match an allowlisted package by its label (when installed) or
         // by the package name itself (when the installer shows it).
         if (isInstallAllowed(pageText)) return
         blockInstall(pkg, "New app")
+    }
+
+    /**
+     * Package being installed/updated, from the install sessions the
+     * system installer staged (SessionInfo.appPackageName - the real
+     * package, whatever label the APK carries). Returns our own package
+     * if any matching session targets it (that wins over every other
+     * signal), else the single identified package, else null when the
+     * target cannot be positively identified. Sessions from other
+     * installers are ignored; when several match, the one whose label
+     * is on screen wins.
+     */
+    private fun installerTargetPackage(installerPkg: String, pageText: String): String? {
+        return try {
+            val pi = packageManager.packageInstaller
+            val sessions = ArrayList<PackageInstaller.SessionInfo>()
+            try { sessions.addAll(pi.allSessions) } catch (_: Exception) { }
+            if (Build.VERSION.SDK_INT >= 29) {
+                try { sessions.addAll(pi.stagedSessions) } catch (_: Exception) { }
+            }
+            val byId = sessions.distinctBy { it.sessionId }
+            val mine = byId.filter {
+                val p = it.appPackageName
+                !p.isNullOrEmpty() &&
+                    (it.installerPackageName == installerPkg ||
+                        (it.installerPackageName?.contains("packageinstaller") == true))
+            }
+            val labelled = mine.filter {
+                val l = it.appLabel?.toString()
+                !l.isNullOrEmpty() && pageText.contains(normaliseName(l))
+            }
+            // Label-on-screen first: a stale abandoned session for our
+            // own package must not block another app's update, but a
+            // renamed PowerLock's label matches its own session.
+            if (labelled.any { it.appPackageName == packageName }) return packageName
+            val pick = when {
+                labelled.size == 1 -> labelled[0]
+                labelled.isNotEmpty() -> return null // ambiguous: fail closed
+                mine.any { it.appPackageName == packageName } -> return packageName
+                mine.size == 1 -> mine[0]
+                else -> return null
+            }
+            pick.appPackageName
+        } catch (e: Exception) {
+            Log.e(TAG, "installer session check failed", e)
+            null
+        }
     }
 
     private fun isInstallAllowed(pageText: String): Boolean {

@@ -21,6 +21,10 @@
          detection is discovered at runtime, so any installed browser is
          covered, not just a fixed list. -->
     <queries>
+        <!-- Install guard: lets PackageInstaller session details for our
+             own package be read, so a renamed PowerLock update is still
+             recognised by package name during a lock. -->
+        <package android:name="com.powerlock.app" />
         <intent>
             <action android:name="android.intent.action.MAIN" />
             <category android:name="android.intent.category.LAUNCHER" />

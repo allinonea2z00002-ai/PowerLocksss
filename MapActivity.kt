@@ -615,9 +615,16 @@ class MapActivity : Activity() {
     private fun saveMerged(edit: (MutableList<Place>) -> Boolean): Boolean {
         val fresh = ArrayList(Extra.places(this))
         val applied = edit(fresh)
-        places = fresh
-        if (applied) Extra.savePlaces(this, places)
-        return applied
+        if (!applied) {
+            places = fresh
+            return false
+        }
+        // savePlaces refuses weakening edits/deletes during a lock:
+        // propagate that instead of pretending the edit saved, and
+        // reload the real list so the map does not diverge.
+        val saved = Extra.savePlaces(this, fresh)
+        places = if (saved) fresh else ArrayList(Extra.places(this))
+        return saved
     }
 
     private fun saveSelected() {
@@ -632,7 +639,9 @@ class MapActivity : Activity() {
         PlaceWatcher.sync(this)
         PlaceWatcher.checkNow(this)
         if (applied) toast(L.t("Saved", "সংরক্ষণ হয়েছে"))
-        else toast(L.t("This place was deleted — nothing saved", "এই জায়গা মুছে গেছে — কিছু সংরক্ষণ হয়নি"))
+        else if (Store.isActive(this) || Store.isLocProtecting(this)) {
+            toast(L.t("Cannot edit places while a lock is running", "লক চলাকালীন জায়গা বদলানো যাবে না"))
+        } else toast(L.t("This place was deleted — nothing saved", "এই জায়গা মুছে গেছে — কিছু সংরক্ষণ হয়নি"))
         updatePanel()
         pushDataJs()
     }
@@ -705,7 +714,9 @@ class MapActivity : Activity() {
                 PlaceWatcher.sync(this)
                 PlaceWatcher.checkNow(this)
                 if (deleted) toast(L.t("Deleted: ", "মুছে গেছে: ") + pl.name)
-                else toast(L.t("This place was already gone — nothing deleted", "এই জায়গা আগেই মুছে গেছে — কিছু মোছা হয়নি"))
+                else if (Store.isActive(this) || Store.isLocProtecting(this)) {
+                    toast(L.t("Cannot delete places while a lock is running", "লক চলাকালীন জায়গা মোছা যাবে না"))
+                } else toast(L.t("This place was already gone — nothing deleted", "এই জায়গা আগেই মুছে গেছে — কিছু মোছা হয়নি"))
                 updatePanel()
                 pushDataJs()
             }

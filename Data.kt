@@ -415,6 +415,7 @@ object NtpTime {
                     Store.lock(ctx).edit()
                         .putLong("ntp_offset", res.first)
                         .putLong("ntp_elapsed", SystemClock.elapsedRealtime())
+                        .putInt("ntp_boot", Store.currentBootCount(ctx))
                         .putLong("ntp_at", System.currentTimeMillis())
                         .putString("ntp_last_host", res.second)
                         .apply()
@@ -524,14 +525,34 @@ object Store {
 
     fun soundVib(ctx: Context): Boolean = settings(ctx).getBoolean("sound", true)
 
+    /** System boot count, -1 when unavailable. Exact reboot detector:
+     * unlike elapsedRealtime it can never "catch up" to a stale anchor. */
+    fun currentBootCount(ctx: Context): Int = try {
+        android.provider.Settings.Global.getInt(
+            ctx.contentResolver, android.provider.Settings.Global.BOOT_COUNT, -1
+        )
+    } catch (e: Exception) {
+        -1
+    }
+
     /** The NTP offset (network time minus wall clock) when it was measured
      * on THIS boot, else null. An offset from a previous boot is untrusted:
-     * the clock may have been changed since. */
+     * the clock may have been changed since. The boot count decides -
+     * elapsed-backwards alone was not enough: after a reboot the elapsed
+     * clock passes the old anchor again within hours, and the stale
+     * offset (measured against the pre-reboot clock) then "corrected" a
+     * clock the user had moved forward, ending the lock early offline.
+     * A legacy offset with no boot count is likewise untrusted until the
+     * next sync stamps one (needsNtpCheck then holds a rebooted session
+     * instead of trusting the wall clock). */
     fun ntpOffset(ctx: Context): Long? {
         if (!settings(ctx).getBoolean("ntp_on", true)) return null
         val p = lock(ctx)
         val atElapsed = p.getLong("ntp_elapsed", 0)
         if (atElapsed <= 0) return null
+        val savedBoot = p.getInt("ntp_boot", -1)
+        val nowBoot = currentBootCount(ctx)
+        if (savedBoot < 0 || nowBoot < 0 || savedBoot != nowBoot) return null
         // elapsed time went backwards since the check = a reboot happened
         if (SystemClock.elapsedRealtime() < atElapsed) return null
         return p.getLong("ntp_offset", 0)
@@ -567,11 +588,7 @@ object Store {
         val p = lock(ctx)
         val savedBoot = p.getInt("boot_count", -1)
         if (savedBoot >= 0) {
-            val nowBoot = try {
-                android.provider.Settings.Global.getInt(ctx.contentResolver, android.provider.Settings.Global.BOOT_COUNT, -1)
-            } catch (e: Exception) {
-                -1
-            }
+            val nowBoot = currentBootCount(ctx)
             if (nowBoot >= 0) return nowBoot != savedBoot
         }
         val startElapsed = p.getLong("startElapsed", 0)
@@ -853,14 +870,7 @@ object Store {
             .putLong("end", now + durationMs)
             .putLong("startElapsed", SystemClock.elapsedRealtime())
             .putLong("endElapsed", SystemClock.elapsedRealtime() + durationMs)
-            .putInt(
-                "boot_count",
-                try {
-                    android.provider.Settings.Global.getInt(ctx.contentResolver, android.provider.Settings.Global.BOOT_COUNT, -1)
-                } catch (e: Exception) {
-                    -1
-                }
-            )
+            .putInt("boot_count", currentBootCount(ctx))
             .putLong("total", durationMs)
             .putString("src", src)
             .putLong("lastDone", 0)
@@ -1440,7 +1450,24 @@ object Store {
         return out
     }
 
-    fun saveSchedules(ctx: Context, list: List<Schedule>) {
+    /**
+     * Saves schedules. While a session is active (armed or protecting)
+     * or location protection runs, existing schedules are frozen:
+     * deleting, disabling or editing one would weaken a FUTURE lock
+     * from inside a running one, so the whole save is refused (false).
+     * Adding a schedule and enabling a disabled one (strengthening)
+     * stay allowed. Callers toast + refresh on false.
+     */
+    fun saveSchedules(ctx: Context, list: List<Schedule>): Boolean {
+        if (isActive(ctx) || isLocProtecting(ctx)) {
+            val old = schedules(ctx)
+            for (o in old) {
+                val n = list.firstOrNull { it.id == o.id } ?: return false // deleted
+                val sameWindow = n.days == o.days && n.startMin == o.startMin && n.endMin == o.endMin
+                if (!sameWindow) return false // edited
+                if (o.enabled && !n.enabled) return false // disabled
+            }
+        }
         val arr = JSONArray()
         for (x in list) {
             val o = JSONObject()
@@ -1452,6 +1479,7 @@ object Store {
             arr.put(o)
         }
         settings(ctx).edit().putString("schedules", arr.toString()).apply()
+        return true
     }
 }
 

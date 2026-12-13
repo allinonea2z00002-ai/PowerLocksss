@@ -123,6 +123,14 @@ class MainActivity : Activity() {
             if (resultCode == RESULT_OK) {
                 SiteBlockService.sync(this)
                 toast(L.t("Site block is ready — it starts with the next lock", "সাইট ব্লক প্রস্তুত — পরের লক থেকে চালু হবে"))
+            } else if ((Store.isActive(this) || Store.isLocProtecting(this)) &&
+                (Extra.siteOn(this) || Store.armedSnapshotBool(this, "site_on") == true)
+            ) {
+                // Freeze: cancelling consent must not switch the site
+                // block off inside a running/armed lock. Keep it ON;
+                // the VPN starts once permission is granted.
+                Extra.setSiteOn(this, true)
+                toast(L.t("Site block stays on while a lock is running — grant VPN permission to activate it", "লক চলাকালীন সাইট ব্লক চালু থাকবে — সক্রিয় করতে VPN অনুমতি দিন"))
             } else {
                 // consent denied: turn the switch back off so the UI stays honest
                 Extra.setSiteOn(this, false)
