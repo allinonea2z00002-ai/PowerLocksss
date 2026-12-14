@@ -1622,7 +1622,7 @@ class StatsScreen(private val a: MainActivity) {
         qSummaries["week"] = L.t("This week: ", "এই সপ্তাহ: ") + fmtDur(thisWeekFocus)
         qSummaries["journey"] = L.num(String.format(Locale.US, "%.1f", journeyKm)) + " / " + L.num(Journey.TOTAL_KM.toString()) + L.t(" km", " কিমি")
         qSummaries["games"] = L.num("3") + L.t(" games", "টি গেম")
-        qSummaries["stories"] = L.num(Stories.ALL.size.toString()) + L.t(" stories", "টি গল্প")
+        qSummaries["stories"] = L.num(STORIES_COUNT.toString()) // build 213: no story text loaded for a count + L.t(" stories", "টি গল্প")
         cardOrder = loadCardOrder()
         gridWrap = LinearLayout(a)
         gridWrap.orientation = LinearLayout.VERTICAL

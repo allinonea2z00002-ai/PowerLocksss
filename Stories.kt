@@ -26,6 +26,11 @@ import android.widget.LinearLayout
  * A story with several parts shows its parts list first; only parts with
  * real text are tappable, the rest are greyed out as coming soon.
  */
+// Build 213 (audit B): the count lives outside the object so the
+// Stats tab can show it without loading ~1.5 MB of story text into
+// memory; the texts load only when the library actually opens.
+const val STORIES_COUNT = 8
+
 object Stories {
 
     /** One part of a story. Only parts with real text are ever listed. */
@@ -5045,6 +5050,22 @@ fun MainActivity.storiesLibraryCard(): View {
         ),
         lp(MATCH, WRAP, t = dp(4))
     )
+    // Build 213 (audit B): resume — last opened story/part on top.
+    val lastIdx = Store.settings(this).getInt("story_last_idx", -1)
+    val lastPart = Store.settings(this).getInt("story_last_part", 0)
+    if (lastIdx in Stories.ALL.indices) {
+        val last = Stories.ALL[lastIdx]
+        val cont = outlineBtn(
+            L.t("Continue: ", "আবার পড়ুন: ") + last.title +
+                if (lastPart > 0) " · " + L.t("Part ", "পার্ট ") + L.num(lastPart.toString()) else "",
+            C.primary
+        )
+        cont.setOnClickListener {
+            val part = last.parts.firstOrNull { it.num == lastPart }
+            if (part != null) openStoryPartDialog(last, part) else openStoryDialog(last)
+        }
+        c.addView(cont, lp(MATCH, dp(48), t = dp(10)))
+    }
     for ((i, item) in Stories.ALL.withIndex()) {
         val r = LinearLayout(this)
         r.gravity = Gravity.CENTER_VERTICAL
@@ -5081,6 +5102,9 @@ fun MainActivity.storiesLibraryCard(): View {
 
 /** Opens one story in its own dialog (fresh view). */
 fun MainActivity.openStoryDialog(item: Stories.Item) {
+    Store.settings(this).edit()
+        .putInt("story_last_idx", Stories.ALL.indexOf(item))
+        .putInt("story_last_part", 0).apply() // build 213: resume point
     val c = card()
     c.addView(section(item.genre))
     val title = tv(item.title, 20f, C.text, 1)
@@ -5132,6 +5156,9 @@ fun MainActivity.openStoryPartsDialog(item: Stories.Item) {
 
 /** Opens one part of a multi-part story (fresh view). */
 fun MainActivity.openStoryPartDialog(item: Stories.Item, part: Stories.Part) {
+    Store.settings(this).edit()
+        .putInt("story_last_idx", Stories.ALL.indexOf(item))
+        .putInt("story_last_part", part.num).apply() // build 213: resume point
     val c = card()
     c.addView(section(item.genre))
     c.addView(tv(item.title, 20f, C.text, 1), lp(MATCH, WRAP, t = dp(4)))

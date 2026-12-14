@@ -146,12 +146,30 @@ class MainActivity : Activity() {
             if (resultCode == RESULT_OK) {
                 val uri = data?.data
                 if (uri != null) {
-                    val copied = PdfBooks.copyFromUri(this, uri)
-                    if (copied != null) {
-                        showPdfFolderDialog(copied)
-                    } else {
-                        toast(L.t("Could not add this PDF", "এই পিডিএফটি যোগ করা যায়নি"))
-                    }
+                    // Build 213 (audit B): copy on a background thread —
+                    // a big PDF used to freeze the UI for seconds.
+                    val loading = dlg()
+                        .setTitle(L.t("Adding book…", "বই যোগ হচ্ছে…"))
+                        .setView(tv(L.t("Please wait…", "একটু অপেক্ষা করুন…"), 14f, C.muted).apply {
+                            setPadding(dp(20), dp(16), dp(20), dp(16))
+                        })
+                        .setCancelable(false)
+                        .show()
+                    Thread {
+                        val copied = PdfBooks.copyFromUri(this, uri)
+                        runOnUiThread {
+                            try { loading.dismiss() } catch (_: Exception) { }
+                            if (isFinishing || isDestroyed) return@runOnUiThread
+                            if (copied != null) {
+                                showPdfFolderDialog(copied)
+                            } else {
+                                toast(
+                                    PdfBooks.lastCopyError
+                                        ?: L.t("Could not add this PDF", "এই পিডিএফটি যোগ করা যায়নি")
+                                )
+                            }
+                        }
+                    }.start()
                 }
             }
         }

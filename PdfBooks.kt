@@ -71,6 +71,9 @@ data class PdfBook(
 data class PendingPdf(val title: String, val fileName: String, val pageCount: Int)
 
 object PdfBooks {
+    // Build 213 (audit B): why the last copy failed, for an honest toast.
+    @Volatile var lastCopyError: String? = null
+    private const val MAX_PDF_BYTES = 200L * 1024 * 1024
     private const val KEY = "pdf_books_v1"
     private const val FOLDERS_KEY = "pdf_folders_v1"
 
@@ -200,7 +203,26 @@ object PdfBooks {
      * maximum over all "/Count N" occurrences is the total page count.
      * Only the first 256 KB are scanned — the page tree sits near the top.
      */
+    /** Build 213 (audit B): drop library entries whose file is gone
+     *  (dead entries used to sit in the list forever). Returns count. */
+    fun pruneMissing(ctx: Context): Int {
+        val list = all(ctx)
+        val alive = list.filter { File(booksDir(ctx), it.fileName).exists() }
+        val removed = list.size - alive.size
+        if (removed > 0) save(ctx, alive)
+        return removed
+    }
+
     fun pageCountOf(file: File): Int {
+        // Build 213: exact count from the renderer first; the /Count
+        // scan below is only a fallback (it could over/under-count).
+        try {
+            ParcelFileDescriptor.open(file, ParcelFileDescriptor.MODE_READ_ONLY).use { pfd ->
+                PdfRenderer(pfd).use { r -> if (r.pageCount > 0) return r.pageCount }
+            }
+        } catch (e: Exception) {
+            Log.e(TAG, "pdf renderer count failed, falling back", e)
+        }
         return try {
             val buf = ByteArray(262_144)
             val n = FileInputStream(file).use { it.read(buf) }
@@ -236,21 +258,59 @@ object PdfBooks {
      */
     fun copyFromUri(ctx: Context, uri: Uri): PendingPdf? {
         var outFile: File? = null
+        lastCopyError = null
         return try {
             var name = "book.pdf"
+            var declaredSize = -1L
             ctx.contentResolver.query(uri, null, null, null, null)?.use { cur ->
                 val idx = cur.getColumnIndex(OpenableColumns.DISPLAY_NAME)
-                if (idx >= 0 && cur.moveToFirst()) {
-                    cur.getString(idx)?.let { if (it.isNotBlank()) name = it }
+                val sizeIdx = cur.getColumnIndex(OpenableColumns.SIZE)
+                if (cur.moveToFirst()) {
+                    if (idx >= 0) cur.getString(idx)?.let { if (it.isNotBlank()) name = it }
+                    if (sizeIdx >= 0 && !cur.isNull(sizeIdx)) declaredSize = cur.getLong(sizeIdx)
                 }
+            }
+            // Build 213 (audit B): size limit with a clear reason.
+            if (declaredSize > MAX_PDF_BYTES) {
+                lastCopyError = L.t(
+                    "This PDF is over 200 MB — too large to add",
+                    "এই PDF ২০০ MB-এর বেশি — যোগ করার জন্য খুব বড়"
+                )
+                return null
             }
             val title = name.removeSuffix(".pdf").removeSuffix(".PDF").ifBlank { "বই" }
             val fileName = UUID.randomUUID().toString() + ".pdf"
             val out = File(booksDir(ctx), fileName)
             outFile = out
             val input = ctx.contentResolver.openInputStream(uri)
-            if (input == null) { out.delete(); return null }
-            input.use { inp -> FileOutputStream(out).use { o -> inp.copyTo(o) } }
+            if (input == null) {
+                out.delete()
+                lastCopyError = L.t("Could not read this file", "এই ফাইলটা পড়া যায়নি")
+                return null
+            }
+            // capped copy: never fill the phone with an endless stream
+            var copied = 0L
+            var tooBig = false
+            input.use { inp ->
+                FileOutputStream(out).use { o ->
+                    val buf = ByteArray(64 * 1024)
+                    while (true) {
+                        val n = inp.read(buf)
+                        if (n < 0) break
+                        copied += n
+                        if (copied > MAX_PDF_BYTES) { tooBig = true; break }
+                        o.write(buf, 0, n)
+                    }
+                }
+            }
+            if (tooBig) {
+                out.delete()
+                lastCopyError = L.t(
+                    "This PDF is over 200 MB — too large to add",
+                    "এই PDF ২০০ MB-এর বেশি — যোগ করার জন্য খুব বড়"
+                )
+                return null
+            }
             // A real PDF starts with "%PDF" — that is the validity check
             // now (the page count is only a display number and may be
             // unknown for some files, so it never rejects a book).
@@ -258,9 +318,34 @@ object PdfBooks {
             val read = FileInputStream(out).use { it.read(head) }
             if (read < 4 || String(head, 0, 4, Charsets.ISO_8859_1) != "%PDF") {
                 out.delete()
+                lastCopyError = L.t("This is not a PDF file", "এটা PDF ফাইল নয়")
                 return null
             }
-            PendingPdf(title, fileName, pageCountOf(out))
+            // Build 213 (audit B): a corrupt or password-locked PDF is
+            // refused now with a reason, instead of becoming a dead
+            // library entry that never opens.
+            val pages = try {
+                ParcelFileDescriptor.open(out, ParcelFileDescriptor.MODE_READ_ONLY).use { pfd ->
+                    PdfRenderer(pfd).use { r -> r.pageCount }
+                }
+            } catch (e: Exception) {
+                Log.e(TAG, "pdf validation failed", e)
+                out.delete()
+                lastCopyError = L.t(
+                    "This PDF cannot be opened — it may be damaged or password-locked",
+                    "এই PDF খোলা যাচ্ছে না — নষ্ট বা পাসওয়ার্ড-দেওয়া হতে পারে"
+                )
+                return null
+            }
+            if (pages <= 0) {
+                out.delete()
+                lastCopyError = L.t(
+                    "This PDF cannot be opened — it may be damaged or password-locked",
+                    "এই PDF খোলা যাচ্ছে না — নষ্ট বা পাসওয়ার্ড-দেওয়া হতে পারে"
+                )
+                return null
+            }
+            PendingPdf(title, fileName, pages)
         } catch (e: Exception) {
             Log.e(TAG, "pdf copy failed", e)
             try { outFile?.delete() } catch (_: Exception) { }
@@ -299,6 +384,16 @@ fun MainActivity.buildPdfLibraryScreen(): View {
     sv.addView(col, lp(MATCH, WRAP))
     fun rebuild() {
         col.removeAllViews()
+        // Build 213 (audit B): dead entries (file gone) are pruned.
+        val pruned = PdfBooks.pruneMissing(this)
+        if (pruned > 0) {
+            toast(
+                L.t(
+                    "$pruned missing book(s) removed from the list",
+                    "খুঁজে না পাওয়া " + L.num(pruned.toString()) + "টি বই তালিকা থেকে সরানো হয়েছে"
+                )
+            )
+        }
         val books = PdfBooks.all(this)
         val folder = openFolder
         if (folder == null) {
