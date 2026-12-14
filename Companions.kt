@@ -204,7 +204,7 @@ object Pet {
     fun mood(ctx: Context): String {
         val fs = Store.focusStats(ctx)
         if (fs.completed == 0) return "sleepy"
-        val todayMin = Store.focusDayMap(ctx)[Store.dayKey(0)] ?: 0
+        val todayMin = Store.focusDayMap(ctx)[Store.dayKey(ctx, 0)] ?: 0 // build 216
         return when {
             fs.streak >= 7 && todayMin > 0 -> "proud"
             todayMin > 0 -> "happy"

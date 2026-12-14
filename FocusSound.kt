@@ -54,7 +54,7 @@ object FocusSound {
     private const val DEFAULT_MIX_VOLUME = 0.6f
 
     /** One playing sound: its track, its writer thread, and its own stop flag. */
-    private class Stream(val choice: String, val track: AudioTrack) {
+    private class Stream(val choice: String, val track: AudioTrack, var volume: Float) {
         @Volatile var running = true
         var worker: Thread? = null
 
@@ -224,6 +224,7 @@ object FocusSound {
         saveMix(ctx, mix)
         if (streams.containsKey(ch)) {
             try {
+                streams[ch]?.volume = v // build 216: duck-restore base
                 streams[ch]?.track?.setVolume(v)
             } catch (_: Exception) {
             }
@@ -256,6 +257,7 @@ object FocusSound {
         mix[ch] = v
         saveMix(ctx, mix)
         try {
+            streams[ch]?.volume = v // build 216: duck-restore base
             streams[ch]?.track?.setVolume(v)
         } catch (_: Exception) {
         }
@@ -297,7 +299,7 @@ object FocusSound {
                 .build()
             tr.setVolume(vol.coerceIn(0f, 1f))
             tr.play()
-            val st = Stream(ch, tr)
+            val st = Stream(ch, tr, vol.coerceIn(0f, 1f)) // build 216
             val w = Thread { writeLoop(ch, st) }
             st.worker = w
             streams[ch] = st
@@ -349,14 +351,32 @@ object FocusSound {
                 .setUsage(AudioAttributes.USAGE_MEDIA)
                 .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC)
                 .build()
-            val req = AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN)
+            // Build 216 (audit C): MAY_DUCK instead of GAIN — other
+            // music now only lowers its volume instead of stopping
+            // completely while the focus sound plays.
+            val req = AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN_TRANSIENT_MAY_DUCK)
                 .setAudioAttributes(attrs)
+                .setWillPauseWhenDucked(false)
                 .setOnAudioFocusChangeListener({ change ->
                     when (change) {
                         AudioManager.AUDIOFOCUS_LOSS, AudioManager.AUDIOFOCUS_LOSS_TRANSIENT -> {
                             synchronized(this) { haltAll() }
                         }
+                        // Another app wants the stage briefly: duck our
+                        // own sound instead of stopping it.
+                        AudioManager.AUDIOFOCUS_LOSS_TRANSIENT_CAN_DUCK -> {
+                            synchronized(this) {
+                                for ((_, st) in streams) {
+                                    try { st.track.setVolume(st.volume * 0.2f) } catch (_: Exception) { }
+                                }
+                            }
+                        }
                         AudioManager.AUDIOFOCUS_GAIN -> {
+                            synchronized(this) {
+                                for ((_, st) in streams) {
+                                    try { st.track.setVolume(st.volume) } catch (_: Exception) { }
+                                }
+                            }
                             val c = appCtx
                             if (c != null) synchronized(this) { resumeAll(c) }
                         }

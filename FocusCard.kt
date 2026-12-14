@@ -58,7 +58,7 @@ object FocusCardShare {
     fun render(ctx: android.content.Context): Bitmap {
         val fs = Store.focusStats(ctx)
         val score = Extra.focusScore(ctx)
-        val focusMinToday = Store.focusDayMap(ctx)[Store.dayKey(0)] ?: 0
+        val focusMinToday = Store.focusDayMap(ctx)[Store.dayKey(ctx, 0)] ?: 0 // build 216
 
         val bmp = Bitmap.createBitmap(W, H, Bitmap.Config.ARGB_8888)
         val cv = Canvas(bmp)
@@ -91,7 +91,7 @@ object FocusCardShare {
         datePaint.color = C.muted
         datePaint.textSize = 32f
         datePaint.textAlign = Paint.Align.CENTER
-        cv.drawText(fmtDate(System.currentTimeMillis()), W / 2f, 335f, datePaint)
+        cv.drawText(fmtDate(Store.realNow(ctx)), W / 2f, 335f, datePaint) // build 216
 
         // divider
         val div = Paint(Paint.ANTI_ALIAS_FLAG)

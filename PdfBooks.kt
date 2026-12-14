@@ -173,6 +173,46 @@ object PdfBooks {
         }
     }
 
+    private fun saveFolders(ctx: Context, list: List<String>) {
+        try {
+            val arr = JSONArray()
+            for (f in list) if (f != ALL_FOLDER) arr.put(f)
+            Store.settings(ctx).edit().putString(FOLDERS_KEY, arr.toString()).apply()
+        } catch (e: Exception) {
+            Log.e(TAG, "pdf folders save failed", e)
+        }
+    }
+
+    /** Build 216 (audit C): rename a user folder; its books move with
+     * it. False when blank/"সব বই"/already used, or renaming "সব বই". */
+    fun renameFolder(ctx: Context, old: String, newName: String): Boolean {
+        val n = newName.trim()
+        if (old == ALL_FOLDER || n.isEmpty() || n == ALL_FOLDER) return false
+        val list = folders(ctx)
+        if (old !in list || (n != old && n in list)) return false
+        if (n == old) return true
+        saveFolders(ctx, list.map { if (it == old) n else it })
+        save(ctx, all(ctx).map { if (it.folder == old) it.copy(folder = n) else it })
+        return true
+    }
+
+    /** Build 216 (audit C): delete a user folder. With [deleteBooks]
+     * its books (files + bookmarks + progress) go too; without it they
+     * move to "সব বই". "সব বই" itself can never be deleted. */
+    fun deleteFolder(ctx: Context, name: String, deleteBooks: Boolean): Boolean {
+        if (name == ALL_FOLDER) return false
+        val list = folders(ctx)
+        if (name !in list) return false
+        val inside = all(ctx).filter { it.folder == name }
+        if (deleteBooks) {
+            for (b in inside) remove(ctx, b.id)
+        } else if (inside.isNotEmpty()) {
+            save(ctx, all(ctx).map { if (it.folder == name) it.copy(folder = ALL_FOLDER) else it })
+        }
+        saveFolders(ctx, list.filter { it != name })
+        return true
+    }
+
     fun add(ctx: Context, title: String, fileName: String, folder: String, pageCount: Int): PdfBook {
         val book = PdfBook(
             UUID.randomUUID().toString(), title, fileName,
@@ -185,7 +225,25 @@ object PdfBooks {
         return book
     }
 
-    /** Removes the entry and its file. */
+    /** Build 216 (audit C): drop a deleted book's bookmarks and
+     * reading progress too, so they do not linger (or resurrect)
+     * in the per-book JSON maps. */
+    private fun clearBookData(ctx: Context, ids: Collection<String>) {
+        if (ids.isEmpty()) return
+        val prefs = Store.settings(ctx)
+        for (key in listOf("pdf_bookmarks_v1", "pdf_lastpage_v1")) {
+            try {
+                val raw = prefs.getString(key, null) ?: continue
+                val o = JSONObject(raw)
+                var changed = false
+                for (id in ids) if (o.has(id)) { o.remove(id); changed = true }
+                if (changed) prefs.edit().putString(key, o.toString()).apply()
+            } catch (_: Exception) {
+            }
+        }
+    }
+
+    /** Removes the entry, its file, bookmarks and progress. */
     fun remove(ctx: Context, id: String) {
         val list = all(ctx)
         val book = list.firstOrNull { it.id == id } ?: return
@@ -193,6 +251,7 @@ object PdfBooks {
             File(booksDir(ctx), book.fileName).delete()
         } catch (_: Exception) {
         }
+        clearBookData(ctx, listOf(id))
         save(ctx, list.filter { it.id != id })
     }
 
@@ -209,7 +268,11 @@ object PdfBooks {
         val list = all(ctx)
         val alive = list.filter { File(booksDir(ctx), it.fileName).exists() }
         val removed = list.size - alive.size
-        if (removed > 0) save(ctx, alive)
+        if (removed > 0) {
+            // build 216: pruned books lose bookmarks/progress too
+            clearBookData(ctx, list.filter { it !in alive }.map { it.id })
+            save(ctx, alive)
+        }
         return removed
     }
 
@@ -439,6 +502,22 @@ private fun MainActivity.buildPdfAddButton(): View {
     return addBtn
 }
 
+/** Build 216 (audit C): while a lock is protecting, books and folders
+ * cannot be deleted or renamed. True (with a toast) when blocked.
+ * Checked at tap time and again at confirm time. */
+private fun MainActivity.pdfChangeBlocked(): Boolean {
+    if (Store.isSessionProtecting(this) || Store.isLocProtecting(this)) {
+        toast(
+            L.t(
+                "Books and folders cannot be deleted or renamed during a lock",
+                "লক চলাকালীন বই বা ফোল্ডার মোছা বা নাম বদলানো যাবে না"
+            )
+        )
+        return true
+    }
+    return false
+}
+
 /** Folder list view: add buttons, then one row per folder with its count. */
 private fun MainActivity.buildPdfLibraryHome(
     books: List<PdfBook>,
@@ -503,9 +582,19 @@ private fun MainActivity.buildPdfLibraryHome(
             ),
             lp(WRAP, WRAP, r = dp(8))
         )
+        if (folder != PdfBooks.ALL_FOLDER) {
+            // build 216: rename/delete this folder
+            val opts = tv("⋮", 20f, C.muted, 1)
+            opts.setPadding(dp(10), dp(6), dp(10), dp(6))
+            opts.setOnClickListener { showPdfFolderOptions(folder, count) }
+            r.addView(opts, lp(WRAP, WRAP))
+        }
         r.addView(tv("›", 20f, C.mint, 1), lp(WRAP, WRAP))
         r.pressFeedback()
         r.setOnClickListener { onOpenFolder(folder) }
+        if (folder != PdfBooks.ALL_FOLDER) {
+            r.setOnLongClickListener { showPdfFolderOptions(folder, count); true }
+        }
         c.addView(r, lp(MATCH, WRAP, t = dp(8)))
     }
     return c
@@ -567,9 +656,11 @@ private fun MainActivity.buildPdfBookRow(book: PdfBook): View {
     val del = tv("✕", 16f, C.danger, 1)
     del.setPadding(dp(8), dp(8), dp(8), dp(8))
     del.setOnClickListener {
+        if (pdfChangeBlocked()) return@setOnClickListener // build 216
         dlg().setTitle(book.title)
             .setMessage(L.t("Delete this book?", "এই বইটি মুছবেন?"))
             .setPositiveButton(L.t("Delete", "মুছুন")) { _, _ ->
+                if (pdfChangeBlocked()) return@setPositiveButton // build 216
                 PdfBooks.remove(this, book.id)
                 toast(L.t("Book deleted", "বইটি মোছা হয়েছে"))
                 pdfLibraryRefresh?.invoke()
@@ -581,6 +672,88 @@ private fun MainActivity.buildPdfBookRow(book: PdfBook): View {
     r.pressFeedback()
     r.setOnClickListener { openPdfReader(book) }
     return r
+}
+
+/** Build 216 (audit C): rename or delete one user folder. */
+private fun MainActivity.showPdfFolderOptions(folder: String, count: Int) {
+    if (pdfChangeBlocked()) return
+    val items: Array<CharSequence> = arrayOf(
+        L.t("Rename folder", "ফোল্ডারের নাম বদলাও"),
+        L.t("Delete folder", "ফোল্ডার মুছো")
+    )
+    dlg().setTitle(folder)
+        .setItems(items) { _, which ->
+            if (pdfChangeBlocked()) return@setItems
+            if (which == 0) showPdfRenameFolderDialog(folder)
+            else showPdfDeleteFolderDialog(folder, count)
+        }
+        .setNegativeButton(L.t("Cancel", "বাতিল"), null)
+        .show()
+}
+
+private fun MainActivity.showPdfRenameFolderDialog(folder: String) {
+    val et = edit(L.t("Folder name", "ফোল্ডারের নাম"), false)
+    et.setText(folder)
+    et.setSelection(folder.length)
+    et.gravity = Gravity.START or Gravity.CENTER_VERTICAL
+    val wrap = LinearLayout(this)
+    wrap.setPadding(dp(20), dp(8), dp(20), dp(8))
+    wrap.addView(et, lp(MATCH, WRAP))
+    val d = dlg().setTitle(L.t("Rename folder", "ফোল্ডারের নাম বদলাও"))
+        .setView(wrap)
+        .setPositiveButton(L.t("Save", "সংরক্ষণ"), null)
+        .setNegativeButton(L.t("Cancel", "বাতিল"), null)
+        .create()
+    d.show()
+    d.getButton(android.app.AlertDialog.BUTTON_POSITIVE).setOnClickListener {
+        if (pdfChangeBlocked()) { d.dismiss(); return@setOnClickListener }
+        val name = et.text.toString().trim()
+        when {
+            name.isEmpty() ->
+                et.error = L.t("Write a folder name first", "আগে ফোল্ডারের নাম লিখুন")
+            PdfBooks.renameFolder(this, folder, name) -> {
+                toast(L.t("Folder renamed", "ফোল্ডারের নাম বদলানো হয়েছে"))
+                d.dismiss()
+                pdfLibraryRefresh?.invoke()
+            }
+            else ->
+                et.error = L.t("A folder with this name already exists", "এই নামে ফোল্ডার আছেই")
+        }
+    }
+}
+
+private fun MainActivity.showPdfDeleteFolderDialog(folder: String, count: Int) {
+    val msg = if (count > 0) {
+        L.t(
+            "This folder has $count book(s). Delete the folder with its books, or move the books to \"সব বই\" and delete only the folder?",
+            "এই ফোল্ডারে " + L.num(count.toString()) + "টি বই আছে। ফোল্ডারসহ বইগুলোও মুছবেন, নাকি বইগুলো \"সব বই\"-তে সরিয়ে শুধু ফোল্ডার মুছবেন?"
+        )
+    } else {
+        L.t("Delete this empty folder?", "এই খালি ফোল্ডারটি মুছবেন?")
+    }
+    val b = dlg().setTitle(folder)
+        .setMessage(msg)
+        .setPositiveButton(
+            if (count > 0) L.t("Delete folder + books", "ফোল্ডার + বই মুছুন")
+            else L.t("Delete folder", "ফোল্ডার মুছুন")
+        ) { _, _ ->
+            if (pdfChangeBlocked()) return@setPositiveButton
+            if (PdfBooks.deleteFolder(this, folder, deleteBooks = true)) {
+                toast(L.t("Folder deleted", "ফোল্ডার মোছা হয়েছে"))
+                pdfLibraryRefresh?.invoke()
+            }
+        }
+        .setNegativeButton(L.t("Cancel", "বাতিল"), null)
+    if (count > 0) {
+        b.setNeutralButton(L.t("Move books, delete folder", "বই সরিয়ে ফোল্ডার মুছুন")) { _, _ ->
+            if (pdfChangeBlocked()) return@setNeutralButton
+            if (PdfBooks.deleteFolder(this, folder, deleteBooks = false)) {
+                toast(L.t("Folder deleted, books moved to সব বই", "ফোল্ডার মোছা হয়েছে, বই \"সব বই\"-তে সরানো হয়েছে"))
+                pdfLibraryRefresh?.invoke()
+            }
+        }
+    }
+    b.show()
 }
 
 /** Asks for a folder name and creates it. [onCreated] gets the new name. */
@@ -670,6 +843,7 @@ fun MainActivity.openPdfReader(book: PdfBook) {
                 )
             )
             .setPositiveButton(L.t("Delete book", "বইটি মুছুন")) { _, _ ->
+                if (pdfChangeBlocked()) return@setPositiveButton // build 216
                 PdfBooks.remove(this, book.id)
                 toast(L.t("Book deleted", "বইটি মোছা হয়েছে"))
                 pdfLibraryRefresh?.invoke()

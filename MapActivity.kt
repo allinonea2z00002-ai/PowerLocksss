@@ -56,6 +56,11 @@ class MapActivity : Activity() {
     private lateinit var routeDayTv: TextView
     private var satOn = false
     private var routeDayOffset = 0 // 0 = today, 1 = yesterday, ... up to 29
+    // Build 216 (audit C): last route actually sent to the WebView, so
+    // the 5 s tick sends only new points (or nothing), not the whole day.
+    private var sentRouteDay: String? = null
+    private var sentRoutePts: List<RoutePoint> = emptyList()
+    private lateinit var myLocBtn: TextView
 
     private var pageReady = false
     private val pendingJs = ArrayList<String>()
@@ -150,9 +155,9 @@ class MapActivity : Activity() {
         back.setOnClickListener { finish() }
         head.addView(back)
         head.addView(tv(L.t("Location map", "লোকেশন ম্যাপ"), 19f, C.text, 1), lp(0, WRAP, weight = 1f))
-        val myLoc = outlineBtn("◎ " + L.t("My place", "আমার জায়গা"), C.primary)
-        myLoc.setOnClickListener { recenterOnMe() }
-        head.addView(myLoc)
+        myLocBtn = outlineBtn("◎ " + L.t("My place", "আমার জায়গা"), C.primary)
+        myLocBtn.setOnClickListener { recenterOnMe() }
+        head.addView(myLocBtn)
         satOn = Store.settings(this).getString("map_style", "positron") == "satellite"
         satBtn = outlineBtn(
             if (satOn) "🗺 " + L.t("Map", "ম্যাপ") else "🛰 " + L.t("Satellite", "স্যাটেলাইট"),
@@ -183,6 +188,8 @@ class MapActivity : Activity() {
             }
             override fun onPageFinished(view: WebView?, url: String?) {
                 pageReady = true
+                sentRouteDay = null // build 216: fresh page has no route yet
+                sentRoutePts = emptyList()
                 // Build 171: restore the remembered map style
                 val savedStyle = Store.settings(this@MapActivity).getString("map_style", "positron")
                 if (savedStyle != null && savedStyle != "positron") {
@@ -417,7 +424,9 @@ class MapActivity : Activity() {
     override fun onRequestPermissionsResult(code: Int, perms: Array<String>, res: IntArray) {
         super.onRequestPermissionsResult(code, perms, res)
         if (code == 11) {
+            syncPermissionUi() // build 216
             if (res.isNotEmpty() && res[0] == PackageManager.PERMISSION_GRANTED) recenterOnMe()
+            else toast(L.t("Without location permission the map cannot show your place", "লোকেশন অনুমতি ছাড়া ম্যাপ আপনার জায়গা দেখাতে পারবে না"))
             refreshTick()
         }
     }
@@ -455,7 +464,35 @@ class MapActivity : Activity() {
         eval("setSat(" + satOn + ");")
     }
 
+    /** Build 216 (audit C): buttons that need location permission say
+     * so and ask for it, instead of looking ready and failing. The
+     * radius sliders stay usable — choosing a radius needs no
+     * permission — and keep their synced values either way. */
+    private fun syncPermissionUi() {
+        val ok = Perm.locationOn(this)
+        if (::myLocBtn.isInitialized) myLocBtn.alpha = if (ok) 1f else 0.55f
+        if (::destBtn.isInitialized) destBtn.alpha = if (ok) 1f else 0.55f
+    }
+
+    private fun locationUnavailableText(): String =
+        if (!Perm.locationOn(this)) {
+            L.t(
+                "Location permission is off — tap ◎ My place to allow it.",
+                "লোকেশন অনুমতি বন্ধ — অনুমতি দিতে ◎ আমার জায়গা চাপুন।"
+            )
+        } else {
+            L.t("Location unavailable — turn on GPS.", "অবস্থান পাওয়া যাচ্ছে না — GPS চালু করুন।")
+        }
+
     private fun recenterOnMe() {
+        if (!Perm.locationOn(this)) {
+            toast(L.t("Location permission is needed for this", "এর জন্য লোকেশন অনুমতি লাগবে"))
+            requestPermissions(
+                arrayOf(Manifest.permission.ACCESS_FINE_LOCATION, Manifest.permission.ACCESS_COARSE_LOCATION),
+                11
+            )
+            return
+        }
         toast(L.t("Finding your location…", "আপনার অবস্থান খোঁজা হচ্ছে…"))
         Extra.currentLocation(this) { loc ->
             if (loc == null) {
@@ -494,6 +531,7 @@ class MapActivity : Activity() {
     }
 
     private fun updatePanel() {
+        syncPermissionUi() // build 216
         // Build 160: no ambient switch lock - only Home-given sessions.
         if (Store.isSessionProtecting(this)) {
             bannerTv.text = "🔒 " + L.t("LOCK ACTIVE — power menu is blocked", "লক সক্রিয় — পাওয়ার মেনু ব্লক")
@@ -515,7 +553,7 @@ class MapActivity : Activity() {
             val d = distTo(sel)
             val active = placeActive(sel)
             distTv.text = if (d == null) {
-                L.t("Location unavailable — turn on GPS.", "অবস্থান পাওয়া যাচ্ছে না — GPS চালু করুন।")
+                locationUnavailableText() // build 216
             } else {
                 val where = if (active == true) {
                     if (sel.mode == PLACE_MODE_OUTSIDE) L.t("you are away — locking", "বাইরে আছো — লক চলছে") else L.t("you are inside — locking", "ভেতরে আছো — লক চলছে")
@@ -537,7 +575,7 @@ class MapActivity : Activity() {
             val coords = L.num(String.format(java.util.Locale.US, "%.5f, %.5f", pla, plo))
             val me = meLoc
             distTv.text = if (me == null) {
-                coords + " · " + L.t("Location unavailable — turn on GPS.", "অবস্থান পাওয়া যাচ্ছে না — GPS চালু করুন।")
+                coords + " · " + locationUnavailableText() // build 216
             } else {
                 val res = FloatArray(1)
                 Location.distanceBetween(me.latitude, me.longitude, pla, plo, res)
@@ -679,6 +717,17 @@ class MapActivity : Activity() {
     /** Saves the selected place (with any radius/mode edits) as the unlock
      * destination for the next location lock, then returns. */
     private fun setUnlockDest() {
+        // Build 216: arrival at the destination cannot be detected
+        // without location permission — ask instead of saving a
+        // destination that can never unlock.
+        if (!Perm.locationOn(this)) {
+            toast(L.t("Location permission is needed for an unlock destination", "গন্তব্যের জন্য লোকেশন অনুমতি লাগবে"))
+            requestPermissions(
+                arrayOf(Manifest.permission.ACCESS_FINE_LOCATION, Manifest.permission.ACCESS_COARSE_LOCATION),
+                11
+            )
+            return
+        }
         val id = selectedId ?: return
         val idx = places.indexOfFirst { it.id == id }
         if (idx < 0) return
@@ -843,16 +892,33 @@ class MapActivity : Activity() {
         eval("setMe(" + me.latitude + "," + me.longitude + ");")
     }
 
-    /** Today's route as [[lat, lng], ...] for the map polyline (or the selected day). */
+    /** Build 216 (audit C): route for the selected day, sent
+     * incrementally — unchanged sends nothing, a grown route sends
+     * only the new points (appendRoute), anything else (day switch,
+     * shrunk/rewritten route) sends the full polyline once. */
     private fun pushRouteJs() {
-        val arr = JSONArray()
-        for (pt in Store.routeForDay(this, Store.dayKey(routeDayOffset))) {
-            val pair = JSONArray()
-            pair.put(pt.lat)
-            pair.put(pt.lng)
-            arr.put(pair)
+        val day = Store.dayKey(this, routeDayOffset)
+        val pts = Store.routeForDay(this, day)
+        if (day == sentRouteDay && pts == sentRoutePts) return
+        fun arrOf(list: List<RoutePoint>): JSONArray {
+            val arr = JSONArray()
+            for (pt in list) {
+                val pair = JSONArray()
+                pair.put(pt.lat)
+                pair.put(pt.lng)
+                arr.put(pair)
+            }
+            return arr
         }
-        eval("setRoute($arr);")
+        val grown = day == sentRouteDay && pts.size > sentRoutePts.size &&
+            pts.subList(0, sentRoutePts.size) == sentRoutePts
+        if (grown) {
+            eval("appendRoute(" + arrOf(pts.subList(sentRoutePts.size, pts.size)) + ");")
+        } else {
+            eval("setRoute(" + arrOf(pts) + ");")
+        }
+        sentRouteDay = day
+        sentRoutePts = pts
     }
 
     private fun stepRouteDay(delta: Int) {
@@ -862,7 +928,7 @@ class MapActivity : Activity() {
 
     /** Label + polyline for the selected day's route. */
     private fun updateRouteDay() {
-        val day = Store.dayKey(routeDayOffset)
+        val day = Store.dayKey(this, routeDayOffset) // build 216
         val distM = Store.distanceForDay(this, day)
         val distTxt = if (distM >= 1000f) {
             val km10 = (distM / 100).toInt()
@@ -877,6 +943,7 @@ class MapActivity : Activity() {
             1 -> L.t("Yesterday's route", "গতকালের রুট")
             else -> {
                 val c = java.util.Calendar.getInstance()
+                c.timeInMillis = Store.realNow(this) // build 216
                 c.add(java.util.Calendar.DAY_OF_YEAR, -routeDayOffset)
                 L.num(c.get(java.util.Calendar.DAY_OF_MONTH).toString()) + " " + L.month(c.get(java.util.Calendar.MONTH)) + L.t("'s route", "র রুট")
             }
@@ -1012,6 +1079,7 @@ function setPendingRadius(r){
   }
 }
 function setRoute(coords){routeData=coords||[];renderRoute();}
+function appendRoute(coords){if(coords&&coords.length){routeData=routeData.concat(coords);renderRoute();}}
 function renderRoute(){
   if(!map||!map.isStyleLoaded()) return;
   if(routeData.length<2){ if(map.getSource('route-line')) map.getSource('route-line').setData({type:'FeatureCollection',features:[]}); return; }

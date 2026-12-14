@@ -43,7 +43,13 @@ data class FocusNote(val id: Long, val text: String, val time: Long)
 
 object FocusNotes {
     private const val KEY = "focus_notes"
-    private const val MAX = 100
+    // Build 216 (audit C): limits are public so the UI can state them
+    // up front instead of silently truncating/dropping.
+    const val MAX = 100
+    const val MAX_TEXT = 500
+
+    /** True when adding one more note would drop the oldest (UI confirms first). */
+    fun isFull(ctx: Context): Boolean = list(ctx).size >= MAX
 
     /** Newest first. */
     fun list(ctx: Context): List<FocusNote> {
@@ -65,10 +71,12 @@ object FocusNotes {
         return out
     }
 
-    /** Returns false when the text is blank. */
+    /** Returns false when the text is blank or over [MAX_TEXT].
+     * When full, the oldest note is dropped — callers must confirm
+     * with the user first (see [isFull]). */
     fun add(ctx: Context, text: String): Boolean {
         val t = text.trim()
-        if (t.isEmpty()) return false
+        if (t.isEmpty() || t.length > MAX_TEXT) return false
         val list = list(ctx).toMutableList()
         list.add(0, FocusNote(nextContentId(), t, System.currentTimeMillis()))
         save(ctx, list.take(MAX))
@@ -207,7 +215,15 @@ data class Capsule(
 
 object TimeCapsules {
     private const val KEY = "time_capsules"
-    private const val MAX = 50
+    const val MAX = 50
+    const val MAX_TEXT = 2000 // build 216 (audit C)
+
+    /** Build 216: true when sealing one more would drop the oldest
+     * opened capsule (UI confirms first instead of dropping silently). */
+    fun willDropOpened(ctx: Context): Boolean {
+        val list = list(ctx)
+        return list.size >= MAX && list.any { it.opened }
+    }
 
     /** Newest first. */
     fun list(ctx: Context): List<Capsule> {
@@ -240,7 +256,7 @@ object TimeCapsules {
      */
     fun add(ctx: Context, text: String, openAt: Long): Capsule? {
         val t = text.trim()
-        if (t.isEmpty()) return null
+        if (t.isEmpty() || t.length > MAX_TEXT) return null // build 216
         val list = list(ctx).toMutableList()
         if (list.size >= MAX) {
             val dropIdx = list.indexOfLast { it.opened }

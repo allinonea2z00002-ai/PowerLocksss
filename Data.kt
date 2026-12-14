@@ -1423,6 +1423,11 @@ object Store {
         return String.format(Locale.US, "%04d%02d%02d", c.get(Calendar.YEAR), c.get(Calendar.MONTH) + 1, c.get(Calendar.DAY_OF_MONTH))
     }
 
+    /** Build 216 (audit C): day key from anchored real time, so moving
+     * the phone clock cannot shift statistics/streak/today. Same value
+     * as [dayKey] when the clock is honest. */
+    fun dayKey(ctx: Context, daysAgo: Int): String = realDayKey(ctx, daysAgo)
+
     /** Day key ("yyyyMMdd") for an arbitrary timestamp. */
     fun dayKeyFor(ms: Long): String {
         val c = Calendar.getInstance()
@@ -1722,7 +1727,7 @@ object Store {
                 val day = dayKeyFor(s.end)
                 obj.put(day, obj.optInt(day, 0) + remainingMin)
             }
-            val keep = (0 until 90).map { dayKey(it) }.toSet()
+            val keep = (0 until 90).map { dayKey(ctx, it) }.toSet() // build 216: real-time days
             val keys = obj.keys()
             val drop = ArrayList<String>()
             while (keys.hasNext()) {
@@ -1773,7 +1778,7 @@ object Store {
             p.edit().putString("focus_days", "{}").apply()
             JSONObject()
         }
-        fun hasDay(daysAgo: Int) = obj.optInt(dayKey(daysAgo), 0) > 0
+        fun hasDay(daysAgo: Int) = obj.optInt(dayKey(ctx, daysAgo), 0) > 0 // build 216
         var streak = 0
         if (hasDay(0) || hasDay(1)) {
             var i = if (hasDay(0)) 0 else 1
@@ -1782,7 +1787,7 @@ object Store {
                 i++
             }
         }
-        val last7 = (6 downTo 0).map { obj.optInt(dayKey(it), 0) }
+        val last7 = (6 downTo 0).map { obj.optInt(dayKey(ctx, it), 0) } // build 216
         val completedTotal = if (p.contains("completed_total")) p.getInt("completed_total", 0)
         else sessions(ctx).count { it.ok }
         return FocusStats(streak, p.getLong("focus_total_min", 0), completedTotal, last7)

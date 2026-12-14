@@ -30,6 +30,7 @@ import android.os.SystemClock
 import android.net.Uri
 import android.provider.Settings
 import android.text.Editable
+import android.text.InputFilter // build 216
 import android.text.InputType
 import android.text.TextWatcher
 import android.util.Log
@@ -99,7 +100,7 @@ object Extra {
 
     /** Build number, bumped on every push — shown in Settings so the user can
      * confirm which build is installed. A String because L.num takes a String. */
-    const val BUILD_ID = "215"
+    const val BUILD_ID = "216"
 
     // ---------- extend time (never reduce) ----------
 
@@ -174,10 +175,15 @@ object Extra {
     @Synchronized
     fun logAttempt(ctx: Context, kind: String, pkg: String = "", detail: String = "") {
         try {
-            val now = System.currentTimeMillis()
+            // Build 216 (audit C): stamp blocks in real time (like
+            // sessions) so clock changes cannot move them across days;
+            // the 3 s dedupe uses the monotonic clock, which never
+            // freezes or jumps with the wall clock.
+            val now = Store.realNow(ctx)
+            val mono = SystemClock.elapsedRealtime()
             val last = lastLog[kind] ?: 0L
-            if (now - last < 3000L) return
-            lastLog[kind] = now
+            if (last != 0L && mono - last < 3000L) return
+            lastLog[kind] = mono
             val p = Store.lock(ctx)
             val old = attemptsArray(p) // build 200: cached parse
             val out = JSONArray()
@@ -422,11 +428,11 @@ object Extra {
         if (seconds <= 0) return
         try {
             val p = usagePrefs(ctx)
-            val day = Store.dayKey(0)
+            val day = Store.dayKey(ctx, 0) // build 216: real-time day
             val obj = JSONObject(p.getString("u_$day", "{}"))
             obj.put(pkg, obj.optLong(pkg, 0) + seconds)
             val e = p.edit().putString("u_$day", obj.toString())
-            val keep = (0 until 30).map { "u_" + Store.dayKey(it) }.toSet()
+            val keep = (0 until 30).map { "u_" + Store.dayKey(ctx, it) }.toSet() // build 216
             for (k in p.all.keys) if (k.startsWith("u_") && k !in keep) e.remove(k)
             e.apply()
         } catch (e: Exception) {
@@ -438,7 +444,7 @@ object Extra {
     fun usageTodayAll(ctx: Context): Map<String, Long> {
         val out = HashMap<String, Long>()
         try {
-            val obj = JSONObject(usagePrefs(ctx).getString("u_" + Store.dayKey(0), "{}"))
+            val obj = JSONObject(usagePrefs(ctx).getString("u_" + Store.dayKey(ctx, 0), "{}")) // build 216
             val keys = obj.keys()
             while (keys.hasNext()) {
                 val k = keys.next()
@@ -475,7 +481,7 @@ object Extra {
     fun usage7DayTotal(ctx: Context): Map<String, Long> {
         val out = HashMap<String, Long>()
         for (i in 0 until 7) {
-            for ((pkg, sec) in usageForDay(ctx, Store.dayKey(i))) {
+            for ((pkg, sec) in usageForDay(ctx, Store.dayKey(ctx, i))) { // build 216
                 out[pkg] = (out[pkg] ?: 0L) + sec
             }
         }
@@ -511,8 +517,8 @@ object Extra {
 
     fun focusScore(ctx: Context): FocusScore {
         val goalMin = 60
-        val focusMinToday = Store.focusDayMap(ctx)[Store.dayKey(0)] ?: 0
-        val todayStart = Store.dayStart(System.currentTimeMillis(), 0)
+        val focusMinToday = Store.focusDayMap(ctx)[Store.dayKey(ctx, 0)] ?: 0
+        val todayStart = Store.dayStart(Store.realNow(ctx), 0) // build 216
         val blocksToday = attempts(ctx).count { it.first >= todayStart }
         val streak = Store.focusStats(ctx).streak
         val completedToday = focusMinToday > 0
@@ -4835,6 +4841,8 @@ fun MainActivity.focusNotesCard(): View {
     )
     val et = edit(L.t("Why am I focusing today?", "আজ আমি কেন ফোকাস করছি?"), false)
     et.gravity = Gravity.CENTER_VERTICAL or Gravity.START
+    // build 216: stated length limit, enforced while typing
+    et.filters = arrayOf(InputFilter.LengthFilter(FocusNotes.MAX_TEXT))
     // build 215 (audit C): an unsent note draft survives a screen
     // rebuild/rotation; cleared once the note is added.
     val draftPrefs = Store.settings(this)
@@ -4852,12 +4860,49 @@ fun MainActivity.focusNotesCard(): View {
     inputRow.addView(et, lp(0, WRAP, r = dp(10), weight = 1f))
     inputRow.addView(add, lp(dp(84), dp(48)))
     c.addView(inputRow, lp(MATCH, WRAP, t = dp(12)))
+    c.addView(
+        tv(
+            L.t(
+                "Up to ${FocusNotes.MAX_TEXT} characters · at most ${FocusNotes.MAX} notes kept",
+                "সর্বোচ্চ " + L.num(FocusNotes.MAX_TEXT.toString()) + " অক্ষর · সর্বোচ্চ " +
+                    L.num(FocusNotes.MAX.toString()) + "টি নোট রাখা হয়"
+            ),
+            12f, C.muted
+        ),
+        lp(MATCH, WRAP, t = dp(6))
+    )
     add.setOnClickListener {
-        if (FocusNotes.add(this, et.text.toString())) {
-            draftPrefs.edit().remove("draft_focus_note").apply()
-            go(0)
-        } else {
-            toast(L.t("Write something first", "আগে কিছু লিখুন"))
+        val text = et.text.toString()
+        fun doAdd() {
+            if (FocusNotes.add(this, text)) {
+                draftPrefs.edit().remove("draft_focus_note").apply()
+                go(0)
+            } else {
+                toast(L.t("Write something first", "আগে কিছু লিখুন"))
+            }
+        }
+        when {
+            text.isBlank() -> toast(L.t("Write something first", "আগে কিছু লিখুন"))
+            text.trim().length > FocusNotes.MAX_TEXT -> toast(
+                L.t(
+                    "Note is too long — at most ${FocusNotes.MAX_TEXT} characters",
+                    "নোট বেশি লম্বা — সর্বোচ্চ " + L.num(FocusNotes.MAX_TEXT.toString()) + " অক্ষর"
+                )
+            )
+            // build 216: never drop the oldest note silently
+            FocusNotes.isFull(this) -> dlg()
+                .setTitle(L.t("Notes are full", "নোট ভরে গেছে"))
+                .setMessage(
+                    L.t(
+                        "You already have ${FocusNotes.MAX} notes. Adding this one will delete the oldest note. Continue?",
+                        "আপনার ইতিমধ্যে " + L.num(FocusNotes.MAX.toString()) +
+                            "টি নোট আছে। এটি যোগ করলে সবচেয়ে পুরোনো নোটটি মুছে যাবে। চালিয়ে যাবেন?"
+                    )
+                )
+                .setPositiveButton(L.t("Add, delete oldest", "যোগ করুন, পুরোনোটা মুছুন")) { _, _ -> doAdd() }
+                .setNegativeButton(L.t("Cancel", "বাতিল"), null)
+                .show()
+            else -> doAdd()
         }
     }
     val notes = FocusNotes.list(this)
@@ -4982,6 +5027,8 @@ private fun MainActivity.newCapsuleDialog() {
     et.gravity = Gravity.TOP or Gravity.START
     et.inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_MULTI_LINE
     et.minLines = 3
+    // build 216: stated length limit, enforced while typing
+    et.filters = arrayOf(InputFilter.LengthFilter(TimeCapsules.MAX_TEXT))
     // default open date: 30 days from now
     val chosen = Calendar.getInstance()
     chosen.add(Calendar.DAY_OF_YEAR, 30)
@@ -5023,7 +5070,14 @@ private fun MainActivity.newCapsuleDialog() {
     body.addView(dateText, lp(MATCH, WRAP, t = dp(14)))
     body.addView(pickDate, lp(MATCH, dp(48), t = dp(10)))
     body.addView(
-        tv(L.t("The message stays sealed until the open date. You'll get a notification that day.", "খোলার তারিখ না আসা পর্যন্ত মেসেজ সিল করা থাকবে। সেদিন নোটিফিকেশন পাবেন।"), 12f, C.muted),
+        tv(
+            L.t(
+                "The message stays sealed until the open date. You'll get a notification that day. Up to ${TimeCapsules.MAX_TEXT} characters.",
+                "খোলার তারিখ না আসা পর্যন্ত মেসেজ সিল করা থাকবে। সেদিন নোটিফিকেশন পাবেন। সর্বোচ্চ " +
+                    L.num(TimeCapsules.MAX_TEXT.toString()) + " অক্ষর।"
+            ),
+            12f, C.muted
+        ),
         lp(MATCH, WRAP, t = dp(10))
     )
     // The positive button is wired after show() so a failed validation keeps
@@ -5045,14 +5099,41 @@ private fun MainActivity.newCapsuleDialog() {
             toast(L.t("Pick a future date", "ভবিষ্যতের তারিখ বাছুন"))
             return@setOnClickListener
         }
-        val added = TimeCapsules.add(this, text, openAt)
-        if (added == null) {
-            toast(L.t("Too many capsules — delete an opened one first", "অনেক ক্যাপসুল হয়ে গেছে — আগে খোলা একটা মুছুন"))
+        if (text.trim().length > TimeCapsules.MAX_TEXT) {
+            toast(
+                L.t(
+                    "Message is too long — at most ${TimeCapsules.MAX_TEXT} characters",
+                    "মেসেজ বেশি লম্বা — সর্বোচ্চ " + L.num(TimeCapsules.MAX_TEXT.toString()) + " অক্ষর"
+                )
+            )
             return@setOnClickListener
         }
-        toast(L.t("Capsule sealed", "ক্যাপসুল সিল করা হয়েছে"))
-        dialog.dismiss()
-        go(0)
+        fun seal() {
+            val added = TimeCapsules.add(this, text, openAt)
+            if (added == null) {
+                toast(L.t("Too many capsules — delete an opened one first", "অনেক ক্যাপসুল হয়ে গেছে — আগে খোলা একটা মুছুন"))
+                return
+            }
+            toast(L.t("Capsule sealed", "ক্যাপসুল সিল করা হয়েছে"))
+            dialog.dismiss()
+            go(0)
+        }
+        // build 216: never drop the oldest opened capsule silently
+        if (TimeCapsules.willDropOpened(this)) {
+            dlg()
+                .setTitle(L.t("Capsules are full", "ক্যাপসুল ভরে গেছে"))
+                .setMessage(
+                    L.t(
+                        "Sealing this will delete your oldest opened capsule. Continue?",
+                        "এটি সিল করলে সবচেয়ে পুরোনো খোলা ক্যাপসুলটি মুছে যাবে। চালিয়ে যাবেন?"
+                    )
+                )
+                .setPositiveButton(L.t("Seal, delete oldest", "সিল করুন, পুরোনোটা মুছুন")) { _, _ -> seal() }
+                .setNegativeButton(L.t("Cancel", "বাতিল"), null)
+                .show()
+        } else {
+            seal()
+        }
     }
 }
 

@@ -2338,7 +2338,7 @@ class PowerBlockService : AccessibilityService() {
     private fun limitTick() {
         try {
             val now = SystemClock.uptimeMillis()
-            val day = Store.dayKey(0)
+            val day = Store.dayKey(this, 0) // build 216
             if (day != usageDay) {
                 val prev = usagePkg
                 if (prev != null) {
@@ -2393,7 +2393,7 @@ class PowerBlockService : AccessibilityService() {
     /** Today's usage, loaded once at start; trackUsage keeps it fresh in memory. */
     private fun loadUsage() {
         try {
-            usageDay = Store.dayKey(0)
+            usageDay = Store.dayKey(this, 0) // build 216
             usageToday.clear()
             usageToday.putAll(Extra.usageTodayAll(this))
         } catch (e: Exception) {
@@ -2428,7 +2428,7 @@ class PowerBlockService : AccessibilityService() {
             if (pkg.contains("systemui") || pkg == packageName || pkg.contains("permissioncontroller")) return
             if (pkg == currentImePackage()) return
             val now = SystemClock.uptimeMillis()
-            val day = Store.dayKey(0)
+            val day = Store.dayKey(this, 0) // build 216
             if (day != usageDay) {
                 usageDay = day
                 usageToday.clear()

@@ -1519,7 +1519,7 @@ class StatsScreen(private val a: MainActivity) {
         val (sv, col) = a.page()
         statsScroll = sv
         val all = Store.sessions(a)
-        val now = System.currentTimeMillis()
+        val now = Store.realNow(a) // build 216: statistics on real time
         val today = Store.dayStart(now, 0)
         val week = Store.dayStart(now, -6)
         val month = Store.monthStart(now)
@@ -1577,7 +1577,7 @@ class StatsScreen(private val a: MainActivity) {
         // প্রতিটি কার্ডে ট্যাপ করলে সেকশনের পুরো কনটেন্ট আলাদা উইন্ডোতে খোলে।
         val usageToday = Extra.usageTodayAll(a)
         val usageTodaySec = usageToday.values.sum()
-        val logTodaySec = Extra.usageDayTotal(a, Store.dayKey(0))
+        val logTodaySec = Extra.usageDayTotal(a, Store.dayKey(a, 0)) // build 216
         val treeStage = FocusTree.stageFor(fs.totalMin)
         val gardenSize = Garden.sync(a).size
         val storyUnlocked = Story.unlockedCount(a)
@@ -2076,7 +2076,7 @@ class StatsScreen(private val a: MainActivity) {
             barWrap.addView(View(a), lp(0, a.dp(6), weight = 1f - frac))
             usageCard.addView(barWrap, lp(MATCH, a.dp(6), t = a.dp(4)))
         }
-        val yest = Extra.usageDayTotal(a, Store.dayKey(1))
+        val yest = Extra.usageDayTotal(a, Store.dayKey(a, 1)) // build 216
         val weekTotal = usage7.values.sum()
         usageCard.addView(
             a.tv(
@@ -2095,10 +2095,10 @@ class StatsScreen(private val a: MainActivity) {
         usageLogLabel.text = when (usageLogOffset) {
             0 -> L.t("Today", "আজ")
             1 -> L.t("Yesterday", "গতকাল")
-            else -> fmtDate(Store.dayStart(System.currentTimeMillis(), -usageLogOffset))
+            else -> fmtDate(Store.dayStart(Store.realNow(a), -usageLogOffset)) // build 216
         }
         usageLogBody.removeAllViews()
-        val day = Extra.usageForDay(a, Store.dayKey(usageLogOffset))
+        val day = Extra.usageForDay(a, Store.dayKey(a, usageLogOffset)) // build 216
         if (day.isEmpty()) {
             usageLogBody.addView(
                 a.tv(L.t("No usage tracked on this day.", "এই দিনে কোনো ব্যবহার ট্র্যাক হয়নি।"), 13f, C.muted),
@@ -2151,7 +2151,7 @@ class StatsScreen(private val a: MainActivity) {
     /** The 8 stat tiles (the board at the top of the tab), built fresh — shown inside the focus score dialog. */
     private fun buildStatTiles(): View {
         val all = Store.sessions(a)
-        val now = System.currentTimeMillis()
+        val now = Store.realNow(a) // build 216: statistics on real time
         val today = Store.dayStart(now, 0)
         val week = Store.dayStart(now, -6)
         val month = Store.monthStart(now)
@@ -2232,7 +2232,7 @@ class StatsScreen(private val a: MainActivity) {
         c.addView(a.section(L.t("Last 7 days", "গত ৭ দিন")))
         val chart = BarChartView(a)
         val all = Store.sessions(a)
-        val now = System.currentTimeMillis()
+        val now = Store.realNow(a) // build 216
         val vals = ArrayList<Long>()
         val labs = ArrayList<String>()
         for (off in -6..0) {
@@ -2252,7 +2252,7 @@ class StatsScreen(private val a: MainActivity) {
     /** This-week-vs-last-week comparison, built fresh on every open. */
     private fun buildWeekCard(): View {
         val all = Store.sessions(a)
-        val now = System.currentTimeMillis()
+        val now = Store.realNow(a) // build 216
         val end = Long.MAX_VALUE
         val weekCard = a.card()
         weekCard.addView(a.section(L.t("This week vs last week", "এই সপ্তাহ বনাম গত সপ্তাহ")))
@@ -2332,7 +2332,7 @@ class StatsScreen(private val a: MainActivity) {
         var longestStreak = 0
         var run = 0
         for (i in 89 downTo 0) {
-            if ((focus[Store.dayKey(i)] ?: 0) > 0) {
+            if ((focus[Store.dayKey(a, i)] ?: 0) > 0) { // build 216
                 run++
                 if (run > longestStreak) longestStreak = run
             } else {
@@ -2358,6 +2358,7 @@ class StatsScreen(private val a: MainActivity) {
         if (!::calGrid.isInitialized) return
         val focus = Store.focusDayMap(a)
         val c = Calendar.getInstance()
+        c.timeInMillis = Store.realNow(a) // build 216: calendar on real time
         c.add(Calendar.MONTH, calOffset)
         val year = c.get(Calendar.YEAR)
         val month = c.get(Calendar.MONTH)
@@ -2367,7 +2368,7 @@ class StatsScreen(private val a: MainActivity) {
         first.set(year, month, 1)
         val daysInMonth = first.getActualMaximum(Calendar.DAY_OF_MONTH)
         val lead = (first.get(Calendar.DAY_OF_WEEK) + 5) % 7 // blank cells before the 1st (Monday first)
-        val todayKey = Store.dayKey(0)
+        val todayKey = Store.dayKey(a, 0) // build 216
         var day = 1
         while (day <= daysInMonth) {
             val row = LinearLayout(a)
