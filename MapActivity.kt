@@ -15,6 +15,8 @@ import android.view.View
 import android.webkit.JavascriptInterface
 import android.webkit.WebChromeClient
 import android.webkit.WebView
+import android.webkit.WebResourceError
+import android.webkit.WebResourceRequest
 import android.webkit.WebViewClient
 import android.widget.LinearLayout
 import android.widget.ScrollView
@@ -166,6 +168,19 @@ class MapActivity : Activity() {
         web.webChromeClient = WebChromeClient()
         web.addJavascriptInterface(MapBridge(), "Android")
         web.webViewClient = object : WebViewClient() {
+            // Keep the map contained: attribution/link taps must not leave
+            // the user stranded on an external page inside the app.
+            override fun shouldOverrideUrlLoading(view: WebView?, request: WebResourceRequest?): Boolean {
+                val u = request?.url?.toString() ?: return true
+                if (u.startsWith("https://unpkg.com")) return false
+                Toast.makeText(this@MapActivity, L.t("External links stay closed inside the map", "ম্যাপের ভিতরে বাইরের লিংক খোলা হয় না"), Toast.LENGTH_SHORT).show()
+                return true
+            }
+            override fun onReceivedError(view: WebView?, request: WebResourceRequest?, error: WebResourceError?) {
+                if (request?.isForMainFrame == true) {
+                    hintTv.text = L.t("Map could not load — check internet, then tap here to retry. The lock itself works offline on GPS.", "ম্যাপ লোড হয়নি — ইন্টারনেট দেখে আবার চেষ্টা করতে এখানে চাপ দিন। লক নিজে GPS-এ অফলাইনে কাজ করে।")
+                }
+            }
             override fun onPageFinished(view: WebView?, url: String?) {
                 pageReady = true
                 // Build 171: restore the remembered map style
@@ -226,6 +241,10 @@ class MapActivity : Activity() {
             L.t("Map and satellite tiles need internet. The lock itself works offline on GPS.", "ম্যাপ ও স্যাটেলাইট দেখতে ইন্টারনেট লাগবে, লক নিজে GPS-এ অফলাইনে কাজ করে।"),
             12f, C.muted
         )
+        hintTv.setOnClickListener {
+            pageReady = false
+            web.loadDataWithBaseURL("https://unpkg.com", mapHtml(), "text/html", "utf-8", null)
+        }
         panel.addView(hintTv, lp(MATCH, WRAP, t = dp(6)))
 
         // edit box: radius + mode + save/delete (only when a place is selected)
@@ -391,6 +410,10 @@ class MapActivity : Activity() {
         super.onDestroy()
     }
 
+    override fun onBackPressed() {
+        if (web.canGoBack()) web.goBack() else super.onBackPressed()
+    }
+
     override fun onRequestPermissionsResult(code: Int, perms: Array<String>, res: IntArray) {
         super.onRequestPermissionsResult(code, perms, res)
         if (code == 11) {
@@ -449,6 +472,7 @@ class MapActivity : Activity() {
     /** Is this place demanding protection right now? Null when location is unknown/untrusted. */
     private fun placeActive(pl: Place): Boolean? {
         val me = meLoc ?: return null
+        if (System.currentTimeMillis() - me.time > 10 * 60_000L) return null
         if (me.hasAccuracy() && me.accuracy > 200f) return null
         val res = FloatArray(1)
         Location.distanceBetween(me.latitude, me.longitude, pl.lat, pl.lng, res)
@@ -461,6 +485,12 @@ class MapActivity : Activity() {
         val res = FloatArray(1)
         Location.distanceBetween(me.latitude, me.longitude, pl.lat, pl.lng, res)
         return res[0]
+    }
+
+    private fun staleSuffix(): String {
+        val me = meLoc ?: return ""
+        val ageMin = (System.currentTimeMillis() - me.time) / 60_000L
+        return if (ageMin >= 5) " · " + L.t("location is ", "অবস্থান ") + L.num(ageMin.toString()) + L.t(" min old", " মিনিট পুরনো") else ""
     }
 
     private fun updatePanel() {
@@ -492,7 +522,7 @@ class MapActivity : Activity() {
                 } else {
                     if (sel.mode == PLACE_MODE_OUTSIDE) L.t("you are inside — open", "ভেতরে আছো — খোলা") else L.t("you are outside — open", "বাইরে আছো — খোলা")
                 }
-                L.num("${d.toInt()} " + L.t("m away", "মি দূরে")) + " · " + where
+                L.num("${d.toInt()} " + L.t("m away", "মি দূরে")) + " · " + where + staleSuffix()
             }
             return
         }
@@ -511,7 +541,7 @@ class MapActivity : Activity() {
             } else {
                 val res = FloatArray(1)
                 Location.distanceBetween(me.latitude, me.longitude, pla, plo, res)
-                L.num("${res[0].toInt()} " + L.t("m away", "মি দূরে")) + " · " + coords
+                L.num("${res[0].toInt()} " + L.t("m away", "মি দূরে")) + " · " + coords + staleSuffix()
             }
         } else {
             addBtn.visibility = View.GONE
@@ -520,7 +550,7 @@ class MapActivity : Activity() {
             distTv.text = if (places.isEmpty()) {
                 L.t("No places saved yet.", "এখনো কোনো জায়গা সেভ করা হয়নি।")
             } else {
-                L.num(places.size.toString()) + " " + L.t("place(s) saved", "টি জায়গা সেভ করা আছে")
+                L.num(places.size.toString()) + " " + L.t("place(s) saved", "টি জায়গা সেভ করা আছে") + staleSuffix()
             }
         }
     }

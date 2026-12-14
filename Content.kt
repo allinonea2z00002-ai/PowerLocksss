@@ -11,6 +11,8 @@ import android.content.Intent
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.graphics.Color
+import android.graphics.Matrix
+import android.media.ExifInterface
 import android.net.Uri
 import android.os.Build
 import android.speech.tts.TextToSpeech
@@ -274,7 +276,7 @@ object TimeCapsules {
                 o.put("opened", c.opened)
                 arr.put(o)
             }
-            Store.settings(ctx).edit().putString(KEY, arr.toString()).apply()
+            Store.settings(ctx).edit().putString(KEY, arr.toString()).commit()
         } catch (e: Exception) {
             Log.e(TAG, "capsules save failed", e)
         }
@@ -308,13 +310,16 @@ object CapsuleAlarms {
     fun schedule(ctx: Context, c: Capsule) {
         try {
             if (c.opened) return
-            if (c.openAt <= System.currentTimeMillis()) return
+            if (c.openAt <= Store.realNow(ctx)) { fire(ctx, c.id); return }
             val am = ctx.getSystemService(Context.ALARM_SERVICE) as AlarmManager
             val pi = pending(ctx, c.id)
+            // AlarmManager uses wall clock: convert real open time to wall
+            // trigger so moving phone clock forward does not fire early.
+            val trigger = System.currentTimeMillis() + (c.openAt - Store.realNow(ctx))
             if (Build.VERSION.SDK_INT < 31 || am.canScheduleExactAlarms()) {
-                am.setExactAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, c.openAt, pi)
+                am.setExactAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, trigger, pi)
             } else {
-                am.setAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, c.openAt, pi)
+                am.setAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, trigger, pi)
             }
         } catch (e: Exception) {
             Log.e(TAG, "capsule schedule failed", e)
@@ -340,7 +345,7 @@ object CapsuleAlarms {
         try {
             L.load(ctx)
             val c = TimeCapsules.list(ctx).firstOrNull { it.id == id } ?: return
-            if (c.opened || c.openAt > System.currentTimeMillis()) return
+            if (c.opened || c.openAt > Store.realNow(ctx)) { schedule(ctx, c); return }
             val nm = ctx.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
             nm.createNotificationChannel(
                 NotificationChannel(CHANNEL_ID, L.t("Time capsule", "টাইম ক্যাপসুল"), NotificationManager.IMPORTANCE_DEFAULT)
@@ -355,7 +360,7 @@ object CapsuleAlarms {
                 .setContentText(L.t("Open PowerLock 2 to read the message you wrote to yourself.", "নিজেকে লেখা মেসেজটি পড়তে PowerLock 2 খুলুন।"))
                 .setAutoCancel(true)
                 .setContentIntent(open)
-            nm.notify(NOTIF_ID, nb.build())
+            nm.notify(NOTIF_ID + (id % 10000).toInt(), nb.build())
         } catch (e: Exception) {
             Log.e(TAG, "capsule notify failed", e)
         }
@@ -426,8 +431,21 @@ object Wallpaper {
             val bmp = cr.openInputStream(uri)?.use { BitmapFactory.decodeStream(it, null, opts) }
             if (bmp == null) {
                 Store.settings(ctx).edit().remove(KEY).apply()
+                return null
             }
-            return bmp
+            return try {
+                val exif = cr.openInputStream(uri)?.use { ExifInterface(it) }
+                val deg = when (exif?.getAttributeInt(ExifInterface.TAG_ORIENTATION, ExifInterface.ORIENTATION_NORMAL)) {
+                    ExifInterface.ORIENTATION_ROTATE_90 -> 90f
+                    ExifInterface.ORIENTATION_ROTATE_180 -> 180f
+                    ExifInterface.ORIENTATION_ROTATE_270 -> 270f
+                    else -> 0f
+                }
+                if (deg == 0f) bmp else {
+                    val m = Matrix(); m.postRotate(deg)
+                    Bitmap.createBitmap(bmp, 0, 0, bmp.width, bmp.height, m, true)
+                }
+            } catch (_: Exception) { bmp }
         } catch (e: SecurityException) {
             // permission revoked: forget the URI, fall back to plain background
             Log.e(TAG, "wallpaper permission lost", e)
@@ -452,16 +470,20 @@ object Wallpaper {
      * unchanged when there is no usable photo.
      */
     fun wrap(ctx: Context, sv: ScrollView): View {
-        val bmp = loadBitmap(ctx) ?: return sv
+        if (!hasWallpaper(ctx)) return sv
         val frame = FrameLayout(ctx)
         val iv = ImageView(ctx)
         iv.scaleType = ImageView.ScaleType.CENTER_CROP
-        iv.setImageBitmap(bmp)
         frame.addView(iv, FrameLayout.LayoutParams(MATCH, MATCH))
         val scrim = View(ctx)
         scrim.setBackgroundColor(Color.argb(150, 0, 0, 0))
         frame.addView(scrim, FrameLayout.LayoutParams(MATCH, MATCH))
         frame.addView(sv, FrameLayout.LayoutParams(MATCH, MATCH))
+        // Decode off main thread; Home appears instantly, photo fades in.
+        Thread {
+            val bmp = loadBitmap(ctx.applicationContext)
+            if (bmp != null) iv.post { iv.setImageBitmap(bmp) }
+        }.apply { isDaemon = true }.start()
         return frame
     }
 }
@@ -497,6 +519,9 @@ object VoiceQuotes {
                             }
                         } else {
                             pendingSpeak = false
+                            ready = false
+                            try { tts?.shutdown() } catch (_: Exception) { }
+                            tts = null // next tap retries with a fresh engine
                             Toast.makeText(
                                 ctx.applicationContext,
                                 L.t("Text-to-speech is not available on this phone", "এই ফোনে টেক্সট-টু-স্পিচ নেই"),
@@ -548,6 +573,9 @@ object VoiceQuotes {
             }
         } catch (e: Exception) {
             Log.e(TAG, "voice quote speak failed", e)
+            ready = false
+            try { t.shutdown() } catch (_: Exception) { }
+            tts = null // next tap retries
             Toast.makeText(
                 ctx, L.t("Could not speak the quote", "উক্তিটি পড়া যায়নি"),
                 Toast.LENGTH_SHORT

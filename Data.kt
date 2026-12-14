@@ -1439,7 +1439,7 @@ object Store {
     }
 
     /** Points recorded today. */
-    fun todayRoute(ctx: Context): List<RoutePoint> = routeForDay(ctx, todayKey())
+    fun todayRoute(ctx: Context): List<RoutePoint> = routeForDay(ctx, realDayKey(ctx, 0))
 
     /** Distance of one day's route, in metres. */
     fun distanceForDay(ctx: Context, day: String): Float {
@@ -1448,7 +1448,7 @@ object Store {
         for (i in 1 until pts.size) {
             // Build 175: a long time gap means recording was off (no
             // lock) - the straight line across it is not travelled route
-            if (pts[i].t - pts[i - 1].t > 10 * 60_000L) continue
+            if (pts[i].t - pts[i - 1].t > 10 * 60_000L || pts[i].t < pts[i - 1].t) continue
             val res = FloatArray(1)
             android.location.Location.distanceBetween(pts[i - 1].lat, pts[i - 1].lng, pts[i].lat, pts[i].lng, res)
             total += res[0]
@@ -1457,7 +1457,7 @@ object Store {
     }
 
     /** Total distance walked/driven today, in metres. */
-    fun todayDistanceM(ctx: Context): Float = distanceForDay(ctx, todayKey())
+    fun todayDistanceM(ctx: Context): Float = distanceForDay(ctx, realDayKey(ctx, 0))
 
     /** Total distance of all stored days (up to 30), in metres. */
     fun monthDistanceM(ctx: Context): Float {
@@ -1470,9 +1470,9 @@ object Store {
     fun addRoutePoint(ctx: Context, lat: Double, lng: Double) {
         try {
             val p = locData(ctx)
-            val day = todayKey()
+            val now = realNow(ctx)
+            val day = dayKeyFor(now)
             val pts = routeForDay(ctx, day).toMutableList()
-            val now = System.currentTimeMillis()
             val last = pts.lastOrNull()
             if (last != null) {
                 val res = FloatArray(1)

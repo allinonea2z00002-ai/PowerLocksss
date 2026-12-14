@@ -61,16 +61,14 @@ object FocusSound {
         fun halt() {
             running = false
             worker?.interrupt()
-            try {
-                worker?.join(500)
-            } catch (_: Exception) {
-            }
             worker = null
-            try {
-                track.stop()
-                track.release()
-            } catch (_: Exception) {
-            }
+            // Never join/stop on the UI thread: stopping several streams
+            // used to freeze the screen. Release on a daemon thread.
+            val t = track
+            Thread {
+                try { t.stop() } catch (_: Exception) { }
+                try { t.release() } catch (_: Exception) { }
+            }.apply { isDaemon = true }.start()
         }
     }
 
@@ -91,7 +89,7 @@ object FocusSound {
      * would invert lock order and can deadlock with the Watchdog. */
     fun sync(ctx: Context) {
         val gen = generation
-        val protecting = Store.isSessionProtecting(ctx)
+        val protecting = Store.isSessionProtecting(ctx) || Store.isLocProtecting(ctx)
         val ch = choice(ctx)
         synchronized(this) {
             if (gen != generation) return // a stop landed meanwhile: it wins
@@ -207,6 +205,10 @@ object FocusSound {
 
     /** True when at least one mixer sound is enabled (the mix owns playback then). */
     fun isMixPlaying(ctx: Context): Boolean = mixVolumes(ctx).isNotEmpty()
+
+    /** True only when a stream is really running now (UI truth, not saved wish). */
+    @Synchronized
+    fun isActuallyPlaying(ch: String): Boolean = streams[ch]?.running == true
 
     /** Mixer: start one sound now at [vol] (0..1). Explicit choice — plays even on silent.
      * Returns false when audio focus could not be taken (nothing is left enabled then). */
@@ -409,11 +411,24 @@ object FocusSound {
                     chunk[i] = (v * 12000f).toInt().coerceIn(-32768, 32767).toShort()
                 }
                 if (!st.running) break
-                st.track.write(chunk, 0, chunk.size)
+                val written = st.track.write(chunk, 0, chunk.size)
+                if (written < 0) {
+                    Log.e(TAG, "focus sound: write error $written")
+                    break
+                }
             } catch (e: Exception) {
                 Log.e(TAG, "focus sound: write failed", e)
                 break
             }
+        }
+        if (st.running) {
+            st.running = false
+            synchronized(this) {
+                if (streams[ch] === st) streams.remove(ch)
+                if (singleChoice == ch) singleChoice = OFF
+                abandonFocusIfIdle()
+            }
+            try { st.track.release() } catch (_: Exception) { }
         }
     }
 }

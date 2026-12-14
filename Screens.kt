@@ -2571,8 +2571,8 @@ class SettingsScreen(private val a: MainActivity) {
             val seek = SeekBar(a)
             seek.max = 100
             seek.progress = (vol * 100).toInt()
-            seek.visibility = if (mix.containsKey(ch)) View.VISIBLE else View.GONE
-            sw = a.toggle(mix.containsKey(ch)) { v ->
+            seek.visibility = if (mix.containsKey(ch) && FocusSound.isActuallyPlaying(ch)) View.VISIBLE else View.GONE
+            sw = a.toggle(mix.containsKey(ch) && FocusSound.isActuallyPlaying(ch)) { v ->
                 if (v) {
                     val started = FocusSound.startMixSound(a, ch, seek.progress / 100f)
                     if (!started) {

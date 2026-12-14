@@ -50,7 +50,7 @@ private fun nextRoutineId(): Long {
 // =====================================================================
 
 /** One standing routine task: the same list repeats every day. */
-data class RoutineTask(val id: Long, val text: String)
+data class RoutineTask(val id: Long, val text: String, val createdAt: Long = 0L)
 
 object Routine {
     /** Length of the consequence lock, in minutes. */
@@ -110,7 +110,7 @@ object Routine {
             for (i in 0 until arr.length()) {
                 try {
                     val o = arr.getJSONObject(i)
-                    out.add(RoutineTask(o.getLong("id"), o.getString("t")))
+                    out.add(RoutineTask(o.getLong("id"), o.getString("t"), o.optLong("c", 0L)))
                 } catch (_: Exception) { continue }
             }
         } catch (e: Exception) {
@@ -127,6 +127,7 @@ object Routine {
                 val o = JSONObject()
                 o.put("id", t.id)
                 o.put("t", t.text)
+                o.put("c", t.createdAt)
                 arr.put(o)
             }
             Store.settings(ctx).edit().putString(KEY_TASKS, arr.toString()).apply()
@@ -143,7 +144,7 @@ object Routine {
         if (t.isEmpty()) return false
         val cur = list(ctx)
         if (cur.size >= MAX_TASKS) return false
-        saveTasks(ctx, cur + RoutineTask(nextRoutineId(), t))
+        saveTasks(ctx, cur + RoutineTask(nextRoutineId(), t, Store.realNow(ctx)))
         return true
     }
 
@@ -259,7 +260,13 @@ object Routine {
         if (!Store.realTimeTrusted(ctx)) return
         val day = Store.realDayKey(ctx, 0)
         val map = readIdMap(ctx, KEY_SNAP)
-        val ids = tasks.map { it.id }
+        // Union, never replace: deleting/editing a task later today must
+        // not erase it from today's snapshot (consequence evasion).
+        // Grace: a task first added after 20:00 starts counting tomorrow.
+        val now = Store.realNow(ctx)
+        val cutoff = Store.dayStart(now, 0) + 20 * 60 * 60_000L
+        val eligible = tasks.filter { it.createdAt <= 0L || it.createdAt < cutoff || Store.dayKeyFor(it.createdAt) < day }.map { it.id }
+        val ids = ((map[day] ?: emptyList()) + eligible).distinct()
         if (map[day] == ids) return
         map[day] = ids.toMutableList()
         saveIdMap(ctx, KEY_SNAP, map)
@@ -359,7 +366,7 @@ object Routine {
                         Store.settings(ctx).edit().putBoolean(KEY_TIME_UNKNOWN, false).apply()
                         val missedCount = snapOld.count { it !in doneOld }
                         if (Store.startSession(ctx, CONSEQUENCE_MIN * 60_000L, "routine")) {
-                            Store.lock(ctx).edit().putBoolean("s_strict", true).apply()
+                            Store.lock(ctx).edit().putBoolean("s_strict", true).commit()
                             notifyConsequence(ctx, missedCount)
                         }
                         return
@@ -398,7 +405,7 @@ object Routine {
             if (ok) {
                 // A consequence lock is always strict: it cannot be stopped
                 // early, whatever the user's normal strict setting is.
-                Store.lock(ctx).edit().putBoolean("s_strict", true).apply()
+                Store.lock(ctx).edit().putBoolean("s_strict", true).commit()
                 notifyConsequence(ctx, missed)
             }
             // If startSession failed (a session began in between), the
@@ -526,6 +533,12 @@ object LuckyWheel {
         if (n <= 0) return false
         Store.settings(ctx).edit().putInt(KEY_SPINS, n - 1).apply()
         return true
+    }
+
+    /** Refund a spin spent at start when animation was cancelled. */
+    fun refundSpin(ctx: Context) {
+        val n = spinsAvailable(ctx)
+        Store.settings(ctx).edit().putInt(KEY_SPINS, (n + 1).coerceAtMost(MAX_BANKED)).apply()
     }
 
     /** Lucky stars won so far (cosmetic counter). */
@@ -745,7 +758,7 @@ class WheelView(ctx: Context, private val rewards: List<WheelReward>) : View(ctx
      * detached mid-spin the animation cancels and [onEnd] never runs, so
      * no reward is granted for a spin the user never saw land.
      */
-    fun spinTo(target: Int, onEnd: () -> Unit) {
+    fun spinTo(target: Int, onCancel: () -> Unit = {}, onEnd: () -> Unit) {
         if (isSpinning) return
         val t = target.coerceIn(0, rewards.size - 1)
         val start = wheelAngle
@@ -772,6 +785,7 @@ class WheelView(ctx: Context, private val rewards: List<WheelReward>) : View(ctx
 
             override fun onAnimationCancel(animation: Animator) {
                 animator = null
+                onCancel()
             }
         })
         animator = anim

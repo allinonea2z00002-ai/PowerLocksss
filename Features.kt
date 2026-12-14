@@ -98,7 +98,7 @@ object Extra {
 
     /** Build number, bumped on every push — shown in Settings so the user can
      * confirm which build is installed. A String because L.num takes a String. */
-    const val BUILD_ID = "213"
+    const val BUILD_ID = "214"
 
     // ---------- extend time (never reduce) ----------
 
@@ -4878,7 +4878,7 @@ fun MainActivity.timeCapsuleCard(): View {
         tv(L.t("Write a message to your future self. It stays sealed until its open date.", "ভবিষ্যতের নিজেকে একটা মেসেজ লিখুন। খোলার তারিখ না আসা পর্যন্ত সিল করা থাকবে।"), 12f, C.muted),
         lp(MATCH, WRAP, t = dp(4))
     )
-    val now = System.currentTimeMillis()
+    val now = Store.realNow(this)
     val list = TimeCapsules.list(this)
     for (cap in list) {
         val r = LinearLayout(this)
@@ -5003,7 +5003,7 @@ private fun MainActivity.newCapsuleDialog() {
             return@setOnClickListener
         }
         val openAt = openDayStart(chosen)
-        if (openAt <= System.currentTimeMillis()) {
+        if (openAt <= Store.realNow(this)) {
             toast(L.t("Pick a future date", "ভবিষ্যতের তারিখ বাছুন"))
             return@setOnClickListener
         }
@@ -5471,10 +5471,10 @@ fun MainActivity.wheelCard(): View {
             toast(L.t("No spins left — complete a lock to earn one", "স্পিন নেই — স্পিন পেতে একটা লক শেষ করুন"))
             return@setOnClickListener
         }
+        if (!LuckyWheel.useSpin(this)) return@setOnClickListener
         val target = (0 until LuckyWheel.REWARDS.size).random()
         spinBtn.alpha = 0.45f
-        wheel.spinTo(target) {
-            if (!LuckyWheel.useSpin(this)) return@spinTo
+        wheel.spinTo(target, onCancel = { LuckyWheel.refundSpin(this) }) {
             val reward = LuckyWheel.REWARDS[target]
             val line = LuckyWheel.applyReward(this, reward)
             dlg()
