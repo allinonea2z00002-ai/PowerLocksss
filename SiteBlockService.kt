@@ -327,6 +327,9 @@ class SiteBlockService : VpnService() {
          * VPN permission was granted; otherwise make sure it is stopped.
          * Safe to call from anywhere, any number of times.
          */
+        // Build 212 (audit B): start/stop decisions serialised so a
+        // heartbeat sync and a lock-end stop cannot race.
+        @Synchronized
         fun sync(ctx: Context, reload: Boolean = false) {
             try {
                 // Build 159: an armed session is not locking yet — no VPN until it engages.
@@ -358,9 +361,10 @@ class SiteBlockService : VpnService() {
         }
 
         /** Stop the VPN if it is running. Harmless when it is not. */
+        @Synchronized
         fun stopIfRunning(ctx: Context) {
             try {
-                ctx.stopService(Intent(ctx, SiteBlockService::class.java))
+                if (isRunning) ctx.stopService(Intent(ctx, SiteBlockService::class.java))
             } catch (e: Exception) {
                 Log.e(TAG, "site block stop failed", e)
             }
