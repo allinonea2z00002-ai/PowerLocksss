@@ -70,6 +70,8 @@ import java.util.Locale
 class PowerBlockService : AccessibilityService() {
 
     companion object {
+        // Build 205 (audit B): crash handler installed once per process.
+        @Volatile var crashCatcherInstalledStatic = false
         /** Diagnostic log: what the service sees on reels screens. Read by the
          * Protection screen's Diagnostic card. Capped at 120 lines. */
         val debugLog = mutableListOf<String>()
@@ -480,10 +482,12 @@ class PowerBlockService : AccessibilityService() {
     // working" and the block stops. Record the crash in the Diagnostics
     // log (kind "crash") so the exact cause is visible, then let Android
     // handle the crash as usual. Installed once.
-    private var crashCatcherInstalled = false
     private fun installCrashCatcher() {
-        if (crashCatcherInstalled) return
-        crashCatcherInstalled = true
+        // Build 205 (audit B): process-wide flag — a service rebind
+        // creates a new instance, and the old instance flag let each
+        // rebind wrap the crash handler again.
+        if (crashCatcherInstalledStatic) return
+        crashCatcherInstalledStatic = true
         val prev = Thread.getDefaultUncaughtExceptionHandler()
         Thread.setDefaultUncaughtExceptionHandler { thread, throwable ->
             try {
@@ -527,6 +531,8 @@ class PowerBlockService : AccessibilityService() {
             registerSiteBlocked()
             Store.kickService(this)
             Scheduler.onAlarm(this)
+            handler.removeCallbacks(limitTicker)
+            handler.postDelayed(limitTicker, 30_000) // build 205: daily-limit/overlay ticker
         } catch (e: Exception) {
             Log.e(TAG, "onServiceConnected failed", e)
         }
@@ -887,7 +893,10 @@ class PowerBlockService : AccessibilityService() {
         if (cls.contains("search", ignoreCase = true)) return
         val root = rootOverride ?: eventWindowRoot(e) ?: return
         if (hasEditableNode(root)) return
-        if (root.findAccessibilityNodeInfosByText("PowerLock").isNotEmpty() && now - lastAction >= 300) {
+        val plNodes = try { root.findAccessibilityNodeInfosByText("PowerLock") } catch (_: Exception) { emptyList() }
+        val plFound = plNodes.isNotEmpty()
+        for (n in plNodes) { try { n.recycle() } catch (_: Exception) { } } // build 205: recycle
+        if (plFound && now - lastAction >= 300) {
             lastAction = now
             Extra.logAttempt(this, "settings", e.packageName?.toString() ?: "")
             performGlobalAction(GLOBAL_ACTION_HOME)
@@ -1562,10 +1571,16 @@ class PowerBlockService : AccessibilityService() {
                     }
                 }
             }
-        } else {
-            // The same dialog can come from the installer instead of the
-            // Store — same words, blocked from the remembered page, or from
-            // the label in the current text if the page was never remembered.
+        } else if (pkg.contains("packageinstaller") || pkg.contains("installer") ||
+            (pkg.contains("settings") && isSystemApp(pkg)) || resolveHomePkgs().contains(pkg)
+        ) {
+            // Build 205 (audit B): the confirm-dialog words are only
+            // trusted from the installer / system Settings / launcher —
+            // an article or help page quoting "Uninstall this app?" in
+            // another app no longer false-blocks. The dialog can come
+            // from the installer instead of the Store — same words,
+            // blocked from the remembered page, or from the label in
+            // the current text if the page was never remembered.
             val sb = StringBuilder()
             collectVisibleText(root, sb)
             val pageText = normaliseName(sb.toString())
@@ -2223,12 +2238,24 @@ class PowerBlockService : AccessibilityService() {
      * general fix for Vivo's com.vivo.upslide (slide-up navigation) and
      * com.vivo.hiboard (Smart Launcher board) — their names say nothing
      * about navigation or launcher, so no name list can catch them all. */
+    private val sysComponentCache = HashMap<String, Boolean>()
     private fun isSystemComponent(pkg: String): Boolean {
-        return try {
+        sysComponentCache[pkg]?.let { return it }
+        val r = try {
             val ai = packageManager.getApplicationInfo(pkg, 0)
             val isSystem = (ai.flags and ApplicationInfo.FLAG_SYSTEM) != 0
-            isSystem && !resolveLaunchablePkgs().contains(pkg)
+            // Build 205 (audit B): no longer every launcher-less system
+            // app. A true phone component (gestures, smart board) has
+            // no MAIN activity at all; a hidden-but-openable system app
+            // has one and is NOT whitelisted by this rule.
+            val hasMain = packageManager.queryIntentActivities(
+                Intent(Intent.ACTION_MAIN).setPackage(pkg), 0
+            ).isNotEmpty()
+            isSystem && !resolveLaunchablePkgs().contains(pkg) && !hasMain
         } catch (e: Exception) { false }
+        if (sysComponentCache.size > 300) sysComponentCache.clear()
+        sysComponentCache[pkg] = r
+        return r
     }
 
     /** True for a system app (FLAG_SYSTEM) — the same determination as
@@ -2297,6 +2324,75 @@ class PowerBlockService : AccessibilityService() {
     }
 
     // ---------- daily limits ----------
+
+    /**
+     * Build 205 (audit B): 30-second ticker for the gaps events miss —
+     * a static video crosses its daily limit with no window event;
+     * screen-off time must not count as usage; midnight must reset
+     * even if the app stays open; a block overlay whose app is gone
+     * must not stay stuck on screen.
+     */
+    private val limitTicker = object : Runnable {
+        override fun run() {
+            try {
+                val now = SystemClock.uptimeMillis()
+                val day = Store.dayKey(0)
+                if (day != usageDay) {
+                    // close the open slice into the old day first
+                    val prev = usagePkg
+                    if (prev != null) {
+                        val secs = (now - usageSince) / 1000
+                        if (secs > 0) Extra.addUsage(this@PowerBlockService, prev, secs)
+                        usageSince = now
+                    }
+                    usageDay = day
+                    usageToday.clear()
+                    usageToday.putAll(Extra.usageTodayAll(this@PowerBlockService))
+                }
+                val pm = getSystemService(Context.POWER_SERVICE) as android.os.PowerManager
+                if (!pm.isInteractive) {
+                    // screen off: close the slice, do not count the dark
+                    val prev = usagePkg
+                    if (prev != null) {
+                        val secs = (now - usageSince) / 1000
+                        if (secs > 0) {
+                            Extra.addUsage(this@PowerBlockService, prev, secs)
+                            usageToday[prev] = (usageToday[prev] ?: 0L) + secs
+                        }
+                        usagePkg = null
+                        usageSince = now
+                    }
+                } else {
+                    val cur = usagePkg
+                    if (cur != null && limitMap.containsKey(cur) && limitReached(cur) &&
+                        !isBlockOverlayAttached()
+                    ) {
+                        limitBlockActive = true
+                        showBlockOverlay(
+                            cur,
+                            L.t("Daily limit reached — opens again tomorrow", "দৈনিক লিমিট শেষ — আগামীকাল আবার খুলবে")
+                        )
+                        Extra.logAttempt(this@PowerBlockService, "limit", cur)
+                    }
+                }
+                // stuck-overlay release: protection over and not a limit
+                // block, or the blocked app is no longer in front
+                if (isBlockOverlayAttached() && !protecting() && !limitBlockActive) {
+                    hideBlockOverlay()
+                } else if (isBlockOverlayAttached() && limitBlockActive &&
+                    blockedPkg != null && lastForegroundPkg != null &&
+                    lastForegroundPkg != blockedPkg && !protecting()
+                ) {
+                    // user already left the limited/uninstall app
+                    hideBlockOverlay()
+                    limitBlockActive = false
+                }
+            } catch (e: Exception) {
+                Log.e(TAG, "limit ticker failed", e)
+            }
+            handler.postDelayed(this, 30_000)
+        }
+    }
 
     /** Today's usage, loaded once at start; trackUsage keeps it fresh in memory. */
     private fun loadUsage() {
@@ -3728,8 +3824,11 @@ class PowerBlockService : AccessibilityService() {
         // on a content change it is the changed node's class (a story cell
         // in the feed would false-positive and Back the user out of the app)
         if (e.eventType == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED) {
+            // Build 205 (audit B): bare "story" also matches story
+            // creation/camera screens — only viewer classes count.
             if (cls.contains("reel") || cls.contains("shorts") || cls.contains("clips") ||
-                cls.contains("spotlight") || cls.contains("story")
+                cls.contains("spotlight") || cls.contains("storyviewer") ||
+                cls.contains("story_viewer") || cls.contains("viewstory")
             ) return true
             if ((pkg == "com.whatsapp" || pkg == "com.whatsapp.w4b") && cls.contains("status")) return true
         }
@@ -3879,8 +3978,10 @@ class PowerBlockService : AccessibilityService() {
                         (vid.contains("reel") || vid.contains("short") || vid.contains("story"))
                     ) return true
                     // YouTube Shorts player: Remix exists only in the Shorts player
+                    // Build 205: exact "Remix" button label only — the
+                    // word inside a description/title is not the player.
                     if (pkg == "com.google.android.youtube" &&
-                        (lt.contains("remix") || lc.contains("remix"))
+                        (lt.trim() == "remix" || lc.trim() == "remix")
                     ) return true
                     // Story / Status viewer: the reply field's hint starts with "Reply"
                     val clsN = n.className?.toString() ?: ""
@@ -3985,8 +4086,14 @@ class PowerBlockService : AccessibilityService() {
      * (this app's own Settings note), so it false-fired the power block. */
     private fun hasPowerMenu(n: AccessibilityNodeInfo?): Boolean {
         if (n == null) return false
-        return n.findAccessibilityNodeInfosByText("to power off").isNotEmpty() ||
-                n.findAccessibilityNodeInfosByText("পাওয়ার বন্ধ").isNotEmpty()
+        // build 205: recycle the found nodes (this runs on many events)
+        for (word in listOf("to power off", "পাওয়ার বন্ধ")) {
+            val nodes = try { n.findAccessibilityNodeInfosByText(word) } catch (_: Exception) { emptyList() }
+            val hit = nodes.isNotEmpty()
+            for (x in nodes) { try { x.recycle() } catch (_: Exception) { } }
+            if (hit) return true
+        }
+        return false
     }
 
     /** System windows first (where the power menu lives); other windows only when [all] is true. */
@@ -4014,10 +4121,19 @@ class PowerBlockService : AccessibilityService() {
         }
     }
 
-    private fun isGuarded(p: String): Boolean =
-        p.contains("settings") || p.contains("packageinstaller") ||
-                p.contains(".installer") ||
-                p.contains("securitycenter") || p.contains("permissioncontroller")
+    // Build 205 (audit B): name rules only for SYSTEM apps — an ordinary
+    // app with "settings" in its package name is not the system Settings.
+    private val guardedCache = HashMap<String, Boolean>()
+    private fun isGuarded(p: String): Boolean {
+        guardedCache[p]?.let { return it }
+        val nameHit = p.contains("settings") || p.contains("packageinstaller") ||
+            p.contains(".installer") ||
+            p.contains("securitycenter") || p.contains("permissioncontroller")
+        val r = nameHit && isSystemApp(p)
+        if (guardedCache.size > 200) guardedCache.clear()
+        guardedCache[p] = r
+        return r
+    }
 
     // ---------- blocking ----------
 
