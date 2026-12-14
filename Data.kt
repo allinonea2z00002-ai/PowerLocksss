@@ -94,6 +94,40 @@ object L {
     }
 }
 
+/** Build 215 (audit C): Bengali digits ০-৯ -> 0-9, so a code/time typed
+ * with either digit set is accepted (the stop code is shown in Bengali
+ * digits when the language is Bengali). */
+fun normalizeDigits(s: String): String {
+    val sb = StringBuilder(s.length)
+    for (c in s) sb.append(if (c in '০'..'৯') '0' + (c - '০') else c)
+    return sb.toString()
+}
+
+/**
+ * Build 215 (audit C): custom duration from day/hour/minute fields, in
+ * minutes, or null when invalid. Empty field = 0; Bengali digits are
+ * accepted; a fraction is allowed ("1.5" hours = 90 minutes, rounded to
+ * the nearest minute); negative, non-numeric, absurdly long, zero-total
+ * and over-[MAX_MIN] input are all rejected instead of being silently
+ * read as 0 or overflowing the multiplication.
+ */
+fun parseCustomMinutes(days: String, hours: String, minutes: String): Long? {
+    fun field(raw: String, perMinute: Double): Double? {
+        val s = normalizeDigits(raw).trim()
+        if (s.isEmpty()) return 0.0
+        if (s.length > 9 || !s.matches(Regex("^[0-9]+(\\.[0-9]+)?$"))) return null
+        val v = s.toDoubleOrNull() ?: return null
+        if (!v.isFinite() || v < 0.0) return null
+        return v * perMinute
+    }
+    val total = (field(days, 1440.0) ?: return null) +
+        (field(hours, 60.0) ?: return null) +
+        (field(minutes, 1.0) ?: return null)
+    if (!total.isFinite() || total > MAX_MIN.toDouble()) return null
+    val rounded = kotlin.math.round(total).toLong()
+    return if (rounded in 1..MAX_MIN.toLong()) rounded else null
+}
+
 enum class PStatus { READY, ACTIVE, SCHEDULED, COMPLETED }
 
 /**
@@ -1585,6 +1619,9 @@ object Store {
         return out
     }
 
+    // Build 215 (audit C): synchronized + commit - completed_total/sessions
+    // are read-modify-write and can be reached from service + UI threads.
+    @Synchronized
     private fun addSession(ctx: Context, s: Session) {
         val list = sessions(ctx).toMutableList()
         list.add(s)
@@ -1607,7 +1644,7 @@ object Store {
             else list.count { it.ok } - 1
             le.putInt("completed_total", cur + 1)
         }
-        le.apply()
+        le.commit()
         if (s.ok) recordFocus(ctx, s)
         if (s.ok) saveSessionSummary(ctx, s)
         if (s.ok) Badges.check(ctx)
@@ -1647,6 +1684,7 @@ object Store {
     }
 
     /** A completed lock counts toward the streak + focus totals (date-keyed, kept 90 days). */
+    @Synchronized
     private fun recordFocus(ctx: Context, s: Session) {
         try {
             val p = lock(ctx)
@@ -1694,7 +1732,7 @@ object Store {
             for (k in drop) obj.remove(k)
             p.edit().putString("focus_days", obj.toString())
                 .putLong("focus_total_min", p.getLong("focus_total_min", 0) + min)
-                .apply()
+                .commit()
         } catch (e: Exception) {
             Log.e(TAG, "focus record failed", e)
         }
@@ -1773,10 +1811,14 @@ object Store {
     /** Lifetime block count (the attempts list is capped at 1000): seeded once from the list. */
     fun totalBlocks(ctx: Context): Long {
         val p = lock(ctx)
-        if (!p.contains("blocks_total")) {
-            p.edit().putLong("blocks_total", Extra.attempts(ctx).size.toLong()).apply()
+        // Build 215 (audit C): seed under the same monitor logAttempt
+        // increments with, so a first log cannot be overwritten by the seed.
+        synchronized(Extra) {
+            if (!p.contains("blocks_total")) {
+                p.edit().putLong("blocks_total", Extra.attempts(ctx).size.toLong()).commit()
+            }
+            return p.getLong("blocks_total", 0)
         }
-        return p.getLong("blocks_total", 0)
     }
 
     fun dayStart(ms: Long, offsetDays: Int): Long {

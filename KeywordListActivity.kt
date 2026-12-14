@@ -27,9 +27,8 @@ import java.util.Locale
  * The list loads on a background thread and the rows recycle through a
  * ListView adapter, so opening it never freezes the UI. Search filters
  * with a plain substring match on a worker thread and posts the result
- * back; only the newest filter request is ever applied. The user's own
- * keywords are not shown here — they are already listed in the settings
- * card that opens this viewer.
+ * back; only the newest filter request is ever applied. Build 215: the
+ * user's own keywords are merged into the display too (display only).
  *
  * An A-Z fast-scroll index sits beside the list (same pattern as the app
  * picker in Features.kt): touch or drag a letter to jump to that section,
@@ -82,6 +81,17 @@ class KeywordListActivity : Activity() {
     @Volatile
     private var destroyed = false
 
+    private var searchWatcher: TextWatcher? = null
+    private var bubbleView: TextView? = null
+
+    companion object {
+        /** Build 215 (audit C): the built-in asset list, parsed once per
+         * process instead of on every viewer open. The user's own keywords
+         * are merged in fresh on each open (display only). */
+        @Volatile
+        private var cachedAssetKeywords: List<String>? = null
+    }
+
     /** Filter requests are serialised: only the newest query is applied. */
     @Volatile
     private var filterSeq = 0
@@ -114,13 +124,17 @@ class KeywordListActivity : Activity() {
 
         searchEt = edit(L.t("Search keywords…", "কিওয়ার্ড সার্চ করুন…"), false)
         searchEt.gravity = Gravity.CENTER_VERTICAL or Gravity.START
-        searchEt.addTextChangedListener(object : TextWatcher {
+        val watcher = object : TextWatcher {
             override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) {}
             override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) {}
             override fun afterTextChanged(s: Editable?) {
                 filter(s?.toString() ?: "")
             }
-        })
+        }
+        searchWatcher = watcher
+        searchEt.addTextChangedListener(watcher)
+        // build 215 (audit C): search text survives rotation/rebuild
+        savedInstanceState?.getString("search_q")?.let { if (it.isNotEmpty()) searchEt.setText(it) }
         root.addView(searchEt, lp(MATCH, WRAP, l = dp(16), r = dp(16), t = dp(12)))
 
         adapter = KeywordAdapter()
@@ -150,6 +164,7 @@ class KeywordListActivity : Activity() {
         letterViews = views
         // big letter bubble in the middle while dragging the index (like Contacts)
         val bubble = tv("", 30f, C.onPrimary)
+        bubbleView = bubble
         bubble.gravity = Gravity.CENTER
         bubble.background = rounded(C.primary, dp(32).toFloat())
         bubble.visibility = View.GONE
@@ -230,9 +245,22 @@ class KeywordListActivity : Activity() {
         loadList()
     }
 
+    override fun onSaveInstanceState(outState: Bundle) {
+        super.onSaveInstanceState(outState)
+        if (::searchEt.isInitialized) outState.putString("search_q", searchEt.text.toString())
+    }
+
     override fun onDestroy() {
+        // build 215 (audit C): cancel animators, drop listeners
         glowAnimator?.cancel()
         glowAnimator = null
+        bubbleView?.animate()?.cancel()
+        bubbleView = null
+        for (v in letterViews) v.animate().cancel()
+        if (::listView.isInitialized) listView.setOnScrollListener(null)
+        if (::lettersCol.isInitialized) lettersCol.setOnTouchListener(null)
+        if (::searchEt.isInitialized) searchWatcher?.let { searchEt.removeTextChangedListener(it) }
+        searchWatcher = null
         destroyed = true
         super.onDestroy()
     }
@@ -241,15 +269,35 @@ class KeywordListActivity : Activity() {
     private fun loadList() {
         val t = Thread({
             try {
-                val seen = LinkedHashSet<String>()
-                assets.open("keyword_blocklist.txt").bufferedReader().useLines { lines ->
-                    for (raw in lines) {
-                        val k = KeywordBlock.cleanKeyword(raw)
-                        if (k.isNotEmpty()) seen.add(k)
+                // build 215: asset parsed once (companion cache); the
+                // user's own keywords are merged in sorted, display only -
+                // detection lists are untouched.
+                val base: List<String> = cachedAssetKeywords ?: run {
+                    val seen = LinkedHashSet<String>()
+                    assets.open("keyword_blocklist.txt").bufferedReader().useLines { lines ->
+                        for (raw in lines) {
+                            val k = KeywordBlock.cleanKeyword(raw)
+                            if (k.isNotEmpty()) seen.add(k)
+                        }
+                    }
+                    val parsed = ArrayList(seen)
+                    parsed.sort()
+                    cachedAssetKeywords = parsed
+                    parsed
+                }
+                val own = Extra.siteKeywords(this@KeywordListActivity)
+                val list = ArrayList<String>(base.size + own.size)
+                var bi = 0
+                var oi = 0
+                while (bi < base.size && oi < own.size) {
+                    when {
+                        base[bi] < own[oi] -> list.add(base[bi++])
+                        base[bi] > own[oi] -> list.add(own[oi++])
+                        else -> { list.add(base[bi]); bi++; oi++ }
                     }
                 }
-                val list = ArrayList(seen)
-                list.sort()
+                while (bi < base.size) list.add(base[bi++])
+                while (oi < own.size) list.add(own[oi++])
                 if (destroyed) return@Thread
                 allKeywords = list
                 sectionStarts = buildSections(list)

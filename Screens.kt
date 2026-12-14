@@ -1230,7 +1230,7 @@ class HomeScreen(private val a: MainActivity) {
             .create()
         d.show()
         d.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener {
-            if (et.text.toString().trim() == code) {
+            if (normalizeDigits(et.text.toString()).trim() == code) { // build 215: Bengali or English digits
                 Store.stopSession(a)
                 d.dismiss()
                 a.toast(L.t("Protection stopped", "প্রটেকশন বন্ধ হয়েছে"))
@@ -1264,10 +1264,8 @@ class HomeScreen(private val a: MainActivity) {
             .create()
         d.show()
         d.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener {
-            val total = (dEt.text.toString().toLongOrNull() ?: 0L) * 1440L +
-                    (hEt.text.toString().toLongOrNull() ?: 0L) * 60L +
-                    (mEt.text.toString().toLongOrNull() ?: 0L)
-            if (total < 1L || total > MAX_MIN.toLong()) {
+            val total = parseCustomMinutes(dEt.text.toString(), hEt.text.toString(), mEt.text.toString())
+            if (total == null) {
                 mEt.error = L.t("1 minute to 15 days", "১ মিনিট থেকে ১৫ দিন")
             } else {
                 a.selectedMin = total.toInt()

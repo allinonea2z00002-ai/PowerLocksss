@@ -26,6 +26,7 @@ import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
+import android.os.SystemClock
 import android.net.Uri
 import android.provider.Settings
 import android.text.Editable
@@ -98,7 +99,7 @@ object Extra {
 
     /** Build number, bumped on every push — shown in Settings so the user can
      * confirm which build is installed. A String because L.num takes a String. */
-    const val BUILD_ID = "214"
+    const val BUILD_ID = "215"
 
     // ---------- extend time (never reduce) ----------
 
@@ -191,7 +192,7 @@ object Extra {
             // lifetime block counter (the attempts list is capped at 1000): seeds once from the list
             val total = if (p.contains("blocks_total")) p.getLong("blocks_total", 0) else old.length().toLong()
             val outRaw = out.toString()
-            p.edit().putString("attempts", outRaw).putLong("blocks_total", total + 1).apply()
+            p.edit().putString("attempts", outRaw).putLong("blocks_total", total + 1).commit() // build 215: counter durable, already @Synchronized
             attemptsCacheRaw = outRaw
             attemptsCacheArr = out
             if (total + 1 == 1000L) Badges.award(ctx, "blocks_1000")
@@ -1896,10 +1897,8 @@ private fun MainActivity.customExtend(done: () -> Unit) {
         .create()
     d.show()
     d.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener {
-        val total = (dEt.text.toString().toLongOrNull() ?: 0L) * 1440L +
-                (hEt.text.toString().toLongOrNull() ?: 0L) * 60L +
-                (mEt.text.toString().toLongOrNull() ?: 0L)
-        if (total < 1L || total > MAX_MIN.toLong()) {
+        val total = parseCustomMinutes(dEt.text.toString(), hEt.text.toString(), mEt.text.toString())
+        if (total == null) {
             mEt.error = L.t("1 minute to 15 days", "১ মিনিট থেকে ১৫ দিন")
         } else {
             d.dismiss()
@@ -2852,7 +2851,7 @@ private fun MainActivity.profileEditorDialog(existing: LockProfile?) {
     d.show()
     d.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener {
         val name = nameEt.text.toString().trim()
-        val min = minEt.text.toString().toIntOrNull() ?: 0
+        val min = (parseCustomMinutes("", "", minEt.text.toString()) ?: 0L).toInt()
         if (name.isEmpty()) {
             nameEt.error = L.t("Give the profile a name", "প্রোফাইলের নাম দিন")
             return@setOnClickListener
@@ -3648,6 +3647,14 @@ private fun MainActivity.showAppBlockPicker(
         }
         .setNegativeButton(L.t("Cancel", "বাতিল"), null)
         .show()
+        .setOnDismissListener {
+            // build 215 (audit C): no animator/listener outlives the picker
+            scrollAnimator?.cancel()
+            scrollAnimator = null
+            bubble.animate().cancel()
+            for (v in letterViews) v.animate().cancel()
+            lettersCol.setOnTouchListener(null)
+        }
 }
 
 /** Diagnostic card: what the service sees on a reels screen, so a missed block
@@ -4587,6 +4594,12 @@ fun MainActivity.attemptsCard(): View {
     var nSite = 0
     var nUninstall = 0
     var nOther = 0
+    // build 215 (audit C): kinds that used to hide inside "Other" get
+    // their own counts; truly unknown kinds are named, not lumped.
+    var nAccess = 0
+    var nInstall = 0
+    var nAppData = 0
+    val otherKinds = LinkedHashMap<String, Int>()
     for ((t, k) in list) {
         if (t >= today) nToday++
         if (t >= week) nWeek++
@@ -4600,7 +4613,18 @@ fun MainActivity.attemptsCard(): View {
             "uninstall" -> nUninstall++
             "site", "url", "kw_url", "kw_typed", "kw_visible" -> nSite++
             "focus" -> nFocus++
-            else -> nOther++
+            "accessibility" -> nAccess++
+            "install" -> nInstall++
+            "appdata" -> nAppData++
+            "dns", "user", "whitelist", "crash" -> {
+                nOther++
+                otherKinds[k] = (otherKinds[k] ?: 0) + 1
+            }
+            else -> {
+                nOther++
+                val name = k.take(24).ifEmpty { "?" }
+                otherKinds[name] = (otherKinds[name] ?: 0) + 1
+            }
         }
     }
     val nums = LinearLayout(this)
@@ -4634,11 +4658,13 @@ fun MainActivity.attemptsCard(): View {
     chart.labels = labs
     c.addView(chart, lp(MATCH, dp(130), t = dp(14)))
 
+    val otherDetail = if (otherKinds.isEmpty()) "" else
+        " (" + otherKinds.entries.joinToString(", ") { "${it.key}: ${it.value}" } + ")"
     c.addView(
         tv(
             L.t(
-                "Power menu: $nPower · App settings: $nSettings · Focus apps: $nFocus · App block: $nAppBlock · Reels block: $nReels · Search block: $nMsgSearch · Daily limit: $nLimit · Site block: $nSite · Uninstall block: $nUninstall · Other: $nOther",
-                "পাওয়ার মেনু: $nPower · অ্যাপ সেটিংস: $nSettings · ফোকাস অ্যাপ: $nFocus · অ্যাপ ব্লক: $nAppBlock · রিলস ব্লক: $nReels · সার্চ ব্লক: $nMsgSearch · দৈনিক লিমিট: $nLimit · সাইট ব্লক: $nSite · আনইনস্টল ব্লক: $nUninstall · অন্যান্য: $nOther"
+                "Power menu: $nPower · App settings: $nSettings · Focus apps: $nFocus · App block: $nAppBlock · Reels block: $nReels · Search block: $nMsgSearch · Daily limit: $nLimit · Site block: $nSite · Uninstall block: $nUninstall · Accessibility: $nAccess · Install: $nInstall · App info: $nAppData · Other: $nOther$otherDetail",
+                "পাওয়ার মেনু: $nPower · অ্যাপ সেটিংস: $nSettings · ফোকাস অ্যাপ: $nFocus · অ্যাপ ব্লক: $nAppBlock · রিলস ব্লক: $nReels · সার্চ ব্লক: $nMsgSearch · দৈনিক লিমিট: $nLimit · সাইট ব্লক: $nSite · আনইনস্টল ব্লক: $nUninstall · অ্যাক্সেসিবিলিটি: $nAccess · ইনস্টল: $nInstall · অ্যাপ তথ্য: $nAppData · অন্যান্য: $nOther$otherDetail"
             ),
             12f, C.muted
         ),
@@ -4809,6 +4835,17 @@ fun MainActivity.focusNotesCard(): View {
     )
     val et = edit(L.t("Why am I focusing today?", "আজ আমি কেন ফোকাস করছি?"), false)
     et.gravity = Gravity.CENTER_VERTICAL or Gravity.START
+    // build 215 (audit C): an unsent note draft survives a screen
+    // rebuild/rotation; cleared once the note is added.
+    val draftPrefs = Store.settings(this)
+    draftPrefs.getString("draft_focus_note", "")?.let { if (it.isNotEmpty()) et.setText(it) }
+    et.addTextChangedListener(object : TextWatcher {
+        override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) {}
+        override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) {}
+        override fun afterTextChanged(s: Editable?) {
+            draftPrefs.edit().putString("draft_focus_note", s?.toString() ?: "").apply()
+        }
+    })
     val add = primaryBtn(L.t("Add", "যোগ করুন"))
     val inputRow = LinearLayout(this)
     inputRow.gravity = Gravity.CENTER_VERTICAL
@@ -4817,6 +4854,7 @@ fun MainActivity.focusNotesCard(): View {
     c.addView(inputRow, lp(MATCH, WRAP, t = dp(12)))
     add.setOnClickListener {
         if (FocusNotes.add(this, et.text.toString())) {
+            draftPrefs.edit().remove("draft_focus_note").apply()
             go(0)
         } else {
             toast(L.t("Write something first", "আগে কিছু লিখুন"))
@@ -5700,7 +5738,7 @@ private fun MainActivity.openMemoryGame() {
         .setView(body)
         .setPositiveButton(L.t("Done", "ঠিক আছে"), null)
         .show()
-    dialog.setOnDismissListener { alive[0] = false }
+    dialog.setOnDismissListener { alive[0] = false; handler.removeCallbacksAndMessages(null) }
     dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener {
         dialog.dismiss()
         go(2)
@@ -5713,6 +5751,10 @@ private fun MainActivity.openReactionGame() {
     val handler = Handler(Looper.getMainLooper())
     var state = 0 // 0 idle, 1 waiting for green, 2 ready to tap
     var readyAt = 0L
+    // build 215 (audit C): round token - a green scheduled by an earlier
+    // round (tapped too soon, then restarted) must not fire into the new
+    // round and make it green early.
+    var round = 0
     val statusText = tv(L.t("Tap Start, wait for green, then tap fast!", "স্টার্ট ট্যাপ করো, সবুজের অপেক্ষা করো, তারপর দ্রুত ট্যাপ করো!"), 14f, C.muted)
     val pad = tv(L.t("Tap to start", "শুরু করতে ট্যাপ করো"), 18f, C.text, 1)
     pad.gravity = Gravity.CENTER
@@ -5728,15 +5770,18 @@ private fun MainActivity.openReactionGame() {
     startBtn.setOnClickListener {
         if (state != 0) return@setOnClickListener
         state = 1
+        val myRound = ++round
         startBtn.alpha = 0.45f
         pad.text = L.t("Wait for green…", "সবুজের অপেক্ষা…")
         pad.background = rounded(C.danger, dp(16).toFloat())
         statusText.text = L.t("Don't tap yet!", "এখনো ট্যাপ কোরো না!")
         val delay = (1200L..3200L).random()
         handler.postDelayed({
-            if (!alive[0] || state != 1) return@postDelayed
+            if (!alive[0] || state != 1 || myRound != round) return@postDelayed
             state = 2
-            readyAt = System.currentTimeMillis()
+            // monotonic clock: a wall-clock change mid-round cannot
+            // produce a negative/absurd time
+            readyAt = SystemClock.elapsedRealtime()
             pad.text = L.t("TAP NOW!", "এখন ট্যাপ করো!")
             pad.background = rounded(C.primary, dp(16).toFloat())
         }, delay)
@@ -5744,18 +5789,25 @@ private fun MainActivity.openReactionGame() {
     pad.setOnClickListener {
         when (state) {
             1 -> {
-                // Too soon: the pending green is ignored (state is no longer 1).
+                // Too soon: invalidate the pending green for this round.
+                round++
                 state = 0
                 statusText.text = L.t("Too soon! Tap Start and try again.", "খুব তাড়াতাড়ি! স্টার্ট ট্যাপ করে আবার চেষ্টা করো।")
                 resetPad()
             }
             2 -> {
-                val ms = System.currentTimeMillis() - readyAt
-                MiniGames.recordReaction(this, ms)
-                val best = MiniGames.reactionBest(this)
-                statusText.text = L.t("Your time: ", "তোমার সময়: ") + L.num(ms.toString()) +
-                    L.t(" ms", " মি.সে.") +
-                    if (best == ms) L.t(" — new best!", " — নতুন সেরা!") else ""
+                val ms = SystemClock.elapsedRealtime() - readyAt
+                val prevBest = MiniGames.reactionBest(this)
+                if (ms <= 0L) {
+                    // same-tick tap: not a real reaction, never recorded
+                    // (0 also means "never played" for the best score)
+                    statusText.text = L.t("Too fast to measure — try again.", "মাপার চেয়ে দ্রুত — আবার চেষ্টা করো।")
+                } else {
+                    MiniGames.recordReaction(this, ms)
+                    statusText.text = L.t("Your time: ", "তোমার সময়: ") + L.num(ms.toString()) +
+                        L.t(" ms", " মি.সে.") +
+                        if (prevBest <= 0L || ms < prevBest) L.t(" — new best!", " — নতুন সেরা!") else ""
+                }
                 resetPad()
             }
             else -> { /* idle: use the Start button */ }
@@ -5772,7 +5824,7 @@ private fun MainActivity.openReactionGame() {
         .setView(body)
         .setPositiveButton(L.t("Done", "ঠিক আছে"), null)
         .show()
-    dialog.setOnDismissListener { alive[0] = false }
+    dialog.setOnDismissListener { alive[0] = false; handler.removeCallbacksAndMessages(null) }
     dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener {
         dialog.dismiss()
         go(2)
@@ -5793,7 +5845,7 @@ private fun MainActivity.openGuessGame() {
     againBtn.visibility = View.GONE
     guessBtn.setOnClickListener {
         if (won) return@setOnClickListener
-        val g = et.text.toString().trim().toIntOrNull()
+        val g = normalizeDigits(et.text.toString()).trim().toIntOrNull()
         if (g == null || g !in 1..50) {
             toast(L.t("Enter a number from 1 to 50", "১ থেকে ৫০-এর মধ্যে সংখ্যা লিখুন"))
             return@setOnClickListener

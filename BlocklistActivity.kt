@@ -77,6 +77,17 @@ class BlocklistActivity : Activity() {
     @Volatile
     private var destroyed = false
 
+    private var searchWatcher: TextWatcher? = null
+    private var bubbleView: TextView? = null
+
+    companion object {
+        /** Build 215 (audit C): the built-in asset list, parsed once per
+         * process instead of on every viewer open. The user's own domains
+         * are merged in fresh on each open (display only). */
+        @Volatile
+        private var cachedAssetDomains: List<String>? = null
+    }
+
     /** Filter requests are serialised: only the newest query is applied. */
     @Volatile
     private var filterSeq = 0
@@ -109,13 +120,17 @@ class BlocklistActivity : Activity() {
 
         searchEt = edit(L.t("Search sites…", "সাইট সার্চ করুন…"), false)
         searchEt.gravity = Gravity.CENTER_VERTICAL or Gravity.START
-        searchEt.addTextChangedListener(object : TextWatcher {
+        val watcher = object : TextWatcher {
             override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) {}
             override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) {}
             override fun afterTextChanged(s: Editable?) {
                 filter(s?.toString() ?: "")
             }
-        })
+        }
+        searchWatcher = watcher
+        searchEt.addTextChangedListener(watcher)
+        // build 215 (audit C): search text survives rotation/rebuild
+        savedInstanceState?.getString("search_q")?.let { if (it.isNotEmpty()) searchEt.setText(it) }
         root.addView(searchEt, lp(MATCH, WRAP, l = dp(16), r = dp(16), t = dp(12)))
 
         adapter = DomainAdapter()
@@ -143,6 +158,7 @@ class BlocklistActivity : Activity() {
         letterViews = views
         // big letter bubble in the middle while dragging the index (like Contacts)
         val bubble = tv("", 30f, C.onPrimary)
+        bubbleView = bubble
         bubble.gravity = Gravity.CENTER
         bubble.background = rounded(C.primary, dp(32).toFloat())
         bubble.visibility = View.GONE
@@ -223,9 +239,22 @@ class BlocklistActivity : Activity() {
         loadList()
     }
 
+    override fun onSaveInstanceState(outState: Bundle) {
+        super.onSaveInstanceState(outState)
+        if (::searchEt.isInitialized) outState.putString("search_q", searchEt.text.toString())
+    }
+
     override fun onDestroy() {
+        // build 215 (audit C): cancel animators, drop listeners
         glowAnimator?.cancel()
         glowAnimator = null
+        bubbleView?.animate()?.cancel()
+        bubbleView = null
+        for (v in letterViews) v.animate().cancel()
+        if (::listView.isInitialized) listView.setOnScrollListener(null)
+        if (::lettersCol.isInitialized) lettersCol.setOnTouchListener(null)
+        if (::searchEt.isInitialized) searchWatcher?.let { searchEt.removeTextChangedListener(it) }
+        searchWatcher = null
         destroyed = true
         super.onDestroy()
     }
@@ -234,14 +263,34 @@ class BlocklistActivity : Activity() {
     private fun loadList() {
         val t = Thread({
             try {
-                val list = ArrayList<String>(110000)
-                assets.open("adult_blocklist.txt").bufferedReader().useLines { lines ->
-                    for (raw in lines) {
-                        val d = raw.trim().lowercase()
-                        if (d.isNotEmpty() && !d.startsWith("#")) list.add(d)
+                // build 215: asset parsed once (companion cache); the
+                // user's own domains are merged in sorted, display only -
+                // detection lists are untouched.
+                val base: List<String> = cachedAssetDomains ?: run {
+                    val parsed = ArrayList<String>(110000)
+                    assets.open("adult_blocklist.txt").bufferedReader().useLines { lines ->
+                        for (raw in lines) {
+                            val d = raw.trim().lowercase()
+                            if (d.isNotEmpty() && !d.startsWith("#")) parsed.add(d)
+                        }
+                    }
+                    parsed.sort()
+                    cachedAssetDomains = parsed
+                    parsed
+                }
+                val own = Extra.siteDomains(this@BlocklistActivity)
+                val list = ArrayList<String>(base.size + own.size)
+                var bi = 0
+                var oi = 0
+                while (bi < base.size && oi < own.size) {
+                    when {
+                        base[bi] < own[oi] -> list.add(base[bi++])
+                        base[bi] > own[oi] -> list.add(own[oi++])
+                        else -> { list.add(base[bi]); bi++; oi++ }
                     }
                 }
-                list.sort()
+                while (bi < base.size) list.add(base[bi++])
+                while (oi < own.size) list.add(own[oi++])
                 if (destroyed) return@Thread
                 allDomains = list
                 sectionStarts = buildSections(list)

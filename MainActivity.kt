@@ -84,9 +84,13 @@ class MainActivity : Activity() {
         C.load(this)
         tab = savedInstanceState?.getInt("tab") ?: 0
 
+        // Build 215 (audit C): ask once automatically; after that only
+        // from Settings -> Permissions, not on every launch.
         if (Build.VERSION.SDK_INT >= 33 &&
-            checkSelfPermission("android.permission.POST_NOTIFICATIONS") != PackageManager.PERMISSION_GRANTED
+            checkSelfPermission("android.permission.POST_NOTIFICATIONS") != PackageManager.PERMISSION_GRANTED &&
+            !Store.settings(this).getBoolean("notif_asked", false)
         ) {
+            Store.settings(this).edit().putBoolean("notif_asked", true).apply()
             requestPermissions(arrayOf("android.permission.POST_NOTIFICATIONS"), 1)
         }
 
@@ -275,7 +279,22 @@ class MainActivity : Activity() {
         super.onPause()
     }
 
+    /** Build 215 (audit C): Back from any tab goes Home first; Back on Home exits. */
+    @Deprecated("Deprecated in Java")
+    override fun onBackPressed() {
+        if (tab != 0) go(0) else super.onBackPressed()
+    }
+
     override fun onDestroy() {
+        // build 215 (audit C): no ticker/animator outlives the activity
+        handler.removeCallbacksAndMessages(null)
+        for (ic in navIcons) ic.animate().cancel()
+        if (::frame.isInitialized) {
+            for (i in 0 until frame.childCount) frame.getChildAt(i)?.animate()?.cancel()
+        }
+        pdfLibraryRefresh = null
+        home = null
+        stats = null
         VoiceQuotes.shutdown()
         super.onDestroy()
     }

@@ -3558,14 +3558,16 @@ class PowerBlockService : AccessibilityService() {
                             if (markers.size < 5) {
                                 val r = Rect()
                                 n.getBoundsInScreen(r)
-                                markers.add("marker cls=$cls t='$lt' cd='$lc' sel=${n.isSelected} chk=${n.isChecked} b=(${r.left},${r.top}-${r.right},${r.bottom})")
+                                // build 215 (audit C): never store screen text -
+                                // only its length/kind, so the log is safe to share
+                                markers.add("marker cls=$cls tLen=${lt.length} cdLen=${lc.length} sel=${n.isSelected} chk=${n.isChecked} b=(${r.left},${r.top}-${r.right},${r.bottom})")
                             }
                         }
                         if (countRe.matches(lt)) {
                             if (counts.size < 8) {
                                 val r = Rect()
                                 n.getBoundsInScreen(r)
-                                counts.add("count '$lt' b=(${r.left},${r.top}-${r.right},${r.bottom})")
+                                counts.add("count len=${lt.length} b=(${r.left},${r.top}-${r.right},${r.bottom})")
                             }
                         }
                         val label = lt.trim().ifEmpty { lc.trim() }
@@ -3573,12 +3575,17 @@ class PowerBlockService : AccessibilityService() {
                             if (actions.size < 8) {
                                 val r = Rect()
                                 n.getBoundsInScreen(r)
-                                actions.add("action '$label' b=(${r.left},${r.top}-${r.right},${r.bottom})")
+                                val kind = when {
+                                    label.startsWith("like") -> "like"
+                                    label.startsWith("comment") -> "comment"
+                                    else -> "share"
+                                }
+                                actions.add("action kind=$kind len=${label.length} b=(${r.left},${r.top}-${r.right},${r.bottom})")
                             }
                         }
                         val vid = n.viewIdResourceName ?: ""
                         if (vid.isNotEmpty() && (vid.contains("viewer") || vid.contains("player")) && reelsMarkersLower.any { vid.contains(it) }) {
-                            if (viewIds.size < 5) viewIds.add("viewId $vid")
+                            if (viewIds.size < 5) viewIds.add("viewId len=${vid.length}")
                         }
                         for (i in 0 until n.childCount) {
                             try { n.getChild(i)?.let { stack.add(it) } } catch (_: Exception) { }
@@ -3617,7 +3624,7 @@ class PowerBlockService : AccessibilityService() {
                     L.t("buttons", "বোতাম") + ": ${actions.size} • " +
                     L.t("viewer", "ভিউয়ার") + ": " + if (viewIds.isNotEmpty()) L.t("yes", "আছে") else L.t("no", "নেই")
             )
-            while (debugSummary.size > 60) debugSummary.removeAt(0)
+            while (debugSummary.size > 30) debugSummary.removeAt(0)
         } catch (ex: Exception) {
             lines.add("  debug error: ${ex.message}")
         } finally {
@@ -3626,7 +3633,7 @@ class PowerBlockService : AccessibilityService() {
             }
         }
         debugLog.addAll(lines)
-        while (debugLog.size > 120) debugLog.removeAt(0)
+        while (debugLog.size > 60) debugLog.removeAt(0)
     }
 
     /**

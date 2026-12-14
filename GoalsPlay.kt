@@ -690,28 +690,36 @@ object MiniGames {
     /** Best (fewest) moves in memory match, 0 = never played. */
     fun memoryBest(ctx: Context): Int = Store.settings(ctx).getInt("game_memory_best", 0)
 
+    @Synchronized
     fun recordMemory(ctx: Context, moves: Int) {
+        if (moves <= 0) return
         val st = Store.settings(ctx)
         val best = st.getInt("game_memory_best", 0)
-        if (best == 0 || moves < best) st.edit().putInt("game_memory_best", moves).apply()
+        if (best <= 0 || moves < best) st.edit().putInt("game_memory_best", moves).apply()
     }
 
     /** Best (fastest) reaction in ms, 0 = never played. */
     fun reactionBest(ctx: Context): Long = Store.settings(ctx).getLong("game_reaction_best", 0L)
 
+    @Synchronized
     fun recordReaction(ctx: Context, ms: Long) {
+        // build 215: 0 means "never played", so a 0/negative time must
+        // never be stored as the best
+        if (ms <= 0L) return
         val st = Store.settings(ctx)
         val best = st.getLong("game_reaction_best", 0L)
-        if (best == 0L || ms < best) st.edit().putLong("game_reaction_best", ms).apply()
+        if (best <= 0L || ms < best) st.edit().putLong("game_reaction_best", ms).apply()
     }
 
     /** Best (fewest) guesses in number guess, 0 = never played. */
     fun guessBest(ctx: Context): Int = Store.settings(ctx).getInt("game_guess_best", 0)
 
+    @Synchronized
     fun recordGuess(ctx: Context, tries: Int) {
+        if (tries <= 0) return
         val st = Store.settings(ctx)
         val best = st.getInt("game_guess_best", 0)
-        if (best == 0 || tries < best) st.edit().putInt("game_guess_best", tries).apply()
+        if (best <= 0 || tries < best) st.edit().putInt("game_guess_best", tries).apply()
     }
 }
 

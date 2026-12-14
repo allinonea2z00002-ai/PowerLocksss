@@ -364,11 +364,12 @@ class KeepAliveService : Service() {
     }
 
     /**
-     * Restart via an alarm-clock alarm: unlike setExactAndAllowWhileIdle it needs NO
-     * "exact alarms" permission, is always exact, and the system lets the alarm start a
-     * foreground service from the background when it fires. This is the restart that
-     * survives a Recents swipe even when the user never granted exact alarms.
-     * Falls back to the exact/inexact alarm when setAlarmClock throws.
+     * Restart alarm. Build 215 (audit C): when the exact-alarm permission
+     * is granted use setExactAndAllowWhileIdle (no status-bar alarm icon);
+     * only without it fall back to setAlarmClock, which needs no exact
+     * permission, is always exact, and lets the alarm start a foreground
+     * service from the background - the restart that survives a Recents
+     * swipe when exact alarms were never granted.
      */
     private fun scheduleRestart(delayMs: Long) {
         try {
@@ -379,17 +380,21 @@ class KeepAliveService : Service() {
             )
             val am = getSystemService(ALARM_SERVICE) as AlarmManager
             val at = System.currentTimeMillis() + delayMs
+            if (Build.VERSION.SDK_INT < 31 || am.canScheduleExactAlarms()) {
+                try {
+                    am.setExactAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, at, pi)
+                    return
+                } catch (e: Exception) {
+                    Log.e(TAG, "exact restart alarm failed, falling back", e)
+                }
+            }
             try {
                 am.setAlarmClock(AlarmManager.AlarmClockInfo(at, openApp()), pi)
                 return
             } catch (e: Exception) {
                 Log.e(TAG, "setAlarmClock failed, falling back", e)
             }
-            if (Build.VERSION.SDK_INT < 31 || am.canScheduleExactAlarms()) {
-                am.setExactAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, at, pi)
-            } else {
-                am.setAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, at, pi)
-            }
+            am.setAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, at, pi)
         } catch (e: Exception) {
             Log.e(TAG, "scheduleRestart failed", e)
         }
@@ -410,13 +415,21 @@ class KeepAliveService : Service() {
                 )
                 val am = ctx.getSystemService(Context.ALARM_SERVICE) as AlarmManager
                 val at = System.currentTimeMillis() + delayMs
-                try {
-                    am.setAlarmClock(AlarmManager.AlarmClockInfo(at, show), pi)
-                } catch (e: Exception) {
-                    Log.e(TAG, "restartSoon alarm-clock failed", e)
-                    if (Build.VERSION.SDK_INT < 31 || am.canScheduleExactAlarms()) {
+                // build 215: exact alarm first (no alarm icon), alarm-clock fallback
+                var armed = false
+                if (Build.VERSION.SDK_INT < 31 || am.canScheduleExactAlarms()) {
+                    try {
                         am.setExactAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, at, pi)
-                    } else {
+                        armed = true
+                    } catch (e: Exception) {
+                        Log.e(TAG, "restartSoon exact alarm failed", e)
+                    }
+                }
+                if (!armed) {
+                    try {
+                        am.setAlarmClock(AlarmManager.AlarmClockInfo(at, show), pi)
+                    } catch (e: Exception) {
+                        Log.e(TAG, "restartSoon alarm-clock failed", e)
                         am.setAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, at, pi)
                     }
                 }
