@@ -392,11 +392,25 @@ class KeepAliveService : Service() {
      * permission, is always exact, and lets the alarm start a foreground
      * service from the background - the restart that survives a Recents
      * swipe when exact alarms were never granted.
+     *
+     * Build 226 (batch 4): the PendingIntent is getForegroundService,
+     * not getService. A plain getService PendingIntent sent by an alarm
+     * is a background service start, which Android 8+ rejects
+     * (IllegalStateException) and Android 12+ rejects even harder for
+     * foreground-service starts from the background
+     * (ForegroundServiceStartNotAllowedException) - so the restart
+     * alarm could fire and still never bring the service back.
+     * getForegroundService (API 26+, and minSdk is 26) starts it as a
+     * foreground service, and onStartCommand already calls
+     * startForeground first thing. Exact-alarm permission is checked
+     * before setExactAndAllowWhileIdle, with setAlarmClock (no exact
+     * permission needed, always exact) and then inexact as fallbacks,
+     * so no path throws SecurityException on Android 12+.
      */
     private fun scheduleRestart(delayMs: Long) {
         try {
             val intent = Intent(this, KeepAliveService::class.java)
-            val pi = PendingIntent.getService(
+            val pi = PendingIntent.getForegroundService(
                 this, 0, intent,
                 PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
             )
@@ -427,7 +441,7 @@ class KeepAliveService : Service() {
         fun restartSoon(ctx: Context, delayMs: Long) {
             try {
                 val intent = Intent(ctx, KeepAliveService::class.java)
-                val pi = PendingIntent.getService(
+                val pi = PendingIntent.getForegroundService(
                     ctx, 0, intent,
                     PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
                 )
@@ -438,6 +452,8 @@ class KeepAliveService : Service() {
                 val am = ctx.getSystemService(Context.ALARM_SERVICE) as AlarmManager
                 val at = System.currentTimeMillis() + delayMs
                 // build 215: exact alarm first (no alarm icon), alarm-clock fallback
+                // build 226: getForegroundService PI (see scheduleRestart) -
+                // a getService PI from an alarm is a rejected background start
                 var armed = false
                 if (Build.VERSION.SDK_INT < 31 || am.canScheduleExactAlarms()) {
                     try {

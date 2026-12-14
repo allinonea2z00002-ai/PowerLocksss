@@ -6,6 +6,8 @@ import android.animation.ArgbEvaluator
 import android.animation.ValueAnimator
 import android.app.AlertDialog
 import android.content.Context
+import android.content.DialogInterface
+import android.os.Build
 import android.content.res.ColorStateList
 import android.graphics.Canvas
 import android.graphics.Color
@@ -26,6 +28,7 @@ import android.view.Gravity
 import android.view.MotionEvent
 import android.view.View
 import android.view.ViewGroup
+import android.view.accessibility.AccessibilityNodeInfo
 import android.view.animation.Interpolator
 import android.view.animation.LinearInterpolator
 import android.view.animation.PathInterpolator
@@ -173,6 +176,26 @@ fun rounded(color: Int, radius: Float, strokeColor: Int = 0, strokeWidth: Int = 
 
 fun withRipple(bg: Drawable): Drawable = RippleDrawable(ColorStateList.valueOf(tint(C.primary, 46)), bg, null)
 
+/**
+ * Build 226 (batch 4): TalkBack state/role. The app's buttons and
+ * chips are TextViews/LinearLayouts, so TalkBack read them as plain
+ * text with no "button" role and no selected/on-off state. This
+ * delegate reports the Button class; [state] (when given) is set as
+ * the node's stateDescription on Android 11+ (API 30) and appended
+ * to the content description on older versions, so the state is
+ * announced either way.
+ */
+fun View.talkBackButton(label: String, state: String? = null) {
+    contentDescription = if (state != null && Build.VERSION.SDK_INT < 30) "$label, $state" else label
+    accessibilityDelegate = object : View.AccessibilityDelegate() {
+        override fun onInitializeAccessibilityNodeInfo(host: View, info: AccessibilityNodeInfo) {
+            super.onInitializeAccessibilityNodeInfo(host, info)
+            info.className = "android.widget.Button"
+            if (state != null && Build.VERSION.SDK_INT >= 30) info.stateDescription = state
+        }
+    }
+}
+
 /** style: 0 regular, 1 medium, 2 light */
 fun Context.tv(t: String, size: Float = 14f, color: Int = C.text, style: Int = 0): TextView {
     val v = TextView(this)
@@ -203,7 +226,7 @@ fun Context.section(t: String): TextView {
 
 fun Context.primaryBtn(label: String): TextView {
     val v = tv(label, 16f, C.onPrimary, 1)
-    v.contentDescription = label // build 203 (audit B): TalkBack
+    v.talkBackButton(label) // build 203 TalkBack; build 226 button role
     v.isClickable = true
     v.gravity = Gravity.CENTER
     val g = GradientDrawable(GradientDrawable.Orientation.LEFT_RIGHT, intArrayOf(C.primary, C.mint))
@@ -215,7 +238,7 @@ fun Context.primaryBtn(label: String): TextView {
 
 fun Context.outlineBtn(label: String, color: Int): TextView {
     val v = tv(label, 15f, color, 1)
-    v.contentDescription = label
+    v.talkBackButton(label) // build 226: button role for TalkBack
     v.isClickable = true
     v.gravity = Gravity.CENTER
     v.background = withRipple(rounded(Color.TRANSPARENT, dp(16).toFloat(), color, dp(1)))
@@ -225,6 +248,13 @@ fun Context.outlineBtn(label: String, color: Int): TextView {
 
 fun Context.styleChip(v: TextView, selected: Boolean) {
     v.tag = selected
+    // Build 226: announce the selected state, not just the label.
+    // The label is the text itself, so re-styling never stacks states.
+    v.isSelected = selected
+    v.talkBackButton(
+        v.text?.toString() ?: "",
+        if (selected) L.t("selected", "নির্বাচিত") else L.t("not selected", "নির্বাচিত নয়")
+    )
     v.setTextColor(if (selected) C.text else C.textSoft)
     v.background = withRipple(
         rounded(
@@ -238,7 +268,7 @@ fun Context.styleChip(v: TextView, selected: Boolean) {
 
 fun Context.chip(label: String, selected: Boolean): TextView {
     val v = tv(label, 15f, C.textSoft, 1)
-    v.contentDescription = label
+    v.talkBackButton(label) // build 226; styleChip below adds the state
     v.isClickable = true
     v.gravity = Gravity.CENTER
     v.setPadding(dp(6), dp(14), dp(6), dp(14))
@@ -259,7 +289,7 @@ fun Context.bigButton(kind: Ic, label: String, fill: Int, fg: Int, stroke: Int =
     t.letterSpacing = 0.04f
     b.addView(t)
     b.isClickable = true
-    b.contentDescription = label // TalkBack: icon+label button
+    b.talkBackButton(label) // TalkBack: icon+label button (build 226 role)
     b.pressFeedback()
     return b
 }
@@ -285,7 +315,7 @@ fun Context.row(title: String, sub: String? = null, trailing: View? = null, onCl
     if (onClick != null) {
         r.setOnClickListener { onClick() }
         r.background = withRipple(ColorDrawable(Color.TRANSPARENT))
-        r.contentDescription = title // TalkBack
+        r.talkBackButton(title) // TalkBack (build 226: button role)
         r.isClickable = true
     }
     return r
@@ -307,23 +337,60 @@ fun Context.edit(hint: String, number: Boolean): EditText {
 /**
  * Build 203 (audit B): double-tap used to stack the same dialog twice.
  * A second show() within 700 ms while the first dialog is still up
- * returns the first dialog instead of stacking another. Later,
- * deliberate nested dialogs (confirm-over-editor) still work.
+ * returns the first dialog instead of stacking another.
+ *
+ * Build 226 (batch 4): the guard now compares a signature (title +
+ * message + button labels) instead of swallowing EVERY dialog shown
+ * within 700 ms. A deliberate nested dialog - e.g. tapping Save in an
+ * editor and immediately getting its confirm dialog, well inside
+ * 700 ms - has a different title/buttons and must open; only a
+ * same-signature repeat (the double-tap case) is swallowed. A dialog
+ * with no title/message/buttons at all keeps the old behaviour.
  */
 class GuardedDialogBuilder(ctx: Context) :
     AlertDialog.Builder(ctx, android.R.style.Theme_DeviceDefault_Dialog_Alert) {
+    private val sig = StringBuilder()
+    private fun addSig(part: String) { sig.append(part).append('\u0001') }
+
+    override fun setTitle(title: CharSequence?): AlertDialog.Builder {
+        addSig("t:" + (title ?: "")); return super.setTitle(title)
+    }
+    override fun setTitle(titleId: Int): AlertDialog.Builder {
+        addSig("t#$titleId"); return super.setTitle(titleId)
+    }
+    override fun setMessage(message: CharSequence?): AlertDialog.Builder {
+        addSig("m:" + (message ?: "")); return super.setMessage(message)
+    }
+    override fun setMessage(messageId: Int): AlertDialog.Builder {
+        addSig("m#$messageId"); return super.setMessage(messageId)
+    }
+    override fun setPositiveButton(text: CharSequence?, listener: DialogInterface.OnClickListener?): AlertDialog.Builder {
+        addSig("p:" + (text ?: "")); return super.setPositiveButton(text, listener)
+    }
+    override fun setNegativeButton(text: CharSequence?, listener: DialogInterface.OnClickListener?): AlertDialog.Builder {
+        addSig("n:" + (text ?: "")); return super.setNegativeButton(text, listener)
+    }
+    override fun setNeutralButton(text: CharSequence?, listener: DialogInterface.OnClickListener?): AlertDialog.Builder {
+        addSig("u:" + (text ?: "")); return super.setNeutralButton(text, listener)
+    }
+
     override fun show(): AlertDialog {
         val now = android.os.SystemClock.uptimeMillis()
         val prev = lastDialog?.get()
-        if (prev != null && prev.isShowing && now - lastShowAt < 700) return prev
+        val mine = sig.toString()
+        if (prev != null && prev.isShowing && now - lastShowAt < 700 &&
+            (mine.isEmpty() || mine == lastSignature)
+        ) return prev
         val d = super.show()
         lastDialog = java.lang.ref.WeakReference(d)
         lastShowAt = now
+        lastSignature = mine
         return d
     }
     companion object {
         private var lastDialog: java.lang.ref.WeakReference<AlertDialog>? = null
         private var lastShowAt = 0L
+        private var lastSignature = ""
     }
 }
 
@@ -986,8 +1053,33 @@ class PremiumSwitch(ctx: Context) : View(ctx) {
     init {
         isClickable = true
         isFocusable = true
-        contentDescription = "Switch, off" // build 203: TalkBack state
+        updateTalkBack() // build 203 state; build 226 proper node info below
         setOnClickListener { setChecked(!checked) }
+    }
+
+    /** Build 226 (batch 4): real switch semantics for TalkBack.
+     * Before, only an English contentDescription ("Switch, on/off")
+     * was set on a plain View, so TalkBack got no checkable/checked
+     * state and no switch role, and Bengali users heard English.
+     * Now the node reports class Switch, isCheckable and isChecked,
+     * plus a localized stateDescription on API 30+ (the localized
+     * content description carries the state on older versions). */
+    private fun updateTalkBack() {
+        contentDescription = if (checked) {
+            L.t("Switch, on", "সুইচ, চালু")
+        } else {
+            L.t("Switch, off", "সুইচ, বন্ধ")
+        }
+    }
+
+    override fun onInitializeAccessibilityNodeInfo(info: AccessibilityNodeInfo) {
+        super.onInitializeAccessibilityNodeInfo(info)
+        info.className = "android.widget.Switch"
+        info.isCheckable = true
+        info.isChecked = checked
+        if (Build.VERSION.SDK_INT >= 30) {
+            info.stateDescription = if (checked) L.t("on", "চালু") else L.t("off", "বন্ধ")
+        }
     }
 
     fun setCheckedImmediate(v: Boolean) {
@@ -997,14 +1089,14 @@ class PremiumSwitch(ctx: Context) : View(ctx) {
         anim = null
         checked = v
         f = if (v) 1f else 0f
-        contentDescription = if (v) "Switch, on" else "Switch, off"
+        updateTalkBack() // build 226
         invalidate()
     }
 
     private fun setChecked(v: Boolean) {
         if (checked == v) return
         checked = v
-        contentDescription = if (v) "Switch, on" else "Switch, off"
+        updateTalkBack() // build 226
         anim?.cancel()
         val an = ValueAnimator.ofFloat(f, if (v) 1f else 0f)
         an.duration = Motion.MED
@@ -1071,6 +1163,12 @@ class SegmentedControl(
             t.scaleX = s
             t.scaleY = s
             t.setOnClickListener { select(i) }
+            // build 226: TalkBack button role + selected state
+            t.isSelected = i == index
+            t.talkBackButton(
+                l,
+                if (i == index) L.t("selected", "নির্বাচিত") else L.t("not selected", "নির্বাচিত নয়")
+            )
             views.add(t)
             row.addView(t, lp(0, WRAP, weight = 1f))
         }
@@ -1092,6 +1190,14 @@ class SegmentedControl(
         if (i == index) return
         val old = index
         index = i
+        // build 226: keep TalkBack selected states in step
+        for ((j, v) in views.withIndex()) {
+            v.isSelected = j == i
+            v.talkBackButton(
+                v.text?.toString() ?: "",
+                if (j == i) L.t("selected", "নির্বাচিত") else L.t("not selected", "নির্বাচিত নয়")
+            )
+        }
         onPick(i)
         thumb.scaleX = 0.94f
         thumb.scaleY = 0.94f

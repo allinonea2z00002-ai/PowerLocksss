@@ -67,6 +67,13 @@ object FocusTree {
 data class GardenPlant(val kind: String, val variant: Int, val earnedAt: Long)
 
 object Garden {
+    // Build 226 (batch 4): one lock for every read-modify-write.
+    // sync() runs on the UI thread (card build) and from
+    // Store.addSession (lock completion, any thread), and addBonus()
+    // from the wheel - unsynchronized, two of them could read the
+    // same list, each append, and the later save silently dropped
+    // the other's plant (or planted a lock plant twice).
+    private val lock = Any()
     private const val KEY = "garden_plants"
     // Build 217 (audit C): lock plants planted so far, counted apart from
     // the garden list — a wheel bonus plant used to occupy a slot and
@@ -85,7 +92,9 @@ object Garden {
         }
     }
 
-    fun list(ctx: Context): List<GardenPlant> {
+    fun list(ctx: Context): List<GardenPlant> = synchronized(lock) { listLocked(ctx) }
+
+    private fun listLocked(ctx: Context): List<GardenPlant> {
         val out = ArrayList<GardenPlant>()
         var raw: String? = null
         try {
@@ -104,7 +113,12 @@ object Garden {
         return out
     }
 
-    private fun save(ctx: Context, list: List<GardenPlant>) {
+    /** Build 226: plants and the lock-plant count are written in ONE
+     * editor with commit(). Before, save() apply()ed the list and
+     * sync() apply()ed the count separately - a process death between
+     * them (or the async apply never landing) left count and list
+     * disagreeing, so the next sync skipped or duplicated a plant. */
+    private fun save(ctx: Context, list: List<GardenPlant>, lockCount: Int? = null) {
         try {
             val arr = JSONArray()
             for (p in list) {
@@ -114,7 +128,9 @@ object Garden {
                 o.put("t", p.earnedAt)
                 arr.put(o)
             }
-            Store.settings(ctx).edit().putString(KEY, arr.toString()).apply()
+            val ed = Store.settings(ctx).edit().putString(KEY, arr.toString())
+            if (lockCount != null) ed.putInt(KEY_LOCK_COUNT, lockCount)
+            ed.commit()
         } catch (e: Exception) {
             Log.e(TAG, "garden save failed", e)
         }
@@ -122,8 +138,10 @@ object Garden {
 
     /** Top the garden up to one plant per completed lock (capped at MAX).
      * Safe to call on every card build — it writes only when plants are missing. */
-    fun sync(ctx: Context): List<GardenPlant> {
-        val have = list(ctx).toMutableList()
+    fun sync(ctx: Context): List<GardenPlant> = synchronized(lock) { syncLocked(ctx) }
+
+    private fun syncLocked(ctx: Context): List<GardenPlant> {
+        val have = listLocked(ctx).toMutableList()
         val want = Store.focusStats(ctx).completed.coerceAtMost(MAX)
         val prefs = Store.settings(ctx)
         var lockCount = prefs.getInt(KEY_LOCK_COUNT, -1)
@@ -132,7 +150,8 @@ object Garden {
             // old way (garden size, capped at completed locks). From now
             // on bonus plants never consume a lock plant's turn.
             lockCount = minOf(have.size, want)
-            prefs.edit().putInt(KEY_LOCK_COUNT, lockCount).apply()
+            // build 226: migration count lands together with the list
+            save(ctx, have, lockCount)
         }
         if (lockCount >= want) return have
         val now = System.currentTimeMillis()
@@ -143,8 +162,7 @@ object Garden {
             changed = true
         }
         if (changed) {
-            save(ctx, have)
-            prefs.edit().putInt(KEY_LOCK_COUNT, lockCount).apply()
+            save(ctx, have, lockCount) // build 226: one atomic write
         }
         return have
     }
@@ -165,10 +183,10 @@ object Garden {
      * separately). Returns false when the garden is already full, so the
      * caller can say so instead of claiming a plant was added.
      */
-    fun addBonus(ctx: Context, kind: String): Boolean {
-        return try {
-            val have = list(ctx).toMutableList()
-            if (have.size >= MAX) return false
+    fun addBonus(ctx: Context, kind: String): Boolean = synchronized(lock) {
+        try {
+            val have = listLocked(ctx).toMutableList()
+            if (have.size >= MAX) return@synchronized false
             val variant = (System.currentTimeMillis() / 1000 % 5).toInt()
             have.add(GardenPlant(kind, variant, System.currentTimeMillis()))
             save(ctx, have)

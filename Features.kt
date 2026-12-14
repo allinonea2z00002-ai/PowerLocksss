@@ -100,7 +100,7 @@ object Extra {
 
     /** Build number, bumped on every push — shown in Settings so the user can
      * confirm which build is installed. A String because L.num takes a String. */
-    const val BUILD_ID = "225"
+    const val BUILD_ID = "226"
 
     // ---------- extend time (never reduce) ----------
 
@@ -3482,7 +3482,11 @@ private fun MainActivity.showAppBlockPicker(
         }
     )
     val initiallyChosen = HashSet(chosen)
-    var query = ""
+    // Build 226 (batch 4): the search text persists per picker mode -
+    // closing/reopening the dialog or rotating (activity recreated,
+    // dialog reopened) used to lose it and dump the full list again.
+    val searchKey = "picker_search_" + mode
+    var query = Store.settings(this).getString(searchKey, "") ?: ""
     // rows are built once; the search filter only toggles visibility (fast typing)
     val list = LinearLayout(this)
     list.orientation = LinearLayout.VERTICAL
@@ -3632,9 +3636,19 @@ private fun MainActivity.showAppBlockPicker(
         override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) {}
         override fun afterTextChanged(s: Editable?) {
             query = s?.toString() ?: ""
+            // build 226: persist as typed (apply: rotation/process
+            // death right after typing still keeps the last text)
+            Store.settings(this@showAppBlockPicker).edit()
+                .putString(searchKey, query).apply()
             applyFilter()
         }
     })
+    // build 226: restore the persisted search (watcher re-saves the
+    // same value and applyFilter below applies it to the rows)
+    if (query.isNotEmpty()) {
+        search.setText(query)
+        search.setSelection(query.length)
+    }
     val body = LinearLayout(this)
     body.orientation = LinearLayout.VERTICAL
     body.setPadding(dp(20), dp(12), dp(20), dp(4))
@@ -4218,6 +4232,10 @@ private fun MainActivity.showGroupAppPicker(
     val chosen = HashSet<String>(initial)
     val body = LinearLayout(this)
     body.orientation = LinearLayout.VERTICAL
+    // Build 226 (batch 4): persisted search, same as the app-block
+    // picker - reopening/rotating keeps the typed text and filter.
+    val searchKey = "picker_search_group"
+    val savedQuery = Store.settings(this).getString(searchKey, "") ?: ""
     val search = edit(L.t("Search apps", "অ্যাপ খুঁজুন"), false)
     body.addView(search, lp(MATCH, WRAP, l = dp(16), r = dp(16), t = dp(8), b = dp(4)))
     val sv = ScrollView(this)
@@ -4243,16 +4261,26 @@ private fun MainActivity.showGroupAppPicker(
     }
     sv.addView(list)
     body.addView(sv, lp(MATCH, dp(380)))
+    fun applyGroupFilter(raw: String) {
+        val q = raw.trim().lowercase()
+        for ((row, label) in rows) {
+            row.visibility = if (q.isEmpty() || label.contains(q)) View.VISIBLE else View.GONE
+        }
+    }
     search.addTextChangedListener(object : TextWatcher {
         override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) {}
         override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) {}
         override fun afterTextChanged(s: Editable?) {
-            val q = (s?.toString() ?: "").trim().lowercase()
-            for ((row, label) in rows) {
-                row.visibility = if (q.isEmpty() || label.contains(q)) View.VISIBLE else View.GONE
-            }
+            val raw = s?.toString() ?: ""
+            Store.settings(this@showGroupAppPicker).edit()
+                .putString(searchKey, raw).apply() // build 226 persist
+            applyGroupFilter(raw)
         }
     })
+    if (savedQuery.isNotEmpty()) {
+        search.setText(savedQuery) // watcher applies the filter
+        search.setSelection(savedQuery.length)
+    }
     dlg()
         .setTitle(L.t("Choose apps", "অ্যাপ বাছুন"))
         .setView(body)

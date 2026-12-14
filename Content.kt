@@ -210,7 +210,12 @@ data class Capsule(
     val text: String,
     val createdAt: Long,
     val openAt: Long,
-    val opened: Boolean
+    val opened: Boolean,
+    // Build 226 (batch 4): the "ready" notification has been shown.
+    // Without this, an overdue unopened capsule re-notified on every
+    // app open / boot, because rescheduleAll -> schedule -> fire ran
+    // again each time. Default false keeps old saved capsules valid.
+    val notified: Boolean = false
 )
 
 object TimeCapsules {
@@ -238,7 +243,8 @@ object TimeCapsules {
                     out.add(
                         Capsule(
                             o.getLong("id"), o.getString("t"), o.getLong("created"),
-                            o.getLong("open"), o.optBoolean("opened", false)
+                            o.getLong("open"), o.optBoolean("opened", false),
+                            o.optBoolean("notified", false)
                         )
                     )
                 } catch (_: Exception) { continue }
@@ -278,6 +284,12 @@ object TimeCapsules {
         save(ctx, list(ctx).map { if (it.id == id) it.copy(opened = true) else it })
     }
 
+    /** Build 226: record that the ready-notification was shown, so it
+     * is shown exactly once even if the capsule stays unopened. */
+    fun markNotified(ctx: Context, id: Long) {
+        save(ctx, list(ctx).map { if (it.id == id) it.copy(notified = true) else it })
+    }
+
     fun delete(ctx: Context, id: Long) {
         CapsuleAlarms.cancel(ctx, id)
         save(ctx, list(ctx).filter { it.id != id })
@@ -293,6 +305,7 @@ object TimeCapsules {
                 o.put("created", c.createdAt)
                 o.put("open", c.openAt)
                 o.put("opened", c.opened)
+                o.put("notified", c.notified)
                 arr.put(o)
             }
             Store.settings(ctx).edit().putString(KEY, arr.toString()).commit()
@@ -328,7 +341,7 @@ object CapsuleAlarms {
 
     fun schedule(ctx: Context, c: Capsule) {
         try {
-            if (c.opened) return
+            if (c.opened || c.notified) return // build 226: notified once, never again
             if (c.openAt <= Store.realNow(ctx)) { fire(ctx, c.id); return }
             val am = ctx.getSystemService(Context.ALARM_SERVICE) as AlarmManager
             val pi = pending(ctx, c.id)
@@ -359,12 +372,19 @@ object CapsuleAlarms {
         for (c in TimeCapsules.list(ctx)) schedule(ctx, c)
     }
 
-    /** Shows the "your capsule is ready" notification for one capsule. */
+    /** Shows the "your capsule is ready" notification for one capsule.
+     * Build 226: exactly once. Synchronized so the alarm receiver and
+     * a rescheduleAll (boot / app open) racing each other cannot both
+     * pass the notified check and double-notify; the flag is saved
+     * (commit) right after notify() succeeds. If notify() throws, the
+     * flag stays false and a later reschedule retries once more. */
+    @Synchronized
     fun fire(ctx: Context, id: Long) {
         try {
             L.load(ctx)
             val c = TimeCapsules.list(ctx).firstOrNull { it.id == id } ?: return
-            if (c.opened || c.openAt > Store.realNow(ctx)) { schedule(ctx, c); return }
+            if (c.opened || c.notified) return
+            if (c.openAt > Store.realNow(ctx)) { schedule(ctx, c); return }
             val nm = ctx.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
             nm.createNotificationChannel(
                 NotificationChannel(CHANNEL_ID, L.t("Time capsule", "টাইম ক্যাপসুল"), NotificationManager.IMPORTANCE_DEFAULT)
@@ -380,6 +400,7 @@ object CapsuleAlarms {
                 .setAutoCancel(true)
                 .setContentIntent(open)
             nm.notify(NOTIF_ID + (id % 10000).toInt(), nb.build())
+            TimeCapsules.markNotified(ctx, id) // build 226: once only
         } catch (e: Exception) {
             Log.e(TAG, "capsule notify failed", e)
         }

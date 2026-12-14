@@ -410,7 +410,22 @@ class PowerBlockService : AccessibilityService() {
     private val triggersLower = triggers.map { it.lowercase() }
 
     private val prefsListener = SharedPreferences.OnSharedPreferenceChangeListener { _, _ -> readState() }
-    private val hideTask = Runnable { hideOverlay() }
+    // Build 226 (batch 4): overlay hide-timer generations. Every
+    // showBlockOverlay()/showOverlay() bumps its generation and
+    // cancels pending auto-hide timers, and a timer only hides the
+    // overlay if its generation is still current. Before, a guard
+    // overlay's 3 s auto-hide (uninstall/DNS/install/...) stayed
+    // armed when a persistent block (blocked app/site) replaced it
+    // within those 3 s, and then hid the persistent block screen
+    // while the blocked app was still in front - on a static screen
+    // no new accessibility event re-showed it, so the block was gone.
+    private var blockOverlayGen = 0
+    private var blockHideScheduledGen = -1
+    private var shieldGen = 0
+    private var shieldHideScheduledGen = -1
+    private val hideTask = Runnable {
+        if (shieldHideScheduledGen == shieldGen) hideOverlay()
+    }
     private val backAgain = Runnable { try { if (protecting()) performGlobalAction(GLOBAL_ACTION_BACK) } catch (_: Exception) { } }
     private val backAgain2 = Runnable { try { if (protecting()) performGlobalAction(GLOBAL_ACTION_BACK) } catch (_: Exception) { } }
     // Uninstall block: Back is pressed at once (0 ms, build 152 — was 300 ms
@@ -459,6 +474,9 @@ class PowerBlockService : AccessibilityService() {
     private var uninstallHideDeadline = 0L
     private val uninstallOverlayHideChecked = object : Runnable {
         override fun run() {
+            // build 226: a newer overlay superseded this timer - the
+            // screen now up is not the uninstall one, never hide it
+            if (blockHideScheduledGen != blockOverlayGen) return
             try {
                 val labels = uninstallProtectLabels()
                 val stillThere = labels.isNotEmpty() && isUninstallDialogShowing(labels)
@@ -484,7 +502,29 @@ class PowerBlockService : AccessibilityService() {
     // work stops. A 3 s auto-hide means the overlay is never attached
     // for long, so there is normally nothing to leak when the app is
     // swiped away.
-    private val uninstallOverlayHide = Runnable { try { hideBlockOverlay() } catch (_: Exception) { } }
+    private val uninstallOverlayHide = Runnable {
+        // build 226: only hide the overlay this timer was armed for
+        if (blockHideScheduledGen == blockOverlayGen) {
+            try { hideBlockOverlay() } catch (_: Exception) { }
+        }
+    }
+
+    /** Build 226: arm the plain 3 s guard-overlay auto-hide for the
+     * overlay generation currently up (call AFTER showBlockOverlay). */
+    private fun scheduleBlockOverlayHide() {
+        blockHideScheduledGen = blockOverlayGen
+        handler.removeCallbacks(uninstallOverlayHide)
+        handler.removeCallbacks(uninstallOverlayHideChecked)
+        handler.postDelayed(uninstallOverlayHide, 3000)
+    }
+
+    /** Build 226: arm the checked 3 s uninstall auto-hide, same rule. */
+    private fun scheduleBlockOverlayHideChecked() {
+        blockHideScheduledGen = blockOverlayGen
+        handler.removeCallbacks(uninstallOverlayHide)
+        handler.removeCallbacks(uninstallOverlayHideChecked)
+        handler.postDelayed(uninstallOverlayHideChecked, 3000)
+    }
 
     // Crash catcher: if the service process ever dies from an uncaught
     // exception, Android shows "This service is malfunctioning" / "Not
@@ -808,7 +848,27 @@ class PowerBlockService : AccessibilityService() {
             } else if (isBlockOverlayAttached() && e.eventType == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED &&
                 !pkg.contains("systemui") && pkg != packageName && pkg != blockedPkg
             ) {
-                hideBlockOverlay()
+                if (pkg.contains("launcher")) {
+                    // Build 226: Recents is usually the launcher - an
+                    // instant hide here dropped the block screen the
+                    // moment Recents opened, and returning to the
+                    // blocked app from its card did not always fire a
+                    // fresh window event to re-block. Keep the screen
+                    // up briefly: if the user comes back to the
+                    // blocked app it never left; if they stay on
+                    // Home, this check hides it after 1.2 s.
+                    val gen = blockOverlayGen
+                    val forPkg = blockedPkg
+                    handler.postDelayed({
+                        if (blockOverlayGen == gen && blockedPkg == forPkg &&
+                            isBlockOverlayAttached() &&
+                            (lastForegroundPkg?.contains("launcher") == true ||
+                                lastForegroundPkg?.contains("systemui") == true)
+                        ) hideBlockOverlay()
+                    }, 1200)
+                } else {
+                    hideBlockOverlay()
+                }
             }
             // Guard FIRST, outside the else-if routing: Settings (or the
             // installer / security centre) can also sit in the search,
@@ -868,13 +928,17 @@ class PowerBlockService : AccessibilityService() {
             return
         }
         showOverlay()
+        // build 226: remember which shield this check raised - if a
+        // real power-menu block raised a newer one meanwhile, this
+        // callback must not hide that one
+        val raisedGen = shieldGen
         provisionalCheckRunning = true
         PlaceWatcher.isAnyPlaceActiveNow(this) { active ->
             provisionalCheckRunning = false
             if (active == true) {
                 Store.setLocProtecting(this, true)
                 block()
-            } else {
+            } else if (shieldGen == raisedGen) {
                 hideOverlay()
             }
         }
@@ -1719,11 +1783,9 @@ class PowerBlockService : AccessibilityService() {
         uninstallHideDeadline = now + 10000
         handler.removeCallbacks(uninstallBack)
         handler.removeCallbacks(uninstallBackRepeat)
-        handler.removeCallbacks(uninstallOverlayHide)
-        handler.removeCallbacks(uninstallOverlayHideChecked)
         try { performGlobalAction(GLOBAL_ACTION_BACK) } catch (_: Exception) { }
         handler.postDelayed(uninstallBackRepeat, 100)
-        handler.postDelayed(uninstallOverlayHideChecked, 3000)
+        scheduleBlockOverlayHideChecked() // build 226: generation-armed
     }
 
     /**
@@ -1782,8 +1844,7 @@ class PowerBlockService : AccessibilityService() {
         // auto-hide after 3 s (same as the uninstall block screen): the
         // overlay must not stay attached indefinitely, or a Recents swipe
         // leaks it and Android marks the service malfunctioning.
-        handler.removeCallbacks(uninstallOverlayHide)
-        handler.postDelayed(uninstallOverlayHide, 3000)
+        scheduleBlockOverlayHide() // build 226: generation-armed
     }
 
     /**
@@ -1835,8 +1896,7 @@ class PowerBlockService : AccessibilityService() {
         }
         handler.removeCallbacks(userBack)
         handler.postDelayed(userBack, 100)
-        handler.removeCallbacks(uninstallOverlayHide)
-        handler.postDelayed(uninstallOverlayHide, 3000)
+        scheduleBlockOverlayHide() // build 226: generation-armed
     }
 
     /** Build 222 (A3): true when a node text/contentDescription contains
@@ -2328,8 +2388,7 @@ class PowerBlockService : AccessibilityService() {
             handler.removeCallbacks(installBack)
             handler.postDelayed(installBack, 100)
         }
-        handler.removeCallbacks(uninstallOverlayHide)
-        handler.postDelayed(uninstallOverlayHide, 3000)
+        scheduleBlockOverlayHide() // build 226: generation-armed
     }
 
     /**
@@ -2400,8 +2459,7 @@ class PowerBlockService : AccessibilityService() {
         }
         handler.removeCallbacks(appInfoBack)
         handler.postDelayed(appInfoBack, 100)
-        handler.removeCallbacks(uninstallOverlayHide)
-        handler.postDelayed(uninstallOverlayHide, 3000)
+        scheduleBlockOverlayHide() // build 226: generation-armed
     }
 
     private fun onFocusApp(e: AccessibilityEvent) {
@@ -2815,6 +2873,11 @@ class PowerBlockService : AccessibilityService() {
         overlayAttached || (overlay?.isAttachedToWindow == true)
 
     private fun showBlockOverlay(pkg: String, sub: String? = null, titleOverride: String? = null) {
+        // Build 226: this show supersedes every earlier auto-hide
+        // timer (guard callers re-arm theirs right after this call).
+        blockOverlayGen++
+        handler.removeCallbacks(uninstallOverlayHide)
+        handler.removeCallbacks(uninstallOverlayHideChecked)
         hideOverlay() // never stack the power-menu shield under the block screen
         blockedPkg = pkg
         val subText = sub ?: L.t("This app is blocked while the lock runs", "লক চলাকালীন এই অ্যাপ ব্লক করা আছে")
@@ -2875,6 +2938,11 @@ class PowerBlockService : AccessibilityService() {
     }
 
     private fun hideBlockOverlay() {
+        // Build 226: a manual/event hide also disarms pending
+        // auto-hide timers, so they cannot hide the NEXT overlay.
+        blockOverlayGen++
+        handler.removeCallbacks(uninstallOverlayHide)
+        handler.removeCallbacks(uninstallOverlayHideChecked)
         val v = blockOverlay
         if (v == null || !isBlockOverlayAttached()) {
             // nothing is really up: clear the state without touching WindowManager
@@ -4496,6 +4564,8 @@ class PowerBlockService : AccessibilityService() {
     }
 
     private fun showOverlay() {
+        shieldGen++ // build 226: supersede earlier shield timers
+        shieldHideScheduledGen = shieldGen
         handler.removeCallbacks(hideTask)
         handler.postDelayed(hideTask, 1400)
         if (isShieldAttached()) {
@@ -4537,6 +4607,8 @@ class PowerBlockService : AccessibilityService() {
     }
 
     private fun hideOverlay() {
+        shieldGen++ // build 226: stale shield timers/callbacks die here
+        handler.removeCallbacks(hideTask)
         val v = overlay
         if (v == null || !isShieldAttached()) {
             // nothing is really up: clear the flag without touching WindowManager
@@ -4591,18 +4663,68 @@ class PowerBlockService : AccessibilityService() {
 
     override fun onInterrupt() {}
 
-    // Build 107 "not working" fix (2 of 3): the app was just swiped away
-    // from Recents. Hide the block overlay RIGHT NOW — do not wait for
-    // the 3 s auto-hide. If the user swipes within 3 s of an uninstall
-    // block, the overlay is still up, and when Vivo then force-stops
-    // the process the overlay leaks and Android marks the service
-    // "malfunctioning" (then the app's work stops). Hiding it here
-    // closes that gap. onDestroy/onUnbind may never run on a force-stop,
-    // but onTaskRemoved runs on a Recents swipe.
+    // Build 107 "not working" fix (2 of 3) hid both overlays here on
+    // a Recents swipe, so a Vivo force-stop could not leak an attached
+    // overlay. Build 226 (batch 4): that hide was itself a bypass -
+    // swiping PowerLock away from Recents dropped the block screen,
+    // and returning to the blocked app from its Recents card does not
+    // always fire a fresh window event, so nothing re-blocked it.
+    // Now, while a lock (or a daily-limit/guard block) is up, the
+    // overlay STAYS, and restore checks bring it back if the system
+    // detached it during the swipe. The accessibility service is
+    // bound by the system, not by the task, so it normally survives
+    // the swipe; if the process is force-stopped anyway, Android
+    // removes its windows with the process. With no block up, the
+    // old hide-everything behaviour is kept.
     override fun onTaskRemoved(rootIntent: Intent?) {
-        try { hideBlockOverlay() } catch (_: Exception) { }
-        try { hideOverlay() } catch (_: Exception) { }
+        try {
+            val pkg = blockedPkg
+            val keepBlock = isBlockOverlayAttached() && pkg != null &&
+                (protecting() || limitBlockActive)
+            if (keepBlock && pkg != null) {
+                val keepPkg: String = pkg
+                val title = blockOverlayTitle?.text?.toString()
+                val sub = blockOverlaySub?.text?.toString()
+                val wasLimit = limitBlockActive
+                // if the swipe detached the view, put it back (twice:
+                // some phones settle Recents slowly)
+                handler.postDelayed(
+                    { restoreBlockOverlayAfterRecents(keepPkg, title, sub, wasLimit) }, 800
+                )
+                handler.postDelayed(
+                    { restoreBlockOverlayAfterRecents(keepPkg, title, sub, wasLimit) }, 2500
+                )
+            } else {
+                hideBlockOverlay()
+            }
+            // the power shield keeps its own 1.4 s auto-hide while a
+            // lock runs; otherwise take it down as before
+            if (!(isShieldAttached() && protecting())) hideOverlay()
+        } catch (_: Exception) {
+            try { hideBlockOverlay() } catch (_: Exception) { }
+            try { hideOverlay() } catch (_: Exception) { }
+        }
         super.onTaskRemoved(rootIntent)
+    }
+
+    /** Build 226: re-attach the block screen after a Recents swipe
+     * detached it, unless the user has genuinely moved to another
+     * app (then the normal event routing owns the screen). */
+    private fun restoreBlockOverlayAfterRecents(
+        pkg: String, title: String?, sub: String?, wasLimit: Boolean
+    ) {
+        try {
+            if (isBlockOverlayAttached()) return // never left - nothing to do
+            if (!protecting() && !wasLimit) return // block no longer applies
+            val fg = lastForegroundPkg
+            if (fg != null && fg != pkg && fg != packageName &&
+                !fg.contains("systemui") && !fg.contains("launcher")
+            ) return // user is in another app now
+            limitBlockActive = wasLimit
+            showBlockOverlay(pkg, sub, title)
+        } catch (ex: Exception) {
+            Log.e(TAG, "restoreBlockOverlayAfterRecents failed", ex)
+        }
     }
 
     override fun onUnbind(intent: Intent?): Boolean {
