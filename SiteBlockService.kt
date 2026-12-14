@@ -17,9 +17,12 @@ import java.io.FileOutputStream
 import java.net.DatagramPacket
 import java.net.DatagramSocket
 import java.net.InetAddress
+import java.security.SecureRandom
+import java.util.concurrent.ArrayBlockingQueue
 import java.util.concurrent.ConcurrentHashMap
-import java.util.concurrent.Executors
 import java.util.concurrent.ExecutorService
+import java.util.concurrent.ThreadPoolExecutor
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 
 /** Request code for the system VPN-consent dialog (handled in MainActivity). */
@@ -544,7 +547,16 @@ class SiteBlockService : VpnService() {
         val buf = ByteArray(65535)
         // Build 199 (audit A4): bounded pool; the reader thread only
         // copies packets in, so a slow upstream never blocks reading.
-        val pool = Executors.newFixedThreadPool(8)
+        // Build 219 (serious batch 2): the queue is bounded too -
+        // newFixedThreadPool's queue is unbounded, so a query flood
+        // (or a stalled upstream) piled packets up in memory without
+        // limit. 128 queued; beyond that the packet is dropped and
+        // the client retries, as DNS clients do.
+        val pool = ThreadPoolExecutor(
+            8, 8, 0L, TimeUnit.MILLISECONDS,
+            ArrayBlockingQueue(128),
+            ThreadPoolExecutor.DiscardPolicy()
+        )
         dnsPool = pool
         // Fail closed: never answer a query before the blocklist (and,
         // when on, the built-in keywords) are in memory. Queries queue
@@ -851,18 +863,47 @@ class SiteBlockService : VpnService() {
      */
     private fun forwardUpstream(pkt: ByteArray, off: Int, len: Int): ByteArray? {
         val query = pkt.copyOfRange(off, off + len)
+        if (query.size < 12) return null
         val recvBuf = ByteArray(65535)
+        // Build 219 (serious batch 2): DNS reply validation. The old
+        // code accepted the FIRST packet that arrived on the socket
+        // and cached it for 60 s - anyone who could spray UDP at the
+        // ephemeral port (or race the real resolver on a controlled
+        // network) poisoned the cache with arbitrary answers. Now:
+        // the transaction ID sent upstream is randomised (the
+        // client's ID is restored in the answer), and a reply is
+        // accepted only from the exact upstream address/port, with
+        // matching ID, QR bit set, and a question section matching
+        // the query (name, type, class). Invalid packets are
+        // discarded and we keep waiting until the deadline. Only a
+        // validated answer can reach the cache (the caller caches
+        // only what this returns).
+        val clientId0 = query[0]
+        val clientId1 = query[1]
+        val rnd = SecureRandom()
+        query[0] = rnd.nextInt(256).toByte()
+        query[1] = rnd.nextInt(256).toByte()
         for (host in listOf(UPSTREAM_1, UPSTREAM_2)) {
             var sock: DatagramSocket? = null
             try {
                 val addr = InetAddress.getByName(host)
                 sock = DatagramSocket()
                 try { protect(sock) } catch (_: Exception) { }
-                sock.soTimeout = UPSTREAM_TIMEOUT_MS
                 sock.send(DatagramPacket(query, query.size, addr, 53))
-                val recv = DatagramPacket(recvBuf, recvBuf.size)
-                sock.receive(recv)
-                if (recv.length > 0) return recvBuf.copyOfRange(0, recv.length)
+                val deadline = SystemClock.uptimeMillis() + UPSTREAM_TIMEOUT_MS
+                while (true) {
+                    val remain = deadline - SystemClock.uptimeMillis()
+                    if (remain <= 0) break
+                    sock.soTimeout = remain.toInt().coerceAtLeast(1)
+                    val recv = DatagramPacket(recvBuf, recvBuf.size)
+                    sock.receive(recv)
+                    if (recv.address != addr || recv.port != 53) continue
+                    if (!isValidDnsReply(query, recvBuf, recv.length)) continue
+                    val ans = recvBuf.copyOfRange(0, recv.length)
+                    ans[0] = clientId0
+                    ans[1] = clientId1
+                    return ans
+                }
             } catch (e: Exception) {
                 // timeout or network error: try the next upstream
                 Log.e(TAG, "site block upstream $host failed", e)
@@ -871,6 +912,25 @@ class SiteBlockService : VpnService() {
             }
         }
         return null
+    }
+
+    /** True when [reply] (first [len] bytes) is a plausible answer to
+     * [query]: same transaction ID, QR bit set, and - when both
+     * questions parse - the same name/type/class asked. Source
+     * address/port are checked by the caller. An unparsable query
+     * question (forwarded untouched by handlePacket) can only be
+     * checked by ID + QR; such answers are never cached. */
+    private fun isValidDnsReply(query: ByteArray, reply: ByteArray, len: Int): Boolean {
+        if (len < 12 || query.size < 12) return false
+        if (reply[0] != query[0] || reply[1] != query[1]) return false
+        if ((u16(reply, 2) and 0x8000) == 0) return false // QR: must be a response
+        val q = parseQuestion(query, 0, query.size) ?: return true
+        if (u16(reply, 4) < 1) return false // QDCOUNT
+        val r = parseQuestion(reply, 0, len) ?: return false
+        if (r.domain != q.domain || r.qtype != q.qtype) return false
+        // QCLASS: last two bytes of each question section
+        if (q.qEnd < 2 || r.qEnd < 2) return false
+        return u16(query, q.qEnd - 2) == u16(reply, r.qEnd - 2)
     }
 
     /** Builds a DNS response: same ID and question, [rcode], and the given answer records. */

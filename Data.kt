@@ -481,26 +481,101 @@ object NtpTime {
                     // a year behind can be corrected by hand once).
                     // Trade-off: a legitimately far-behind clock gets
                     // its large correction only with 3 agreeing hosts.
-                    val prevFloor = Store.safeLong(Store.lock(ctx), "real_floor", 0)
-                    val jump = realNow - maxOf(wallNow, prevFloor)
-                    val implausible = jump > 366L * 24 * 3600 * 1000 ||
-                        (jump > 7L * 24 * 3600 * 1000 &&
-                            (res.agreeing < 3 || res.distinctAddrs < 3))
+                    // Build 219 (serious batch 2): anti-ratchet. The
+                    // old bound measured the jump against
+                    // max(wall, floor), so setting the clock forward
+                    // first made a fake answer look like a small
+                    // jump, and +6 days per sync ratcheted the floor
+                    // without limit. Now:
+                    // (1) Same-boot anchor: real time must match the
+                    // previous anchor projected by elapsedRealtime
+                    // within 10 min - repeated syncs in one boot can
+                    // never walk the floor forward (or back).
+                    // (2) Advance is measured against prevFloor alone
+                    // (never the wall clock): >7 days needs FOUR
+                    // agreeing answers from four distinct addresses,
+                    // >366 days is refused outright.
+                    // (3) Cumulative debt: unexplained advance with
+                    // fewer than 4 distinct agreeing answers accrues
+                    // into ntp_jump_debt, capped at 7 days total; the
+                    // debt decays 1:1 with verified elapsedRealtime
+                    // between syncs on the same boot, and 4+ distinct
+                    // agreeing answers reset it. Small steps across
+                    // reboots therefore stop at 7 days cumulative.
+                    // (4) Past bound: an answer more than 1 h behind
+                    // the floor, or more than 366 days behind the
+                    // wall clock, is refused (a fake past would
+                    // anchor realNow in the past and stretch a lock).
+                    // Trade-off: a legitimate correction after >7
+                    // days away (phone off / app unused) now needs 4
+                    // of the 6 hosts to answer from distinct
+                    // addresses; on a network where only 2-3 hosts
+                    // answer, that correction is refused until a
+                    // better network is reached. Lock integrity is
+                    // favoured over that case. Residual: a network
+                    // that can fake 4+ distinct addresses can still
+                    // move the floor - unauthenticated NTP cannot
+                    // distinguish that from a long absence.
+                    val lockPrefs = Store.lock(ctx)
+                    val prevFloor = Store.safeLong(lockPrefs, "real_floor", 0)
+                    val nowBoot = Store.currentBootCount(ctx)
+                    val prevElapsed = Store.safeLong(lockPrefs, "ntp_elapsed", 0)
+                    val prevBoot = Store.safeInt(lockPrefs, "ntp_boot", -1)
+                    val prevAtWall = Store.safeLong(lockPrefs, "ntp_at", 0)
+                    val prevOffset = Store.safeLong(lockPrefs, "ntp_offset", 0)
+                    val sameBootAnchor = nowBoot >= 0 && prevBoot == nowBoot &&
+                        prevElapsed > 0 && prevAtWall > 0 && elapsedNow >= prevElapsed
+                    val projected = if (sameBootAnchor)
+                        prevAtWall + prevOffset + (elapsedNow - prevElapsed) else null
+                    val strong = res.agreeing >= 4 && res.distinctAddrs >= 4
+                    // First sync ever has no floor: measure against
+                    // the wall clock instead (era check already
+                    // bounds the answer to 2024..2100).
+                    val advance = if (prevFloor > 0) realNow - prevFloor
+                        else realNow - wallNow
+                    val debtBoot = Store.safeInt(lockPrefs, "ntp_jump_debt_boot", -1)
+                    val debtElapsed = Store.safeLong(lockPrefs, "ntp_jump_debt_elapsed", 0)
+                    val verifiedDecay = if (nowBoot >= 0 && debtBoot == nowBoot &&
+                        debtElapsed > 0 && elapsedNow > debtElapsed)
+                        elapsedNow - debtElapsed else 0L
+                    val debtNow = maxOf(0L,
+                        Store.safeLong(lockPrefs, "ntp_jump_debt", 0) - verifiedDecay)
+                    val unexplained = if (projected != null) 0L
+                        else maxOf(0L, advance)
+                    val implausible =
+                        (projected != null &&
+                            kotlin.math.abs(realNow - projected) > 10L * 60 * 1000) ||
+                        (prevFloor > 0 && realNow < prevFloor - 3600_000L) ||
+                        realNow < wallNow - 366L * 24 * 3600 * 1000 ||
+                        advance > 366L * 24 * 3600 * 1000 ||
+                        (advance > 7L * 24 * 3600 * 1000 && !strong) ||
+                        (!strong && debtNow + unexplained > 7L * 24 * 3600 * 1000)
                     if (implausible) {
-                        Log.e(TAG, "ntp jump refused: jump=$jump agreeing=${res.agreeing} addrs=${res.distinctAddrs}")
+                        Log.e(TAG, "ntp jump refused: advance=$advance debt=$debtNow agreeing=${res.agreeing} addrs=${res.distinctAddrs}")
+                        // Still bank the verified decay so elapsed
+                        // time is not lost (or double-counted).
+                        lockPrefs.edit()
+                            .putLong("ntp_jump_debt", debtNow)
+                            .putLong("ntp_jump_debt_elapsed", elapsedNow)
+                            .putInt("ntp_jump_debt_boot", nowBoot)
+                            .apply()
                     } else {
                     // Build 190: real_floor never moves backwards, and a
                     // session started on untrusted time is repaired
                     // against this first trusted instant BEFORE the
                     // done callbacks run (they may finalize/display it).
                     val floor = maxOf(prevFloor, realNow)
-                    Store.lock(ctx).edit()
+                    lockPrefs.edit()
                         .putLong("ntp_offset", realNow - wallNow)
                         .putLong("ntp_elapsed", elapsedNow)
-                        .putInt("ntp_boot", Store.currentBootCount(ctx))
+                        .putInt("ntp_boot", nowBoot)
                         .putLong("ntp_at", wallNow)
                         .putLong("real_floor", floor)
                         .putString("ntp_last_host", res.host)
+                        .putLong("ntp_jump_debt",
+                            if (strong) 0L else debtNow + unexplained)
+                        .putLong("ntp_jump_debt_elapsed", elapsedNow)
+                        .putInt("ntp_jump_debt_boot", nowBoot)
                         .apply()
                     Store.repairSessionAfterSync(ctx, realNow)
                     }
