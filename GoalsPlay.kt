@@ -108,14 +108,21 @@ object Routine {
         try {
             raw = Store.settings(ctx).getString(KEY_TASKS, "[]")
             val arr = JSONArray(raw ?: "[]")
+            var droppedEntry = false
             for (i in 0 until arr.length()) {
                 try {
                     val o = arr.getJSONObject(i)
                     out.add(RoutineTask(o.getLong("id"), o.getString("t"), o.optLong("c", 0L)))
-                } catch (_: Exception) { continue }
+                } catch (_: Exception) { droppedEntry = true; continue }
             }
+            // A skipped entry would be erased by the next saveTasks:
+            // keep the original raw string recoverable first.
+            if (droppedEntry) backupCorruptJson(Store.settings(ctx), KEY_TASKS, raw)
         } catch (e: Exception) {
-            backupCorruptJson(Store.settings(ctx), KEY_TASKS, raw)
+            // raw stays null when the stored value has the wrong type
+            // (getString itself throws): back up its string form.
+            backupCorruptJson(Store.settings(ctx), KEY_TASKS,
+                raw ?: Store.settings(ctx).all[KEY_TASKS]?.toString())
             Log.e(TAG, "routine tasks read failed", e)
         }
         return out
@@ -183,17 +190,21 @@ object Routine {
             raw = Store.settings(ctx).getString(key, "{}")
             val obj = JSONObject(raw ?: "{}")
             val keys = obj.keys()
+            var droppedEntry = false
             while (keys.hasNext()) {
                 val k = keys.next()
                 try {
                     val arr = obj.getJSONArray(k)
                     val list = ArrayList<Long>()
-                    for (i in 0 until arr.length()) try { list.add(arr.getLong(i)) } catch (_: Exception) { }
+                    for (i in 0 until arr.length()) try { list.add(arr.getLong(i)) } catch (_: Exception) { droppedEntry = true }
                     out[k] = list
-                } catch (_: Exception) { continue }
+                } catch (_: Exception) { droppedEntry = true; continue }
             }
+            // Skipped days/ids would be erased by the next saveIdMap.
+            if (droppedEntry) backupCorruptJson(Store.settings(ctx), key, raw)
         } catch (e: Exception) {
-            backupCorruptJson(Store.settings(ctx), key, raw)
+            backupCorruptJson(Store.settings(ctx), key,
+                raw ?: Store.settings(ctx).all[key]?.toString())
             Log.e(TAG, "routine $key read failed", e)
         }
         return out
@@ -256,6 +267,12 @@ object Routine {
      * the check every 15 minutes). Writes only when the list changed.
      */
     fun snapshotToday(ctx: Context, tasks: List<RoutineTask> = list(ctx)) {
+        // Routine off: never snapshot. Editing tasks or merely viewing
+        // the routine card while off used to record today, so turning
+        // the routine on tomorrow fired a consequence lock for a day
+        // it was never enabled. Enabling snapshots that same day
+        // (setOn writes KEY_ON first), so no coverage is lost.
+        if (!isOn(ctx)) return
         // Untrusted clock: a future-dated snapshot would corrupt the
         // accounting. Deferred until the next trusted check pass.
         if (!Store.realTimeTrusted(ctx)) return
@@ -298,12 +315,16 @@ object Routine {
             raw = Store.settings(ctx).getString(KEY_SETTLED, "{}")
             val obj = JSONObject(raw ?: "{}")
             val keys = obj.keys()
+            var droppedEntry = false
             while (keys.hasNext()) {
                 val k = keys.next()
-                try { out[k] = obj.getString(k) } catch (_: Exception) { continue }
+                try { out[k] = obj.getString(k) } catch (_: Exception) { droppedEntry = true; continue }
             }
+            // A skipped day would be erased by the next markSettled.
+            if (droppedEntry) backupCorruptJson(Store.settings(ctx), KEY_SETTLED, raw)
         } catch (e: Exception) {
-            backupCorruptJson(Store.settings(ctx), KEY_SETTLED, raw)
+            backupCorruptJson(Store.settings(ctx), KEY_SETTLED,
+                raw ?: Store.settings(ctx).all[KEY_SETTLED]?.toString())
             Log.e(TAG, "routine settled read failed", e)
         }
         return out

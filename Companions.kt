@@ -100,12 +100,16 @@ object Garden {
         try {
             raw = Store.settings(ctx).getString(KEY, "[]")
             val arr = JSONArray(raw ?: "[]")
+            var droppedEntry = false
             for (i in 0 until arr.length()) {
                 try {
                     val o = arr.getJSONObject(i)
                     out.add(GardenPlant(o.getString("k"), o.optInt("v", 0), o.optLong("t", 0L)))
-                } catch (_: Exception) { continue }
+                } catch (_: Exception) { droppedEntry = true; continue }
             }
+            // A single corrupt entry must not vanish silently on the
+            // next save - keep the raw list as backup first.
+            if (droppedEntry) backupCorruptJson(Store.settings(ctx), KEY, raw)
         } catch (e: Exception) {
             backupCorruptJson(Store.settings(ctx), KEY, raw)
             Log.e(TAG, "garden read failed", e)

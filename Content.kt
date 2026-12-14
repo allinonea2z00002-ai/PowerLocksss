@@ -58,14 +58,20 @@ object FocusNotes {
         try {
             raw = Store.settings(ctx).getString(KEY, "[]")
             val arr = JSONArray(raw ?: "[]")
+            var droppedEntry = false
             for (i in 0 until arr.length()) {
                 try {
                     val o = arr.getJSONObject(i)
                     out.add(FocusNote(o.getLong("id"), o.getString("t"), o.getLong("time")))
-                } catch (_: Exception) { continue }
+                } catch (_: Exception) { droppedEntry = true; continue }
             }
+            // A skipped note would be erased by the next save.
+            if (droppedEntry) backupCorruptJson(Store.settings(ctx), KEY, raw)
         } catch (e: Exception) {
-            backupCorruptJson(Store.settings(ctx), KEY, raw)
+            // raw stays null when the stored value has the wrong type
+            // (getString itself throws): back up its string form.
+            backupCorruptJson(Store.settings(ctx), KEY,
+                raw ?: Store.settings(ctx).all[KEY]?.toString())
             Log.e(TAG, "focus notes read failed", e)
         }
         return out
@@ -237,6 +243,7 @@ object TimeCapsules {
         try {
             raw = Store.settings(ctx).getString(KEY, "[]")
             val arr = JSONArray(raw ?: "[]")
+            var droppedEntry = false
             for (i in 0 until arr.length()) {
                 try {
                     val o = arr.getJSONObject(i)
@@ -247,10 +254,16 @@ object TimeCapsules {
                             o.optBoolean("notified", false)
                         )
                     )
-                } catch (_: Exception) { continue }
+                } catch (_: Exception) { droppedEntry = true; continue }
             }
+            // A skipped capsule would be erased by the next save
+            // (add/markOpened/markNotified/delete all save this list).
+            if (droppedEntry) backupCorruptJson(Store.settings(ctx), KEY, raw)
         } catch (e: Exception) {
-            backupCorruptJson(Store.settings(ctx), KEY, raw)
+            // raw stays null when the stored value has the wrong type
+            // (getString itself throws): back up its string form.
+            backupCorruptJson(Store.settings(ctx), KEY,
+                raw ?: Store.settings(ctx).all[KEY]?.toString())
             Log.e(TAG, "capsules read failed", e)
         }
         return out

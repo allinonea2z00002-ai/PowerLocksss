@@ -224,27 +224,36 @@ object PdfBooks {
      * Books saved before folders (with a category) land in "সব বই". */
     fun all(ctx: Context): List<PdfBook> {
         val out = ArrayList<PdfBook>()
-        val raw = Store.settings(ctx).getString(KEY, "[]") ?: "[]"
+        var raw: String? = null
         try {
-            val arr = JSONArray(raw)
+            raw = Store.settings(ctx).getString(KEY, "[]")
+            val arr = JSONArray(raw ?: "[]")
+            var droppedEntry = false
             for (i in 0 until arr.length()) {
                 // Build 176: one corrupt entry must not drop the rest
                 try {
                 val o = arr.getJSONObject(i)
-                out.add(
-                    PdfBook(
-                        id = o.optString("id"),
-                        title = o.optString("title"),
-                        fileName = o.optString("file"),
-                        folder = o.optString("folder").ifBlank { ALL_FOLDER },
-                        addedAt = o.optLong("added", 0),
-                        pageCount = o.optInt("pages", 0)
-                    )
+                val book = PdfBook(
+                    id = o.optString("id"),
+                    title = o.optString("title"),
+                    fileName = o.optString("file"),
+                    folder = o.optString("folder").ifBlank { ALL_FOLDER },
+                    addedAt = o.optLong("added", 0),
+                    pageCount = o.optInt("pages", 0)
                 )
-                } catch (_: Exception) { continue }
+                // Entries filtered out below (no id/file) would be
+                // erased by the next save: keep the raw recoverable.
+                if (book.id.isEmpty() || book.fileName.isEmpty()) droppedEntry = true
+                out.add(book)
+                } catch (_: Exception) { droppedEntry = true; continue }
             }
+            if (droppedEntry) backupCorruptJson(Store.settings(ctx), KEY, raw)
         } catch (e: Exception) {
-            backupCorruptJson(Store.settings(ctx), KEY, raw)
+            // raw stays null when the stored value has the wrong type
+            // (getString itself throws, previously escaping all()):
+            // back up its string form instead of crashing/losing it.
+            backupCorruptJson(Store.settings(ctx), KEY,
+                raw ?: Store.settings(ctx).all[KEY]?.toString())
             Log.e(TAG, "pdf books load failed", e)
         }
         return out.filter { it.id.isNotEmpty() && it.fileName.isNotEmpty() }
@@ -276,14 +285,26 @@ object PdfBooks {
     fun folders(ctx: Context): List<String> {
         val out = ArrayList<String>()
         out.add(ALL_FOLDER)
+        var raw: String? = null
         try {
-            val arr = JSONArray(Store.settings(ctx).getString(FOLDERS_KEY, "[]") ?: "[]")
+            raw = Store.settings(ctx).getString(FOLDERS_KEY, "[]")
+            val arr = JSONArray(raw ?: "[]")
+            var droppedEntry = false
             for (i in 0 until arr.length()) {
+                // A non-string/blank entry would be erased by the
+                // next folder save; duplicates/"সব বই" are normal
+                // normalization, not corruption.
+                if (arr.opt(i) !is String) { droppedEntry = true; continue }
                 val f = arr.optString(i).trim()
-                if (f.isNotEmpty() && f != ALL_FOLDER && f !in out) out.add(f)
+                if (f.isEmpty()) { droppedEntry = true; continue }
+                if (f != ALL_FOLDER && f !in out) out.add(f)
             }
+            if (droppedEntry) backupCorruptJson(Store.settings(ctx), FOLDERS_KEY, raw)
         } catch (e: Exception) {
-            backupCorruptJson(Store.settings(ctx), FOLDERS_KEY, Store.settings(ctx).getString(FOLDERS_KEY, null))
+            // Re-reading with getString here used to throw again on a
+            // wrong-type value, crashing out of the catch block.
+            backupCorruptJson(Store.settings(ctx), FOLDERS_KEY,
+                raw ?: Store.settings(ctx).all[FOLDERS_KEY]?.toString())
             Log.e(TAG, "pdf folders load failed", e)
         }
         return out
@@ -373,6 +394,9 @@ object PdfBooks {
                 for (id in ids) if (o.has(id)) { o.remove(id); changed = true }
                 if (changed) prefs.edit().putString(key, o.toString()).commit()
             } catch (_: Exception) {
+                // Corrupt map: this path never overwrites it, but a
+                // later bookmark/progress save would - back it up now.
+                backupCorruptJson(prefs, key, prefs.all[key]?.toString())
             }
         }
     }
@@ -1392,15 +1416,23 @@ private class PdfReader(private val act: MainActivity, private val book: PdfBook
 
     private fun loadIntMap(key: String): MutableMap<String, Int> {
         val m = HashMap<String, Int>()
+        var raw: String? = null
         try {
-            val o = JSONObject(prefs.getString(key, "{}") ?: "{}")
+            raw = prefs.getString(key, "{}")
+            val o = JSONObject(raw ?: "{}")
             val keys = o.keys()
+            var droppedEntry = false
             while (keys.hasNext()) {
                 val k = keys.next()
-                m[k] = o.optInt(k)
+                // optInt silently turned a corrupt value into 0,
+                // which the next saveIntMap then made permanent.
+                try { m[k] = o.getInt(k) } catch (_: Exception) { droppedEntry = true }
             }
+            if (droppedEntry) backupCorruptJson(prefs, key, raw)
         } catch (_: Exception) {
-            backupCorruptJson(prefs, key, prefs.getString(key, null))
+            // Re-reading with getString here used to throw again on a
+            // wrong-type value, crashing out of the catch block.
+            backupCorruptJson(prefs, key, raw ?: prefs.all[key]?.toString())
         }
         return m
     }
@@ -1416,18 +1448,31 @@ private class PdfReader(private val act: MainActivity, private val book: PdfBook
 
     private fun loadBookmarks(): MutableMap<String, MutableSet<Int>> {
         val m = HashMap<String, MutableSet<Int>>()
+        var raw: String? = null
         try {
-            val o = JSONObject(prefs.getString("pdf_bookmarks_v1", "{}") ?: "{}")
+            raw = prefs.getString("pdf_bookmarks_v1", "{}")
+            val o = JSONObject(raw ?: "{}")
             val keys = o.keys()
+            var droppedEntry = false
             while (keys.hasNext()) {
                 val k = keys.next()
                 val set = HashSet<Int>()
-                val arr = o.optJSONArray(k) ?: continue
-                for (i in 0 until arr.length()) set.add(arr.optInt(i))
+                // A non-array value (or non-number page, which optInt
+                // turned into page 0) would be erased/rewritten by
+                // the next saveBookmarks: flag it for backup.
+                val arr = o.optJSONArray(k)
+                if (arr == null) { droppedEntry = true; continue }
+                for (i in 0 until arr.length()) {
+                    try { set.add(arr.getInt(i)) } catch (_: Exception) { droppedEntry = true }
+                }
                 m[k] = set
             }
+            if (droppedEntry) backupCorruptJson(prefs, "pdf_bookmarks_v1", raw)
         } catch (_: Exception) {
-            backupCorruptJson(prefs, "pdf_bookmarks_v1", prefs.getString("pdf_bookmarks_v1", null))
+            // Re-reading with getString here used to throw again on a
+            // wrong-type value, crashing out of the catch block.
+            backupCorruptJson(prefs, "pdf_bookmarks_v1",
+                raw ?: prefs.all["pdf_bookmarks_v1"]?.toString())
         }
         return m
     }
