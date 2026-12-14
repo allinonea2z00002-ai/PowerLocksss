@@ -548,20 +548,52 @@ object NtpTime {
                         else realNow - wallNow
                     val debtBoot = Store.safeInt(lockPrefs, "ntp_jump_debt_boot", -1)
                     val debtElapsed = Store.safeLong(lockPrefs, "ntp_jump_debt_elapsed", 0)
-                    val verifiedDecay = if (nowBoot >= 0 && debtBoot == nowBoot &&
-                        debtElapsed > 0 && elapsedNow > debtElapsed)
-                        elapsedNow - debtElapsed else 0L
+                    // Verified passage since the debt stamp: same boot,
+                    // the elapsed delta; a later boot, this boot's whole
+                    // uptime (the boot itself happened after the stamp).
+                    // Build 227: without the cross-boot credit and the
+                    // unexplained adjustment below, debtNow + advance
+                    // was invariant under waiting (decay -1/day, advance
+                    // +1/day), so once the sum passed 7 days a weak
+                    // (2-3 host) sync could NEVER succeed again, even
+                    // for a legitimate clock. Now waiting booted pays
+                    // the debt down and the waited time is explained,
+                    // while the answer may still lead verified time by
+                    // at most the 7-day cap.
+                    val verifiedDecay = when {
+                        nowBoot >= 0 && debtBoot == nowBoot &&
+                            debtElapsed > 0 && elapsedNow > debtElapsed ->
+                            elapsedNow - debtElapsed
+                        nowBoot >= 0 && debtBoot >= 0 && debtBoot != nowBoot &&
+                            debtElapsed > 0 -> elapsedNow
+                        else -> 0L
+                    }
+                    // A corrupt debt outside 0..7d was never written by
+                    // an accepted sync; clamp it instead of letting a
+                    // huge value refuse every future sync.
                     val debtNow = maxOf(0L,
-                        Store.safeLong(lockPrefs, "ntp_jump_debt", 0) - verifiedDecay)
-                    val unexplained = if (projected != null) 0L
-                        else maxOf(0L, advance)
+                        Store.safeLong(lockPrefs, "ntp_jump_debt", 0)
+                            .coerceIn(0L, 7L * 24 * 3600 * 1000) - verifiedDecay)
+                    // First sync ever measures advance against the
+                    // current wall clock, which moves with waiting —
+                    // subtracting decay there would double-count it.
+                    val unexplained = when {
+                        projected != null -> 0L
+                        prevFloor > 0 -> maxOf(0L, advance - verifiedDecay)
+                        else -> maxOf(0L, advance)
+                    }
                     val implausible =
                         (projected != null &&
                             kotlin.math.abs(realNow - projected) > 10L * 60 * 1000) ||
                         (prevFloor > 0 && realNow < prevFloor - 3600_000L) ||
                         realNow < wallNow - 366L * 24 * 3600 * 1000 ||
                         advance > 366L * 24 * 3600 * 1000 ||
-                        (advance > 7L * 24 * 3600 * 1000 && !strong) ||
+                        // The 7-day bound is on the UNEXPLAINED lead,
+                        // not the raw advance: a same-boot anchor that
+                        // projects exactly (unexplained 0) verifies a
+                        // long advance, and verified waiting explains
+                        // its share of a cross-boot advance.
+                        (unexplained > 7L * 24 * 3600 * 1000 && !strong) ||
                         (!strong && debtNow + unexplained > 7L * 24 * 3600 * 1000)
                     if (implausible) {
                         Log.e(TAG, "ntp jump refused: advance=$advance debt=$debtNow agreeing=${res.agreeing} addrs=${res.distinctAddrs}")
@@ -783,8 +815,16 @@ object Store {
         p.getBoolean("active", false)
     } catch (e: ClassCastException) {
         Log.e(TAG, "prefs type mismatch: active", e)
-        val evidence = safeLong(p, "end", 0) > 0 || safeLong(p, "total", 0) > 0 ||
-            safeLong(p, "ckpt_remaining", -1) >= 0
+        // Build 227: end/total alone are NOT evidence — they stay
+        // behind after a session finishes, so a corrupt flag then
+        // resurrected the finished session (and finalize recorded
+        // it again). The checkpoint is written at start and removed
+        // by clearUnlock on every finish, so its presence is the
+        // running-session marker; a still-future end covers legacy
+        // sessions from before checkpoints existed.
+        val evidence = safeLong(p, "ckpt_remaining", -1) >= 0 ||
+            (safeLong(p, "total", 0) > 0 &&
+                safeLong(p, "end", 0) > System.currentTimeMillis())
         try {
             if (evidence) p.edit().putBoolean("active", true).commit()
             else p.edit().remove("active").apply()
@@ -926,8 +966,47 @@ object Store {
      * only one host answering), and restarted the FULL duration on the
      * first sync after an untrusted start.
      */
+    /**
+     * Build 227: bank verified uptime against the NTP jump debt.
+     * The heartbeat calls checkpointSession every minute or so even
+     * with no session running, so a phone that stays on pays its
+     * debt down continuously instead of only at the next sync —
+     * before, a weak-sync user who rebooted daily accrued a day of
+     * debt per boot and was refused forever once it passed 7 days.
+     * Only elapsedRealtime on the stamp's own boot counts; a boot
+     * change just re-stamps (the sync itself credits this boot's
+     * uptime). Caller holds the Store monitor (checkpointSession).
+     */
+    private fun bankNtpDebtDecay(ctx: Context) {
+        val p = lock(ctx)
+        val debt = safeLong(p, "ntp_jump_debt", 0)
+            .coerceIn(0L, 7L * 24 * 3600 * 1000)
+        if (debt <= 0L) return
+        val boot = currentBootCount(ctx)
+        val elapsedNow = SystemClock.elapsedRealtime()
+        val stampBoot = safeInt(p, "ntp_jump_debt_boot", -1)
+        val stampElapsed = safeLong(p, "ntp_jump_debt_elapsed", 0)
+        if (boot < 0 || stampBoot != boot || stampElapsed <= 0 ||
+            elapsedNow <= stampElapsed) {
+            // No verified interval to bank yet; start measuring from
+            // here on this boot (a later sync still credits uptime).
+            if (boot >= 0 && (stampBoot != boot || stampElapsed <= 0)) {
+                p.edit().putLong("ntp_jump_debt", debt)
+                    .putLong("ntp_jump_debt_elapsed", elapsedNow)
+                    .putInt("ntp_jump_debt_boot", boot).apply()
+            }
+            return
+        }
+        p.edit()
+            .putLong("ntp_jump_debt", maxOf(0L, debt - (elapsedNow - stampElapsed)))
+            .putLong("ntp_jump_debt_elapsed", elapsedNow)
+            .putInt("ntp_jump_debt_boot", boot)
+            .apply()
+    }
+
     @Synchronized
     fun checkpointSession(ctx: Context) {
+        bankNtpDebtDecay(ctx)
         val p = lock(ctx)
         if (!activeFlag(p)) return
         if (rebootedSinceStart(ctx)) {
@@ -936,6 +1015,9 @@ object Store {
             // the stale endElapsed must not be checkpointed as truth.
             if (rebootedSinceStart(ctx)) return
         }
+        // Build 227: never checkpoint a corrupt anchor as truth —
+        // repair it first (bounded), then checkpoint the result.
+        repairCorruptSession(ctx)
         val endElapsed = safeLong(p, "endElapsed", 0)
         if (endElapsed <= 0) return
         val elapsedNow = SystemClock.elapsedRealtime()
@@ -986,6 +1068,120 @@ object Store {
     private fun validCheckpoint(p: SharedPreferences): Long {
         val ckpt = safeLong(p, "ckpt_remaining", -1)
         return if (ckpt in 0..MAX_SESSION_MS) ckpt else -1L
+    }
+
+    /**
+     * Build 227: repair corrupt session anchors, bounded both ways.
+     * resumeAfterReboot already re-anchors after a reboot, but on
+     * the SAME boot nothing validated the anchors: a corrupt
+     * endElapsed far in the future (or startElapsed in the future,
+     * or end huge with anchors zeroed) held the lock indefinitely,
+     * and a corrupt endElapsed in the past / end zeroed opened it
+     * at once even though the checkpoint said time remained.
+     * Sane anchors (start not in the future, duration 10 s..15 d)
+     * are left untouched, except the early-open case: anchors say
+     * expired while a same-boot checkpoint (exact remaining at its
+     * stamp) or a sane wall end says over a minute remains.
+     * Insane anchors are re-anchored from the best remaining
+     * evidence — checkpoint, then sane wall end, then total, then
+     * the bounded 1-hour fallback — never past the 15-day cap.
+     */
+    @Synchronized
+    private fun repairCorruptSession(ctx: Context) {
+        val p = lock(ctx)
+        if (!activeFlag(p)) return
+        val elapsedNow = SystemClock.elapsedRealtime()
+        val startElapsed = safeLong(p, "startElapsed", 0)
+        val endElapsed = safeLong(p, "endElapsed", 0)
+        val boot = currentBootCount(ctx)
+        val anchorsSane = startElapsed in 1..elapsedNow &&
+            endElapsed > startElapsed &&
+            (endElapsed - startElapsed) in 10_000L..MAX_SESSION_MS
+        // Fast path: sane anchors with time left need no repair and
+        // no further prefs/boot-count reads (sessionTimeLeft runs
+        // on the accessibility thread).
+        if (anchorsSane && endElapsed > elapsedNow) return
+        val ckpt = validCheckpoint(p)
+        val ckptElapsed = safeLong(p, "ckpt_elapsed", 0)
+        // Exact remaining implied by a same-boot checkpoint stamp.
+        val ckptExpected: Long? =
+            if (ckpt >= 0 && boot >= 0 && safeInt(p, "ckpt_boot", -2) == boot &&
+                ckptElapsed in 1..elapsedNow)
+                ckpt - (elapsedNow - ckptElapsed) else null
+        val total = validSessionTotal(ctx, p)
+        val wallStart = safeLong(p, "start", 0)
+        val wallEnd = safeLong(p, "end", 0)
+        val wallSane = wallStart > 0 && wallEnd > wallStart &&
+            (wallEnd - wallStart) in 10_000L..MAX_SESSION_MS
+        val wallRemaining = if (wallSane) wallEnd - realNow(ctx) else -1L
+        val wallCap = when {
+            total > 0 -> total
+            realTimeTrusted(ctx) -> MAX_SESSION_MS
+            else -> CORRUPT_SESSION_FALLBACK_MS
+        }
+
+        fun reanchor(remainingRaw: Long) {
+            val remaining = remainingRaw.coerceIn(0, MAX_SESSION_MS)
+            val effTotal = when {
+                total > 0 -> maxOf(total, remaining)
+                remaining > 0 -> remaining
+                else -> CORRUPT_SESSION_FALLBACK_MS
+            }.coerceAtMost(MAX_SESSION_MS)
+            val wallBase = realNow(ctx)
+            var startWall = wallBase + remaining - effTotal
+            if (boot < 0) {
+                // No boot count: rebootedSinceStart falls back to
+                // start-vs-boot-time, so an old start would
+                // re-trigger resume/repair on every check.
+                val bootWall = System.currentTimeMillis() - elapsedNow
+                if (startWall < bootWall) startWall = bootWall
+            }
+            val e = p.edit()
+                .putLong("startElapsed", elapsedNow)
+                .putLong("endElapsed", elapsedNow + remaining)
+                .putInt("boot_count", boot)
+                .putLong("ckpt_remaining", remaining)
+                .putLong("ckpt_elapsed", elapsedNow)
+                .putInt("ckpt_boot", boot)
+                .putLong("total", effTotal)
+                .putLong("start", startWall)
+                .putLong("end", wallBase + remaining)
+            if (safeBool(p, "u_locked", true) &&
+                safeLong(p, "u_locked_since", 0) > 0) {
+                e.putLong("u_locked_since", System.currentTimeMillis())
+            }
+            e.commit()
+            Log.e(TAG, "corrupt session anchors repaired: remaining=$remaining")
+        }
+
+        if (anchorsSane) {
+            if (endElapsed - elapsedNow > 0) return
+            // Anchors say expired: only a checkpoint / wall end that
+            // clearly disagrees proves corruption (a legit expiry
+            // has both at ~0 too) — then fail closed on that proof.
+            val expected = ckptExpected
+            when {
+                expected != null && expected > 60_000L -> reanchor(expected)
+                expected == null && wallRemaining > 60_000L ->
+                    reanchor(minOf(wallRemaining, wallCap))
+                else -> Unit
+            }
+            return
+        }
+        val remaining = when {
+            ckptExpected != null -> maxOf(0L, ckptExpected)
+            ckpt >= 0 -> ckpt
+            wallRemaining in 1..MAX_SESSION_MS ->
+                minOf(wallRemaining, wallCap)
+            // Sane wall window already past, anchors corrupt: could
+            // be a real expiry or a moved clock — bounded fallback,
+            // never the full total re-served, never instant open.
+            wallSane && total > 0 ->
+                minOf(total, CORRUPT_SESSION_FALLBACK_MS)
+            total > 0 -> total
+            else -> CORRUPT_SESSION_FALLBACK_MS
+        }
+        reanchor(remaining)
     }
 
     /**
@@ -1134,8 +1330,15 @@ object Store {
             val e = p.edit().putBoolean("start_untrusted", false)
                 .putLong("total", total) // build 224: repaired total written back
             if (remaining > 0) {
+                // Build 227: rewrite the elapsed anchors too — a
+                // corrupt endElapsed was capped for the wall end
+                // but left in place, so sessionTimeLeft still
+                // judged by the corrupt anchor and could trap.
                 e.putLong("end", realNow + remaining)
                     .putLong("start", realNow + remaining - total)
+                    .putLong("startElapsed", elapsedNow)
+                    .putLong("endElapsed", elapsedNow + remaining)
+                    .putInt("boot_count", currentBootCount(ctx))
                     .putLong("ckpt_remaining", remaining)
                     .putLong("ckpt_elapsed", elapsedNow)
                     .putInt("ckpt_boot", currentBootCount(ctx))
@@ -1177,6 +1380,7 @@ object Store {
         val p = lock(ctx)
         if (!activeFlag(p)) return 0
         resumeAfterReboot(ctx) // build 193: re-anchor after a reboot first
+        repairCorruptSession(ctx) // build 227: bounded corrupt anchors
         val endElapsed = safeLong(p, "endElapsed", 0)
         val startElapsed = safeLong(p, "startElapsed", 0)
         if (endElapsed > 0 && startElapsed > 0 && !rebootedSinceStart(ctx)) {
@@ -1210,6 +1414,7 @@ object Store {
         val p = lock(ctx)
         if (!activeFlag(p)) return false
         resumeAfterReboot(ctx) // build 193: re-anchor after a reboot first
+        repairCorruptSession(ctx) // build 227: bounded corrupt anchors
         val endElapsed = safeLong(p, "endElapsed", 0)
         val startElapsed = safeLong(p, "startElapsed", 0)
         if (endElapsed > 0 && startElapsed > 0) {
@@ -1245,6 +1450,11 @@ object Store {
         val p = lock(ctx)
         if (!activeFlag(p)) return
         resumeAfterReboot(ctx) // build 193: re-anchor after a reboot first
+        // Build 227: repair before the NTP hold / expiry judgement —
+        // corrupt anchors (zeroed startElapsed) made needsNtpCheck
+        // false and sessionTimeLeft judge by a corrupt end, opening
+        // the lock at once instead of holding for network time.
+        repairCorruptSession(ctx)
         val end = safeLong(p, "end", 0)
         // Build 111: after a reboot the wall clock is the fallback — but if
         // the clock was changed, it lies. Wait for the network time instead
@@ -1424,6 +1634,16 @@ object Store {
         startInside: Boolean = true
     ): Boolean {
         if (isActive(ctx)) return false
+        // Build 227: isActive finalizes an expired session and its
+        // schedule catch-up may start a schedule lock in the same
+        // call — that new lock is then active and the check above
+        // refuses. But a session finalize could not claim (held
+        // for NTP, corrupt anchors) reads not-active while its
+        // flag is still set; starting here would silently
+        // overwrite that unfinalized session (e.g. the schedule
+        // catch-up lock) with the new one. Fail closed instead:
+        // an unfinalized session is never overwritten.
+        if (activeFlag(lock(ctx))) return false
         // Build 157: one lock at a time (user rule) — while the location
         // lock is protecting, no session can be given on top of it. The
         // three systems (time / location / either) all block the same;
@@ -1567,7 +1787,22 @@ object Store {
      */
     @Synchronized
     fun stopSession(ctx: Context, force: Boolean = false) {
+        // Build 227: identity guard. isActive finalizes an expired
+        // session and schedule catch-up may start a NEW schedule
+        // lock inside that call; without this, the stop aimed at
+        // the old session then stopped (and suppressed) the new
+        // schedule lock it never meant to touch. A repair/resume
+        // re-anchor can also change the identity once — the stop
+        // is refused that once and works on the next press.
+        val before = lock(ctx)
+        val beforeStart = safeLong(before, "start", 0)
+        val beforeStartElapsed = safeLong(before, "startElapsed", 0)
+        val beforeSrc = safeStringOr(before, "src", "manual") ?: "manual"
         if (!isActive(ctx)) return
+        val after = lock(ctx)
+        if (safeLong(after, "start", 0) != beforeStart ||
+            safeLong(after, "startElapsed", 0) != beforeStartElapsed ||
+            (safeStringOr(after, "src", "manual") ?: "manual") != beforeSrc) return
         if (!force && safeBool(lock(ctx), "s_strict", false)) return
         val p = lock(ctx)
         val now = System.currentTimeMillis()
@@ -2122,16 +2357,57 @@ object Store {
      * Adding a schedule and enabling a disabled one (strengthening)
      * stay allowed. Callers toast + refresh on false.
      */
+    // Build 227: @Synchronized on the Store monitor, the same one
+    // startSession/stopSession/finalize hold. Before, the freeze
+    // check and the write were not atomic: a lock could start
+    // between "not active" and the write, and the weakened
+    // schedules landed inside the running lock.
+    @Synchronized
     fun saveSchedules(ctx: Context, list: List<Schedule>): Boolean {
         // Build 224: never persist a corrupt schedule (see isValidSchedule).
-        val clean = list.filter { isValidSchedule(it) }
+        var clean = list.filter { isValidSchedule(it) }
         if (isActive(ctx) || isLocProtecting(ctx)) {
             val old = schedules(ctx)
+            // Build 227: multiset match, not firstOrNull by id. With
+            // duplicate ids (same-millisecond creation or corrupt
+            // data) firstOrNull let one matching copy vouch for
+            // every old schedule sharing the id, so a duplicate
+            // window could be deleted/edited/disabled under freeze.
+            // Each old schedule must consume a distinct new entry
+            // with the same id and window, not disabled if it was on.
+            val remaining = clean.toMutableList()
             for (o in old) {
-                val n = clean.firstOrNull { it.id == o.id } ?: return false // deleted
-                val sameWindow = n.days == o.days && n.startMin == o.startMin && n.endMin == o.endMin
-                if (!sameWindow) return false // edited
-                if (o.enabled && !n.enabled) return false // disabled
+                val idx = remaining.indexOfFirst {
+                    it.id == o.id && it.days == o.days &&
+                        it.startMin == o.startMin && it.endMin == o.endMin &&
+                        (!o.enabled || it.enabled)
+                }
+                if (idx < 0) return false // deleted, edited or disabled
+                remaining.removeAt(idx)
+            }
+            // Extras are additions (strengthening). They must not
+            // reuse an existing id or duplicate each other: a
+            // same-id decoy makes later edit/delete/toggle by id
+            // ambiguous and can mask a weakening.
+            val oldIds = old.map { it.id }.toSet()
+            if (remaining.any { it.id in oldIds }) return false
+            if (remaining.map { it.id }.distinct().size != remaining.size) return false
+        } else {
+            // Not frozen: give later duplicate ids fresh ids instead
+            // of persisting the ambiguity. Windows are preserved;
+            // only the identity is repaired.
+            val seen = HashSet<Long>()
+            var nextId = maxOf(
+                clean.maxOfOrNull { it.id } ?: 0L,
+                System.currentTimeMillis()
+            )
+            clean = clean.map {
+                if (seen.add(it.id)) it else {
+                    var fresh = nextId + 1
+                    while (!seen.add(fresh)) fresh++
+                    nextId = fresh
+                    it.copy(id = fresh)
+                }
             }
         }
         val arr = JSONArray()
@@ -2144,8 +2420,9 @@ object Store {
             o.put("on", x.enabled)
             arr.put(o)
         }
-        settings(ctx).edit().putString("schedules", arr.toString()).apply()
-        return true
+        // commit, not apply: the freeze decision and the write it
+        // approved must both survive sudden power loss together.
+        return settings(ctx).edit().putString("schedules", arr.toString()).commit()
     }
 }
 

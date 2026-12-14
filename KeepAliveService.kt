@@ -61,7 +61,76 @@ class KeepAliveService : Service() {
         val busy = try {
             Store.isActive(this) || Store.isLocProtecting(this)
         } catch (e: Exception) { true }
+        // Build 226 (batch 5): handler delays run on the uptime
+        // clock, which PAUSES in deep sleep — so during a long
+        // sleep no heartbeat/checkpoint was written, and a reboot
+        // or power loss before the next wake resumed from the
+        // pre-sleep checkpoint, re-serving the whole sleep. While
+        // busy, also arm an ELAPSED_REALTIME_WAKEUP alarm (that
+        // clock includes sleep) so the checkpoint stays fresh;
+        // whichever of handler/alarm fires first reschedules both.
+        // Idle cancels the alarm: no wake-ups with no lock running.
+        handler.removeCallbacks(heartbeatTask)
         handler.postDelayed(heartbeatTask, if (busy) 60_000 else 300_000)
+        if (busy) scheduleHeartbeatAlarm() else cancelHeartbeatAlarm()
+    }
+
+    /** Last notification shown, re-posted as-is on an alarm heartbeat
+     * so waking from sleep does not flash a minimal notification. */
+    private var lastNotification: Notification? = null
+
+    private fun minimalNotification(): Notification =
+        Notification.Builder(this, "powerlock")
+            .setSmallIcon(android.R.drawable.ic_lock_lock)
+            .setContentTitle("PowerLock 2")
+            .setOngoing(true)
+            .build()
+
+    private fun heartbeatPendingIntent(): PendingIntent =
+        PendingIntent.getForegroundService(
+            this, 7,
+            Intent(this, KeepAliveService::class.java).setAction(ACTION_HEARTBEAT),
+            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
+        )
+
+    /**
+     * Wake-up heartbeat alarm, 65 s out on the elapsed-realtime
+     * clock (includes deep sleep, unlike the handler's uptime
+     * clock). 65 s, not 60, so checkpointSession's once-a-minute
+     * throttle has always expired when the alarm fires. While the
+     * phone is awake the 60 s handler heartbeat fires first and
+     * pushes this alarm out, so it only ever fires after sleep.
+     * Exact when the permission is granted (same pattern as
+     * scheduleRestart); in Doze the system still quotas
+     * allow-while-idle alarms to roughly one per 9 minutes, so in
+     * deep Doze the checkpoint can be that old — bounded, instead
+     * of the whole sleep being re-served after a reboot.
+     */
+    private fun scheduleHeartbeatAlarm() {
+        try {
+            val am = getSystemService(ALARM_SERVICE) as AlarmManager
+            val at = SystemClock.elapsedRealtime() + 65_000L
+            if (Build.VERSION.SDK_INT < 31 || am.canScheduleExactAlarms()) {
+                try {
+                    am.setExactAndAllowWhileIdle(AlarmManager.ELAPSED_REALTIME_WAKEUP, at, heartbeatPendingIntent())
+                    return
+                } catch (e: Exception) {
+                    Log.e(TAG, "exact heartbeat alarm failed, falling back", e)
+                }
+            }
+            am.setAndAllowWhileIdle(AlarmManager.ELAPSED_REALTIME_WAKEUP, at, heartbeatPendingIntent())
+        } catch (e: Exception) {
+            Log.e(TAG, "heartbeat alarm failed", e)
+        }
+    }
+
+    private fun cancelHeartbeatAlarm() {
+        try {
+            val am = getSystemService(ALARM_SERVICE) as AlarmManager
+            am.cancel(heartbeatPendingIntent())
+        } catch (e: Exception) {
+            Log.e(TAG, "heartbeat alarm cancel failed", e)
+        }
     }
 
     private val smallIcon: Icon by lazy { buildStatusIcon() }
@@ -204,6 +273,20 @@ class KeepAliveService : Service() {
             nm.createNotificationChannel(
                 NotificationChannel("powerlock", "PowerLock 2", NotificationManager.IMPORTANCE_LOW)
             )
+            // Build 226 (batch 5): wake-up heartbeat alarm (deep
+            // sleep paused the handler). Go foreground first with
+            // the notification already showing (no flash), then
+            // refresh — finalizes a lock that expired during sleep
+            // and re-arms the finish task from the real remaining
+            // time — and write a fresh checkpoint via onHeartbeat,
+            // which reschedules handler + alarm (or cancels the
+            // alarm when the lock is over).
+            if (intent?.action == ACTION_HEARTBEAT) {
+                goForeground(lastNotification ?: minimalNotification())
+                refresh()
+                onHeartbeat()
+                return START_STICKY
+            }
             // Build 198 (audit A9): go foreground FIRST with a minimal
             // notification. Started via startForegroundService, Android
             // kills the process if startForeground is not called in
@@ -211,13 +294,7 @@ class KeepAliveService : Service() {
             // sync, icon building) that could throw or stall before
             // reaching its own startForeground at the end. refresh()
             // replaces this notification with the real one.
-            goForeground(
-                Notification.Builder(this, "powerlock")
-                    .setSmallIcon(android.R.drawable.ic_lock_lock)
-                    .setContentTitle("PowerLock 2")
-                    .setOngoing(true)
-                    .build()
-            )
+            goForeground(minimalNotification())
             val done = NotificationChannel("powerlock_done", "Session finished", NotificationManager.IMPORTANCE_HIGH)
             done.enableVibration(true)
             nm.createNotificationChannel(done)
@@ -341,7 +418,9 @@ class KeepAliveService : Service() {
             b.setContentTitle(L.t("PowerLock 2 is ready", "PowerLock 2 প্রস্তুত"))
                 .setContentText(L.t("Protection is off", "প্রটেকশন বন্ধ আছে"))
         }
-        goForeground(b.build())
+        val shown = b.build()
+        lastNotification = shown // alarm heartbeat re-posts this as-is (build 226)
+        goForeground(shown)
         LockWidget.refresh(this) // the notification and the widget show the same state
     }
 
@@ -437,6 +516,9 @@ class KeepAliveService : Service() {
     }
 
     companion object {
+        /** Wake-up heartbeat alarm action (build 226, deep-sleep checkpoint). */
+        private const val ACTION_HEARTBEAT = "com.powerlock.app.HEARTBEAT"
+
         /** Any component (Watchdog, accessibility service, receiver) can ask for a restart. */
         fun restartSoon(ctx: Context, delayMs: Long) {
             try {

@@ -76,6 +76,17 @@ class SiteBlockService : VpnService() {
         // deadlock lock-end against a heartbeat sync.
         private val syncLock = Any()
 
+        // Build 226 (batch 5): decision generation, bumped under
+        // syncLock by every applied start/stop decision. sync()
+        // computes `want` from Store BEFORE taking syncLock (see
+        // above), so a heartbeat sync could compute want=true, lose
+        // the race to lock-end's stopIfRunning, then still start
+        // the VPN after the lock ended. sync() now snapshots this
+        // before computing and only applies its decision if the
+        // generation is unchanged; otherwise it recomputes fresh.
+        @Volatile
+        private var syncGeneration = 0L
+
         /** Virtual DNS server: the only address routed into the tunnel. */
         private const val DNS_IP = "10.0.0.1"
 
@@ -342,32 +353,56 @@ class SiteBlockService : VpnService() {
         // Build 218: Store is consulted BEFORE taking syncLock and
         // the lock is held only for the decision itself (see
         // syncLock) — no lock-ordering inversion with Store.
+        // Build 226 (batch 5): that ordering left a stale-`want`
+        // race — `want` computed before lock-end could be applied
+        // after it. The generation snapshot closes it without ever
+        // calling Store under syncLock: if any decision (above all
+        // lock-end's stop) landed while `want` was being computed,
+        // recompute instead of applying the stale value. Start/stop
+        // calls stay INSIDE syncLock so the system receives them in
+        // decision order.
         fun sync(ctx: Context, reload: Boolean = false) {
             try {
-                // Build 159: an armed session is not locking yet — no VPN until it engages.
-                // Permission revoked: want=false, we stop cleanly; when it
-                // returns, the heartbeat sync starts us again. The lock
-                // itself is never touched here.
-                val want = Extra.siteOn(ctx) && Store.isSessionProtecting(ctx) && vpnGranted(ctx)
-                val sessStart = Store.safeLong(Store.lock(ctx), "start", 0L)
-                if (want) preloadBlocklist(ctx) // warm the list before the tunnel answers
-                synchronized(syncLock) {
-                    // a NEW lock never inherits the old lock's backoff
-                    if (sessStart != backoffSessionStart) {
-                        backoffSessionStart = sessStart
-                        failCount = 0; lastFailAt = 0L
+                while (true) {
+                    val gen = syncGeneration
+                    // Build 159: an armed session is not locking yet — no VPN until it engages.
+                    // Permission revoked: want=false, we stop cleanly; when it
+                    // returns, the heartbeat sync starts us again. The lock
+                    // itself is never touched here.
+                    val want = Extra.siteOn(ctx) && Store.isSessionProtecting(ctx) && vpnGranted(ctx)
+                    val sessStart = Store.safeLong(Store.lock(ctx), "start", 0L)
+                    if (want) preloadBlocklist(ctx) // warm the list before the tunnel answers
+                    val applied = synchronized(syncLock) {
+                        if (syncGeneration != gen) {
+                            false // a newer decision landed: `want` may be stale, recompute
+                        } else {
+                            syncGeneration++
+                            // a NEW lock never inherits the old lock's backoff
+                            if (sessStart != backoffSessionStart) {
+                                backoffSessionStart = sessStart
+                                failCount = 0; lastFailAt = 0L
+                            }
+                            // Permanent establish failure: back off heartbeat retries
+                            // (max 1 per 5 min after 3 fails; reload/user action bypasses).
+                            val backedOff = want && !reload && failCount >= 3 &&
+                                System.currentTimeMillis() - lastFailAt < 300_000L
+                            if (!backedOff) {
+                                if (want) {
+                                    // only start when not already running: re-starting a
+                                    // healthy tunnel every heartbeat could kill it
+                                    if (!isRunning || reload) ctx.startForegroundService(Intent(ctx, SiteBlockService::class.java))
+                                } else {
+                                    // Unconditional: also cancels a start that is
+                                    // still pending delivery (isRunning not yet
+                                    // true) — stopService is harmless when the
+                                    // service is not running at all.
+                                    ctx.stopService(Intent(ctx, SiteBlockService::class.java))
+                                }
+                            }
+                            true
+                        }
                     }
-                    // Permanent establish failure: back off heartbeat retries
-                    // (max 1 per 5 min after 3 fails; reload/user action bypasses).
-                    if (want && !reload && failCount >= 3 &&
-                        System.currentTimeMillis() - lastFailAt < 300_000L) return
-                    if (want) {
-                        // only start when not already running: re-starting a
-                        // healthy tunnel every heartbeat could kill it
-                        if (!isRunning || reload) ctx.startForegroundService(Intent(ctx, SiteBlockService::class.java))
-                    } else if (isRunning) {
-                        ctx.stopService(Intent(ctx, SiteBlockService::class.java))
-                    }
+                    if (applied) return
                 }
             } catch (e: Exception) {
                 Log.e(TAG, "site block sync failed", e)
@@ -378,7 +413,17 @@ class SiteBlockService : VpnService() {
         fun stopIfRunning(ctx: Context) {
             try {
                 synchronized(syncLock) {
-                    if (isRunning) ctx.stopService(Intent(ctx, SiteBlockService::class.java))
+                    // Invalidate any sync that computed want=true
+                    // before this stop: it must recompute, not start
+                    // the VPN after the lock has ended.
+                    syncGeneration++
+                    // Unconditional (build 226): a start may still be
+                    // pending delivery with isRunning still false;
+                    // gating on isRunning let that start bring the
+                    // tunnel up after lock-end. stopService enqueued
+                    // after it destroys the service right after its
+                    // onStartCommand, and is a no-op if never started.
+                    ctx.stopService(Intent(ctx, SiteBlockService::class.java))
                 }
             } catch (e: Exception) {
                 Log.e(TAG, "site block stop failed", e)
@@ -434,6 +479,17 @@ class SiteBlockService : VpnService() {
             // within seconds on EVERY start - the already-running and
             // not-needed early returns below crashed the app
             startAsForeground()
+            // Build 226 (batch 5): re-check the lock BEFORE the
+            // already-running early return. A start delivered after
+            // lock-end (stale sync, reload racing the stop) used to
+            // hit `running.get()` and return START_STICKY without
+            // ever re-checking, leaving the tunnel up with no lock.
+            // No syncLock is held here, so calling Store is safe.
+            if (!Extra.siteOn(this) || !Store.isSessionProtecting(this)) {
+                running.set(false); isRunning = false
+                stopSelf() // onDestroy closes the tunnel if one is up
+                return START_NOT_STICKY
+            }
             blocked = Extra.siteDomains(this)
             keywords = Extra.siteKeywords(this)
             kwOn = Extra.siteKwOn(this)
@@ -443,11 +499,6 @@ class SiteBlockService : VpnService() {
             ensureBlocklistLoaded(this)
             KeywordBlock.preload(this)
             if (running.get()) return START_STICKY // already up: the list is refreshed, nothing else to do
-            if (!Extra.siteOn(this) || !Store.isSessionProtecting(this)) {
-                running.set(false); isRunning = false
-                stopSelf()
-                return START_NOT_STICKY
-            }
             if (!establishTunnel()) {
                 running.set(false); isRunning = false
                 failCount++; lastFailAt = System.currentTimeMillis()
