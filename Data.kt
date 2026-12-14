@@ -684,6 +684,116 @@ object Store {
     }
 
     /**
+     * Build 193 (audit A8): remaining-time checkpoint. While a session
+     * runs on this boot, the remaining time is written to prefs about
+     * once a minute (KeepAlive heartbeat) with commit(), so it survives
+     * a sudden power loss. After a reboot the countdown resumes from
+     * the last checkpoint on the new boot's elapsed clock — see
+     * resumeAfterReboot. Time with the phone off is not counted, and
+     * at most the last minute served is re-served: fail-closed, but
+     * bounded. The old behaviour held the session active forever when
+     * no NTP answer arrived after a reboot (offline / UDP 123 blocked /
+     * only one host answering), and restarted the FULL duration on the
+     * first sync after an untrusted start.
+     */
+    @Synchronized
+    fun checkpointSession(ctx: Context) {
+        val p = lock(ctx)
+        if (!p.getBoolean("active", false)) return
+        if (rebootedSinceStart(ctx)) {
+            resumeAfterReboot(ctx)
+            // Still rebooted = resume declined (waiting on NTP repair);
+            // the stale endElapsed must not be checkpointed as truth.
+            if (rebootedSinceStart(ctx)) return
+        }
+        val endElapsed = p.getLong("endElapsed", 0)
+        if (endElapsed <= 0) return
+        val elapsedNow = SystemClock.elapsedRealtime()
+        val boot = currentBootCount(ctx)
+        // Throttle: at most one write a minute on the same boot.
+        if (p.getInt("ckpt_boot", -2) == boot) {
+            val since = elapsedNow - p.getLong("ckpt_elapsed", 0)
+            if (since in 0 until 60_000L) return
+        }
+        val remaining = (endElapsed - elapsedNow).coerceAtLeast(0)
+        p.edit()
+            .putLong("ckpt_remaining", remaining)
+            .putLong("ckpt_elapsed", elapsedNow)
+            .putInt("ckpt_boot", boot)
+            .commit()
+    }
+
+    /**
+     * Build 193 (audit A8): re-anchor a running session to this boot
+     * after a reboot, so its fate never rests on an untrusted wall
+     * clock and never waits forever for NTP.
+     * - Trusted NTP offset this boot (and the start was trusted):
+     *   remaining = end - realNow, the exact truth.
+     * - NTP off by the user's choice: remaining = end - wall clock,
+     *   the clock they chose.
+     * - No trusted time: remaining = last checkpoint (downtime not
+     *   counted). A legacy session with no checkpoint (started before
+     *   build 193 and rebooted before the new build ever ran) resumes
+     *   with the full duration — bounded, never infinite, and the
+     *   same fail-closed direction as the old repair.
+     * The wall start/end are rewritten only in the checkpoint case
+     * (they rested on an untrusted clock) and start_untrusted is set,
+     * so the first later NTP sync re-anchors them exactly via
+     * repairSessionAfterSync's same-boot branch, preserving the
+     * elapsed remaining. Returns true when it re-anchored.
+     */
+    @Synchronized
+    fun resumeAfterReboot(ctx: Context): Boolean {
+        val p = lock(ctx)
+        if (!p.getBoolean("active", false)) return false
+        if (!rebootedSinceStart(ctx)) return false
+        val total = p.getLong("total", 0)
+        val end = p.getLong("end", 0)
+        val ntpOn = settings(ctx).getBoolean("ntp_on", true)
+        val trusted = ntpOffset(ctx) != null && !p.getBoolean("start_untrusted", false)
+        var rewriteWall = false
+        val remaining: Long = when {
+            trusted -> end - realNow(ctx)
+            !ntpOn -> end - System.currentTimeMillis()
+            else -> {
+                rewriteWall = true
+                val ckpt = p.getLong("ckpt_remaining", -1)
+                if (ckpt >= 0) ckpt else total
+            }
+        }
+        if (total <= 0 && remaining <= 0) return false
+        val capped = if (total > 0) remaining.coerceIn(0, total) else remaining.coerceAtLeast(0)
+        val elapsedNow = SystemClock.elapsedRealtime()
+        val e = p.edit()
+            .putLong("startElapsed", elapsedNow)
+            .putLong("endElapsed", elapsedNow + capped)
+            .putInt("boot_count", currentBootCount(ctx))
+            .putLong("ckpt_remaining", capped)
+            .putLong("ckpt_elapsed", elapsedNow)
+            .putInt("ckpt_boot", currentBootCount(ctx))
+        if (rewriteWall) {
+            val wallBase = maxOf(System.currentTimeMillis(), p.getLong("real_floor", 0))
+            e.putLong("end", wallBase + capped)
+            if (total > 0) {
+                // Never before this boot began: with no boot count,
+                // rebootedSinceStart falls back to start-vs-boot-time,
+                // and an old start would re-trigger resume forever,
+                // resetting the countdown on every check.
+                val bootWall = System.currentTimeMillis() - elapsedNow
+                e.putLong("start", maxOf(wallBase + capped - total, bootWall))
+            }
+            e.putBoolean("start_untrusted", true)
+            // lockedTotalMs counts from u_locked_since on the wall
+            // clock: re-base it so a moved clock cannot inflate it.
+            if (p.getBoolean("u_locked", true) && p.getLong("u_locked_since", 0) > 0) {
+                e.putLong("u_locked_since", System.currentTimeMillis())
+            }
+        }
+        e.commit()
+        return true
+    }
+
+    /**
      * Build 190: first trusted sync after a session was started on
      * untrusted time (start_untrusted, recorded in startSession).
      * Such a start was max(wall, real_floor): with the clock set back
@@ -695,11 +805,11 @@ object Store {
      *   only the wall start/end are re-anchored to true time,
      *   preserving the elapsed remaining to the millisecond. An
      *   already-elapsed session is left for finalize to end.
-     * - Rebooted since the start: time actually served is unknowable
-     *   (the clock error at start is unknown), so the full duration
-     *   restarts from this sync: start/end and the elapsed anchors
-     *   are reset to now on this boot. A legit offline lock is
-     *   extended by this, never shortened - the safe direction.
+     * - Rebooted since the start: build 193 resumes from the last
+     *   remaining-time checkpoint instead of restarting the full
+     *   duration (audit A8); only a legacy session with no checkpoint
+     *   still restarts in full. Either way the lock is extended,
+     *   never shortened - the safe direction.
      * Location/either sessions are repaired the same way (their
      * duration is the 15-day cap). Raw prefs only - never isActive/
      * finalize here, which would judge the session by the unrepaired
@@ -727,17 +837,27 @@ object Store {
             if (remaining > 0) {
                 e.putLong("end", realNow + remaining)
                     .putLong("start", realNow + remaining - total)
+                    .putLong("ckpt_remaining", remaining)
+                    .putLong("ckpt_elapsed", elapsedNow)
+                    .putInt("ckpt_boot", currentBootCount(ctx))
             }
             e.apply()
             return
         }
+        // Build 193 (audit A8): resume from the checkpoint, not from
+        // the full duration. No checkpoint (legacy) = full duration.
+        val ckpt = p.getLong("ckpt_remaining", -1)
+        val remaining = if (ckpt >= 0) ckpt.coerceAtMost(total) else total
         val e = p.edit()
             .putBoolean("start_untrusted", false)
-            .putLong("start", realNow)
-            .putLong("end", realNow + total)
+            .putLong("start", realNow + remaining - total)
+            .putLong("end", realNow + remaining)
             .putLong("startElapsed", elapsedNow)
-            .putLong("endElapsed", elapsedNow + total)
+            .putLong("endElapsed", elapsedNow + remaining)
             .putInt("boot_count", currentBootCount(ctx))
+            .putLong("ckpt_remaining", remaining)
+            .putLong("ckpt_elapsed", elapsedNow)
+            .putInt("ckpt_boot", currentBootCount(ctx))
         // lockedTotalMs counts from u_locked_since on the WALL clock:
         // re-base it to the current wall time so a corrected clock
         // cannot inflate the locked total. Armed (not locked) keeps 0.
@@ -755,6 +875,7 @@ object Store {
     fun remainingMs(ctx: Context): Long {
         val p = lock(ctx)
         if (!p.getBoolean("active", false)) return 0
+        resumeAfterReboot(ctx) // build 193: re-anchor after a reboot first
         val endElapsed = p.getLong("endElapsed", 0)
         val startElapsed = p.getLong("startElapsed", 0)
         if (endElapsed > 0 && startElapsed > 0 && !rebootedSinceStart(ctx)) {
@@ -787,6 +908,7 @@ object Store {
     fun sessionTimeLeft(ctx: Context): Boolean {
         val p = lock(ctx)
         if (!p.getBoolean("active", false)) return false
+        resumeAfterReboot(ctx) // build 193: re-anchor after a reboot first
         val endElapsed = p.getLong("endElapsed", 0)
         val startElapsed = p.getLong("startElapsed", 0)
         if (endElapsed > 0 && startElapsed > 0) {
@@ -821,6 +943,7 @@ object Store {
     fun finalizeIfExpired(ctx: Context) {
         val p = lock(ctx)
         if (!p.getBoolean("active", false)) return
+        resumeAfterReboot(ctx) // build 193: re-anchor after a reboot first
         val end = p.getLong("end", 0)
         // Build 111: after a reboot the wall clock is the fallback — but if
         // the clock was changed, it lies. Wait for the network time instead
@@ -969,6 +1092,7 @@ object Store {
         e.remove("u_mode").remove("u_lat").remove("u_lng").remove("u_radius").remove("u_name")
             .remove("u_inside_start").remove("u_need_exit")
             .remove("u_rule").remove("u_locked").remove("u_locked_since").remove("u_locked_total")
+            .remove("ckpt_remaining").remove("ckpt_elapsed").remove("ckpt_boot")
     }
 
     fun startSession(ctx: Context, durationMs: Long, src: String): Boolean =
@@ -1013,6 +1137,11 @@ object Store {
             .putLong("startElapsed", SystemClock.elapsedRealtime())
             .putLong("endElapsed", SystemClock.elapsedRealtime() + durationMs)
             .putInt("boot_count", currentBootCount(ctx))
+            // Build 193 (audit A8): first remaining-time checkpoint,
+            // refreshed about once a minute by the heartbeat.
+            .putLong("ckpt_remaining", durationMs)
+            .putLong("ckpt_elapsed", SystemClock.elapsedRealtime())
+            .putInt("ckpt_boot", currentBootCount(ctx))
             .putLong("total", durationMs)
             .putString("src", src)
             .putLong("lastDone", 0)

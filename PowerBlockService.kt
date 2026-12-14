@@ -513,6 +513,7 @@ class PowerBlockService : AccessibilityService() {
         try {
             installCrashCatcher() // record any future crash in Diagnostics (kind "crash")
             L.load(this)
+            Store.resumeAfterReboot(this) // build 193 (A8): re-anchor before cached state is read
             readState()
             NtpTime.sync(this) // fresh network-time offset after a boot (build 111)
             refreshBrowsers() // discover this phone's browsers before events flow

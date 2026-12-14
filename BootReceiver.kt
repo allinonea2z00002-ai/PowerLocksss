@@ -10,6 +10,7 @@ class BootReceiver : BroadcastReceiver() {
     override fun onReceive(context: Context, intent: Intent?) {
         try {
             L.load(context)
+            Store.resumeAfterReboot(context) // build 193 (A8): resume countdown from checkpoint, no NTP wait
             Scheduler.onAlarm(context)
             MorningReminder.reschedule(context) // reboot / time change: re-arm the morning reminder
             CapsuleAlarms.rescheduleAll(context) // reboot / time change: re-arm time-capsule alarms

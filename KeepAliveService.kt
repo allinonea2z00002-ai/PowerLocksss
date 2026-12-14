@@ -36,6 +36,7 @@ class KeepAliveService : Service() {
     private fun onHeartbeat() {
         try {
             Store.lock(this).edit().putLong("kas_heartbeat", System.currentTimeMillis()).apply()
+            Store.checkpointSession(this) // build 193 (A8): remaining-time checkpoint for reboot resume
             // backup arrival check for a location-unlock session (cheap, last known fix only)
             PlaceWatcher.checkUnlockLastKnown(this)
             // Build 174: revive the site-block VPN if the system killed

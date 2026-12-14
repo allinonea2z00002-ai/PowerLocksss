@@ -98,7 +98,7 @@ object Extra {
 
     /** Build number, bumped on every push — shown in Settings so the user can
      * confirm which build is installed. A String because L.num takes a String. */
-    const val BUILD_ID = "192"
+    const val BUILD_ID = "193"
 
     // ---------- extend time (never reduce) ----------
 
@@ -120,6 +120,10 @@ object Extra {
         val endElapsed = p.getLong("endElapsed", 0)
         val e = p.edit().putLong("end", newEnd).putLong("total", newEnd - start)
         if (endElapsed > 0) e.putLong("endElapsed", endElapsed + addMs)
+        // Build 193 (audit A8): the checkpoint must grow too, or a
+        // reboot would resume from the pre-extend remaining time.
+        val ckpt = p.getLong("ckpt_remaining", -1)
+        if (ckpt >= 0) e.putLong("ckpt_remaining", ckpt + addMs)
         e.apply()
         Store.kickService(ctx)
         return 0
