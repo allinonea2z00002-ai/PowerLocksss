@@ -1295,6 +1295,20 @@ class ScheduleScreen(private val a: MainActivity) {
             ),
             lp(MATCH, WRAP, t = a.dp(4), b = a.dp(16))
         )
+        if (!Perm.exactAlarmOk(a)) {
+            // Build 202 (audit B): say plainly that schedules may start a
+            // few minutes late without the exact-alarm permission.
+            col.addView(
+                a.tv(
+                    L.t(
+                        "Exact alarms are off — schedules may start a few minutes late. Turn it on in Settings → Permissions.",
+                        "নির্দিষ্ট সময়ের অ্যালার্ম বন্ধ — সময়সূচি কয়েক মিনিট দেরিতে শুরু হতে পারে। Settings → Permissions থেকে চালু করুন।"
+                    ),
+                    13f, C.danger
+                ),
+                lp(MATCH, WRAP, b = a.dp(12))
+            )
+        }
         val add = a.primaryBtn("＋  " + L.t("Add schedule", "সময়সূচি যোগ করুন"))
         add.setOnClickListener { editor(null) }
         col.addView(add, lp(MATCH, a.dp(52)))

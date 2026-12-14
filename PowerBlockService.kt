@@ -682,8 +682,16 @@ class PowerBlockService : AccessibilityService() {
             // even if the KeepAlive heartbeat is dead — otherwise a
             // reboot could resume from a long-stale checkpoint.
             Store.checkpointSession(this)
-            val hb = Store.lock(this).getLong("kas_heartbeat", 0)
-            if (System.currentTimeMillis() - hb < 90_000) return
+            // Build 202 (audit B): monotonic heartbeat first — the wall
+            // clock can be moved back to make a dead service look alive.
+            val hbElapsed = Store.lock(this).getLong("kas_hb_elapsed", 0)
+            val elapsedNow = SystemClock.elapsedRealtime()
+            if (hbElapsed > 0 && elapsedNow >= hbElapsed) {
+                if (elapsedNow - hbElapsed < 90_000) return
+            } else {
+                val hb = Store.lock(this).getLong("kas_heartbeat", 0)
+                if (System.currentTimeMillis() - hb < 90_000) return
+            }
             Store.kickService(this)
             KeepAliveService.restartSoon(this, 1000)
         } catch (e: Exception) {

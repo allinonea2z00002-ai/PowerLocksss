@@ -98,7 +98,7 @@ object Extra {
 
     /** Build number, bumped on every push — shown in Settings so the user can
      * confirm which build is installed. A String because L.num takes a String. */
-    const val BUILD_ID = "201"
+    const val BUILD_ID = "202"
 
     // ---------- extend time (never reduce) ----------
 
@@ -124,7 +124,8 @@ object Extra {
         // reboot would resume from the pre-extend remaining time.
         val ckpt = p.getLong("ckpt_remaining", -1)
         if (ckpt >= 0) e.putLong("ckpt_remaining", ckpt + addMs)
-        e.apply()
+        e.commit() // build 202: power-loss safe
+        Scheduler.armSessionEnd(ctx) // lock-end alarm follows the new end
         Store.kickService(ctx)
         return 0
     }

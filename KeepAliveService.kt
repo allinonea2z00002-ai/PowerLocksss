@@ -22,6 +22,7 @@ import android.os.Bundle
 import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
+import android.os.SystemClock
 import android.util.Log
 
 /** Foreground service: keeps the process alive and shows the countdown notification. */
@@ -35,7 +36,13 @@ class KeepAliveService : Service() {
 
     private fun onHeartbeat() {
         try {
-            Store.lock(this).edit().putLong("kas_heartbeat", System.currentTimeMillis()).apply()
+            // Build 202 (audit B): monotonic heartbeat — a wall clock
+            // moved backwards used to make a dead service look alive.
+            Store.lock(this).edit()
+                .putLong("kas_heartbeat", System.currentTimeMillis())
+                .putLong("kas_hb_elapsed", SystemClock.elapsedRealtime())
+                .remove("svc_start_fail")
+                .apply()
             Store.checkpointSession(this) // build 193 (A8): remaining-time checkpoint for reboot resume
             // backup arrival check for a location-unlock session (cheap, last known fix only)
             PlaceWatcher.checkUnlockLastKnown(this)
@@ -47,7 +54,13 @@ class KeepAliveService : Service() {
         } catch (e: Exception) {
             Log.e(TAG, "heartbeat failed", e)
         }
-        handler.postDelayed(heartbeatTask, 60_000)
+        // Build 202 (audit B): idle = light. With no lock running the
+        // heartbeat slows to 5 minutes (the 15-minute Watchdog and the
+        // accessibility revive still guard a real lock).
+        val busy = try {
+            Store.isActive(this) || Store.isLocProtecting(this)
+        } catch (e: Exception) { true }
+        handler.postDelayed(heartbeatTask, if (busy) 60_000 else 300_000)
     }
 
     private val smallIcon: Icon by lazy { buildStatusIcon() }
@@ -294,6 +307,15 @@ class KeepAliveService : Service() {
             }
             handler.postDelayed(finishTask, remaining)
         } else {
+            // Build 202 (audit B): idle notification is minimal-importance
+            // so it stays out of the way when no lock is running.
+            try {
+                val nm2 = getSystemService(NOTIFICATION_SERVICE) as NotificationManager
+                nm2.createNotificationChannel(
+                    NotificationChannel("powerlock_idle", "PowerLock 2 (idle)", NotificationManager.IMPORTANCE_MIN)
+                )
+            } catch (e: Exception) { Log.e(TAG, "idle channel failed", e) }
+            b.setChannelId("powerlock_idle")
             b.setContentTitle(L.t("PowerLock 2 is ready", "PowerLock 2 প্রস্তুত"))
                 .setContentText(L.t("Protection is off", "প্রটেকশন বন্ধ আছে"))
         }

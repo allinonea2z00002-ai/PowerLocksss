@@ -316,7 +316,7 @@ object Dnd {
             if (!nm.isNotificationPolicyAccessGranted) return // keep user choice + stored prev
             val p = Store.lock(ctx)
             if (!p.contains("dnd_prev")) {
-                p.edit().putInt("dnd_prev", nm.currentInterruptionFilter).apply()
+                p.edit().putInt("dnd_prev", nm.currentInterruptionFilter).commit() // build 202: survive sudden power loss
             }
             nm.setInterruptionFilter(NotificationManager.INTERRUPTION_FILTER_ALARMS)
         } catch (e: Exception) {
@@ -332,10 +332,11 @@ object Dnd {
             val p = Store.lock(ctx)
             if (!p.contains("dnd_prev")) return
             val prev = p.getInt("dnd_prev", NotificationManager.INTERRUPTION_FILTER_ALL)
+                .coerceIn(NotificationManager.INTERRUPTION_FILTER_ALL, NotificationManager.INTERRUPTION_FILTER_ALARMS)
             val nm = ctx.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
             if (nm.isNotificationPolicyAccessGranted) {
                 nm.setInterruptionFilter(prev)
-                p.edit().remove("dnd_prev").apply()
+                p.edit().remove("dnd_prev").commit()
             } else {
                 // keep dnd_prev: restored when permission returns
             }
@@ -1033,7 +1034,8 @@ object Store {
         }
         val e = p.edit().putBoolean("active", false).putLong("lastDone", end)
         clearUnlock(e)
-        e.apply()
+        e.commit() // build 202: an expired lock must not come back after power loss
+        Scheduler.cancelSessionEnd(ctx)
         Dnd.restore(ctx) // lock over: notifications come back
         FocusSound.stop() // lock over: the focus sound stops
         SiteBlockService.stopIfRunning(ctx) // lock over: the site-block VPN stops
@@ -1056,7 +1058,7 @@ object Store {
         return UnlockTarget(
             Double.fromBits(p.getLong("u_lat", 0)),
             Double.fromBits(p.getLong("u_lng", 0)),
-            p.getInt("u_radius", 200),
+            p.getInt("u_radius", 200).coerceIn(50, 10_000), // build 202: corrupt radius cannot trap the lock
             p.getString("u_name", "") ?: ""
         )
     }
@@ -1144,7 +1146,8 @@ object Store {
         addSession(ctx, Session(start, now, lockedTotalMs(ctx), true, src))
         val e = p.edit().putBoolean("active", false).putLong("lastDone", now).putLong("end", now)
         clearUnlock(e)
-        e.apply()
+        e.commit()
+        Scheduler.cancelSessionEnd(ctx)
         Dnd.restore(ctx) // lock over: notifications come back
         FocusSound.stop() // lock over: the focus sound stops
         SiteBlockService.stopIfRunning(ctx) // lock over: the site-block VPN stops
@@ -1187,6 +1190,13 @@ object Store {
         // three systems (time / location / either) all block the same;
         // only one runs.
         if (isLocProtecting(ctx)) return false
+        // Build 202 (audit B): validate duration/radius/coords — corrupt
+        // or absurd values used to be able to trap the user for 15 days.
+        val safeDuration = durationMs.coerceIn(10_000L, 15L * 24 * 3600_000L)
+        if (unlock != null && mode != UNLOCK_TIME &&
+            (!unlock.lat.isFinite() || !unlock.lng.isFinite() ||
+             unlock.lat !in -90.0..90.0 || unlock.lng !in -180.0..180.0)) return false
+        val safeUnlock = unlock?.copy(radius = unlock.radius.coerceIn(50, 10_000))
         val now = realNow(ctx)
         val st = settings(ctx)
         val e = lock(ctx).edit()
@@ -1202,16 +1212,16 @@ object Store {
             .putBoolean("start_untrusted", !realTimeTrusted(ctx))
             .putLong("start_wall", System.currentTimeMillis())
             .putLong("start", now)
-            .putLong("end", now + durationMs)
+            .putLong("end", now + safeDuration)
             .putLong("startElapsed", SystemClock.elapsedRealtime())
-            .putLong("endElapsed", SystemClock.elapsedRealtime() + durationMs)
+            .putLong("endElapsed", SystemClock.elapsedRealtime() + safeDuration)
             .putInt("boot_count", currentBootCount(ctx))
             // Build 193 (audit A8): first remaining-time checkpoint,
             // refreshed about once a minute by the heartbeat.
-            .putLong("ckpt_remaining", durationMs)
+            .putLong("ckpt_remaining", safeDuration)
             .putLong("ckpt_elapsed", SystemClock.elapsedRealtime())
             .putInt("ckpt_boot", currentBootCount(ctx))
-            .putLong("total", durationMs)
+            .putLong("total", safeDuration)
             .putString("src", src)
             .putLong("lastDone", 0)
             // Armed-freeze ratchet snapshot: strengthening after start
@@ -1221,12 +1231,12 @@ object Store {
             .putBoolean("snap_site_kw_on", st.getBoolean("site_kw_on", true))
             .putString("snap_dl_limits", st.getString("dl_limits", "{}"))
             .putString("snap_uninstall", st.getString("uninstall_protect_apps", ""))
-        if (unlock != null && mode != UNLOCK_TIME) {
+        if (safeUnlock != null && mode != UNLOCK_TIME) {
             e.putString("u_mode", mode)
-                .putLong("u_lat", unlock.lat.toRawBits())
-                .putLong("u_lng", unlock.lng.toRawBits())
-                .putInt("u_radius", unlock.radius)
-                .putString("u_name", unlock.name)
+                .putLong("u_lat", safeUnlock.lat.toRawBits())
+                .putLong("u_lng", safeUnlock.lng.toRawBits())
+                .putInt("u_radius", safeUnlock.radius)
+                .putString("u_name", safeUnlock.name)
                 .putInt("u_rule", rule)
                 .putBoolean("u_inside_start", startInside)
                 .putBoolean("u_locked", initiallyLocked)
@@ -1235,7 +1245,8 @@ object Store {
         } else {
             clearUnlock(e)
         }
-        e.apply()
+        e.commit() // build 202: a started lock must survive sudden power loss
+        Scheduler.armSessionEnd(ctx)
         // Build 149: warn when network time is off — the lock then rests on
         // the wall clock and moving it forward can end the lock early. Warn
         // only; the lock still starts. Posted to the main thread because
@@ -1252,7 +1263,7 @@ object Store {
         NtpTime.sync(ctx) // fresh network-time offset for this lock (build 111)
         // Build 159: an armed session is not locking yet — DND, focus
         // sound and the site VPN start when the lock engages, not now.
-        if (unlock == null || initiallyLocked) {
+        if (safeUnlock == null || initiallyLocked) {
             Dnd.apply(ctx) // lock started: silence notifications if the user wants it
             FocusSound.sync(ctx) // lock started: play the chosen focus sound, if any
             SiteBlockService.sync(ctx) // lock started: start the site-block VPN, if enabled
@@ -1303,7 +1314,7 @@ object Store {
         // countdown in reverse).
         if (on && !was) e.putLong("loc_since", System.currentTimeMillis())
         if (!on) e.remove("loc_since")
-        e.apply()
+        e.commit() // build 202: power-loss safe
     }
 
     fun isLocProtecting(ctx: Context): Boolean = lock(ctx).getBoolean("loc_protecting", false)
@@ -1325,11 +1336,12 @@ object Store {
         val src = p.getString("src", "manual") ?: "manual"
         val durMs = if (unlockMode(ctx) != UNLOCK_TIME) lockedTotalMs(ctx) else now - start
         addSession(ctx, Session(start, now, durMs, false, src))
-        val w = Scheduler.activeWindowEnd(ctx, now)
+        val w = Scheduler.activeWindowEnd(ctx, realNow(ctx)) // build 202: same real-time basis as onAlarm
         val e = p.edit().putBoolean("active", false).putLong("end", now)
         if (w != null) e.putLong("suppress", w)
         clearUnlock(e)
-        e.apply()
+        e.commit() // build 202: a stopped lock must not return after power loss
+        Scheduler.cancelSessionEnd(ctx)
         Dnd.restore(ctx) // lock over: notifications come back
         FocusSound.stop() // lock over: the focus sound stops
         SiteBlockService.stopIfRunning(ctx) // lock over: the site-block VPN stops
@@ -1342,10 +1354,24 @@ object Store {
     fun kickService(ctx: Context) {
         try {
             ctx.startForegroundService(Intent(ctx, KeepAliveService::class.java))
+            lock(ctx).edit().remove("svc_start_fail").apply()
         } catch (e: Exception) {
+            // Build 202 (audit B): background FGS start can be refused on
+            // Android 12+. Record it so the UI can warn, and fall back to
+            // the alarm-clock restart, which the system lets start the
+            // service from the background.
             Log.e(TAG, "kickService failed", e)
+            try {
+                lock(ctx).edit().putLong("svc_start_fail", System.currentTimeMillis()).apply()
+                KeepAliveService.restartSoon(ctx, 1000)
+            } catch (e2: Exception) {
+                Log.e(TAG, "kickService fallback failed", e2)
+            }
         }
     }
+
+    /** When the last background service start was refused (0 = fine). */
+    fun serviceStartFailAt(ctx: Context): Long = lock(ctx).getLong("svc_start_fail", 0)
 
     // ----- route (30 days) + entry/exit history (30 days) -----
 

@@ -23,8 +23,47 @@ class DeviceAdmin : DeviceAdminReceiver() {
         super.onEnabled(context, intent)
     }
 
+    /** Build 202 (audit B): Android cannot be stopped from removing
+     *  the admin in Settings, but the user is warned first — and if a
+     *  lock is running the warning says so plainly. */
+    override fun onDisableRequested(context: Context, intent: Intent): CharSequence {
+        return try {
+            L.load(context)
+            if (Store.isActive(context) || Store.isLocProtecting(context)) {
+                L.t(
+                    "A lock is running. Removing this lets PowerLock 2 be uninstalled and ends the protection.",
+                    "লক চলছে। এটি সরালে PowerLock 2 আনইনস্টল করা যাবে আর সুরক্ষা শেষ হয়ে যাবে।"
+                )
+            } else {
+                L.t(
+                    "Removing this lets PowerLock 2 be uninstalled.",
+                    "এটি সরালে PowerLock 2 আনইনস্টল করা যাবে।"
+                )
+            }
+        } catch (e: Exception) {
+            "Removing this lets PowerLock 2 be uninstalled."
+        }
+    }
+
     override fun onDisabled(context: Context, intent: Intent) {
         Log.e(TAG, "device admin disabled")
+        try {
+            if (Store.isActive(context) || Store.isLocProtecting(context)) {
+                L.load(context)
+                val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as android.app.NotificationManager
+                nm.createNotificationChannel(
+                    android.app.NotificationChannel("powerlock_alert", "Boundary alerts", android.app.NotificationManager.IMPORTANCE_DEFAULT)
+                )
+                val nb = android.app.Notification.Builder(context, "powerlock_alert")
+                    .setSmallIcon(android.R.drawable.ic_lock_lock)
+                    .setContentTitle(L.t("Uninstall protection removed", "আনইনস্টল সুরক্ষা সরানো হয়েছে"))
+                    .setContentText(L.t("Device admin was removed while a lock is running.", "লক চলাকালীন ডিভাইস অ্যাডমিন সরানো হয়েছে।"))
+                    .setAutoCancel(true)
+                nm.notify(9, nb.build())
+            }
+        } catch (e: Exception) {
+            Log.e(TAG, "device admin disabled notify failed", e)
+        }
         super.onDisabled(context, intent)
     }
 }

@@ -9,11 +9,13 @@ import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
 import android.os.Build
+import android.os.SystemClock
 import android.util.Log
 import java.util.Calendar
 
 const val ACTION_SCHEDULE = "com.powerlock.app.SCHEDULE_TICK"
 const val ACTION_MORNING = "com.powerlock.app.MORNING_REMINDER"
+const val ACTION_SESSION_END = "com.powerlock.app.SESSION_END"
 
 object Scheduler {
 
@@ -83,12 +85,21 @@ object Scheduler {
             val am = ctx.getSystemService(Context.ALARM_SERVICE) as AlarmManager
             val pi = pending(ctx)
             am.cancel(pi)
-            val next = nextStart(ctx, System.currentTimeMillis()) ?: return
-            val at = next.second
+            // Build 202 (audit B): schedule windows are judged on real
+            // (NTP-corrected) time, so moving the phone clock does not
+            // move a schedule; the alarm trigger itself is converted
+            // back to wall time by the same offset.
+            val realNow = Store.realNow(ctx)
+            val next = nextStart(ctx, realNow) ?: return
+            val at = System.currentTimeMillis() + (next.second - realNow)
             if (Build.VERSION.SDK_INT < 31 || am.canScheduleExactAlarms()) {
                 am.setExactAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, at, pi)
             } else {
-                am.setAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, at, pi)
+                // No exact-alarm permission (Android 14 default): a
+                // 10-minute window alarm instead of a plain inexact one,
+                // and the 15-minute Watchdog re-checks the window, so a
+                // late alarm no longer loses the whole day's schedule.
+                am.setWindow(AlarmManager.RTC_WAKEUP, at, 10 * 60_000L, pi)
             }
         } catch (e: Exception) {
             Log.e(TAG, "reschedule failed", e)
@@ -99,7 +110,7 @@ object Scheduler {
     fun onAlarm(ctx: Context) {
         try {
             Store.finalizeIfExpired(ctx)
-            val now = System.currentTimeMillis()
+            val now = Store.realNow(ctx) // build 202: real time, not the movable wall clock
             val w = activeWindowEnd(ctx, now)
             val suppress = Store.lock(ctx).getLong("suppress", 0)
             // Build 176: suppress only applies to its own window (its
@@ -114,12 +125,60 @@ object Scheduler {
         }
         reschedule(ctx)
     }
+
+    // ---------- lock-end alarm (build 202, audit B) ----------
+    // A sleeping phone used to keep DND/VPN on past the lock end until
+    // something woke the app. This elapsed-clock alarm wakes it at the
+    // exact end; elapsed time also means a changed wall clock cannot
+    // move it. Armed on start/extend/boot, cancelled on stop/finalize.
+
+    private fun sessionEndPending(ctx: Context): PendingIntent {
+        val i = Intent(ctx, ScheduleReceiver::class.java)
+        i.action = ACTION_SESSION_END
+        return PendingIntent.getBroadcast(ctx, 79, i, PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT)
+    }
+
+    fun armSessionEnd(ctx: Context) {
+        try {
+            val am = ctx.getSystemService(Context.ALARM_SERVICE) as AlarmManager
+            val pi = sessionEndPending(ctx)
+            am.cancel(pi)
+            if (!Store.lock(ctx).getBoolean("active", false)) return
+            val remaining = Store.remainingMs(ctx)
+            if (remaining <= 0) return
+            val at = SystemClock.elapsedRealtime() + remaining
+            if (Build.VERSION.SDK_INT < 31 || am.canScheduleExactAlarms()) {
+                am.setExactAndAllowWhileIdle(AlarmManager.ELAPSED_REALTIME_WAKEUP, at, pi)
+            } else {
+                am.setWindow(AlarmManager.ELAPSED_REALTIME_WAKEUP, at, 60_000L, pi)
+            }
+        } catch (e: Exception) {
+            Log.e(TAG, "armSessionEnd failed", e)
+        }
+    }
+
+    fun cancelSessionEnd(ctx: Context) {
+        try {
+            val am = ctx.getSystemService(Context.ALARM_SERVICE) as AlarmManager
+            am.cancel(sessionEndPending(ctx))
+        } catch (e: Exception) {
+            Log.e(TAG, "cancelSessionEnd failed", e)
+        }
+    }
 }
 
 class ScheduleReceiver : BroadcastReceiver() {
     override fun onReceive(context: Context, intent: Intent?) {
         try {
             L.load(context)
+            if (intent?.action == ACTION_SESSION_END) {
+                // Lock end reached while the phone slept: finalize now so
+                // DND, the VPN and the widget turn off on time.
+                Store.finalizeIfExpired(context)
+                Dnd.restoreIfPending(context)
+                LockWidget.refresh(context)
+                Store.kickService(context)
+            }
             Scheduler.onAlarm(context)
         } catch (e: Exception) {
             Log.e(TAG, "ScheduleReceiver failed", e)

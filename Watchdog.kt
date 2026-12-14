@@ -25,6 +25,13 @@ class WatchdogWorker(ctx: Context, params: WorkerParameters) : Worker(ctx, param
             // lock (fires at most once per day, morning only). Runs BEFORE
             // the isActive check so a newly started lock gets its service restart.
             Routine.checkDayEnd(c)
+            // Build 202 (audit B): schedule catch-up — if the exact alarm
+            // was denied/delayed past the window start, this 15-minute
+            // check still starts the schedule lock inside its window
+            // instead of losing the whole day.
+            try { Scheduler.onAlarm(c) } catch (e: Exception) { Log.e(TAG, "watchdog schedule failed", e) }
+            try { Scheduler.armSessionEnd(c) } catch (e: Exception) { Log.e(TAG, "watchdog end alarm failed", e) }
+            try { Dnd.restoreIfPending(c) } catch (e: Exception) { Log.e(TAG, "watchdog dnd failed", e) }
             LockWidget.refresh(c) // keep the widget countdown fresh (at least every 15 min)
             if (Store.isActive(c) || Store.isLocProtecting(c)) {
                 // startForegroundService from a background worker throws on Android 12+,
