@@ -967,6 +967,9 @@ class HomeScreen(private val a: MainActivity) {
         // Build 178: force a fresh fix for the start side too, so a
         // stale last-known fix cannot put the lock on the wrong side.
         Extra.currentLocationFresh(a) { loc ->
+            // Build 198 (audit A6): the fix can arrive after the
+            // activity is gone — no dialog/toast on a dead activity.
+            if (a.isFinishing || a.isDestroyed) return@currentLocationFresh
             // Build 173: no trustworthy fix = do not guess the start
             // side. Guessing "outside" made an either lock given at
             // home open by itself on the first real fix.
@@ -1009,8 +1012,19 @@ class HomeScreen(private val a: MainActivity) {
                 ) + extra
             )
             .setPositiveButton(L.t("Start", "শুরু করুন")) { _, _ ->
-                Store.startSession(a, ms, "manual")
-                a.toast(L.t("Protection started", "প্রটেকশন শুরু হয়েছে"))
+                // Build 198 (audit A7): Accessibility may have been
+                // turned off while the dialog sat open, and the start
+                // itself can refuse (a lock already running). Never
+                // claim protection started unless it really did.
+                if (!Perm.accessibilityOn(a)) {
+                    a.toast(L.t("Enable Accessibility first", "আগে Accessibility চালু করুন"))
+                    return@setPositiveButton
+                }
+                if (Store.startSession(a, ms, "manual")) {
+                    a.toast(L.t("Protection started", "প্রটেকশন শুরু হয়েছে"))
+                } else {
+                    a.toast(L.t("Could not start — a lock is already running", "শুরু করা যায়নি — আগেই লক চলছে"))
+                }
                 tick()
             }
             .setNegativeButton(L.t("Cancel", "বাতিল"), null)
@@ -1018,6 +1032,9 @@ class HomeScreen(private val a: MainActivity) {
     }
 
     private fun startLocationSession(mode: String, dest: UnlockTarget, rule: Int, alreadyThere: Boolean, destIsPlace: Boolean = false, origDest: UnlockTarget = dest, adoptedPlaceId: Long? = null) {
+        // Build 198 (audit A6): reached from a delayed GPS callback;
+        // showing the confirm dialog on a dead activity crashes.
+        if (a.isFinishing || a.isDestroyed) return
         val ms = a.selectedMin * 60_000L
         val ends = fmtClock(System.currentTimeMillis() + ms)
         val d = fmtDur(ms)
@@ -1086,6 +1103,8 @@ class HomeScreen(private val a: MainActivity) {
                 // fresh fix — answering from a 31-119 s last-known fix
                 // hit the 30 s age check below on every retry.
                 Extra.currentLocationFresh(a) { loc ->
+                    // Build 198 (audit A6): dead activity = no dialog.
+                    if (a.isFinishing || a.isDestroyed) return@currentLocationFresh
                     // Accept the timeout fallback fix (<=120 s) for the
                     // side decision: refusing it looped 20 s per retry.
                     // If the side changed vs the dialog, terms re-show below.

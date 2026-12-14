@@ -31,7 +31,7 @@ android {
         applicationId = "com.powerlock.app"
         minSdk = 26
         targetSdk = 34
-        versionCode = 106
+        versionCode = 107
         versionName = "3.0"
     }
 

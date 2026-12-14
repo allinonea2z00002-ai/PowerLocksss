@@ -175,6 +175,21 @@ class KeepAliveService : Service() {
             nm.createNotificationChannel(
                 NotificationChannel("powerlock", "PowerLock 2", NotificationManager.IMPORTANCE_LOW)
             )
+            // Build 198 (audit A9): go foreground FIRST with a minimal
+            // notification. Started via startForegroundService, Android
+            // kills the process if startForeground is not called in
+            // time — and refresh() below does real work (finalize, VPN
+            // sync, icon building) that could throw or stall before
+            // reaching its own startForeground at the end. refresh()
+            // replaces this notification with the real one.
+            startForeground(
+                1,
+                Notification.Builder(this, "powerlock")
+                    .setSmallIcon(android.R.drawable.ic_lock_lock)
+                    .setContentTitle("PowerLock 2")
+                    .setOngoing(true)
+                    .build()
+            )
             val done = NotificationChannel("powerlock_done", "Session finished", NotificationManager.IMPORTANCE_HIGH)
             done.enableVibration(true)
             nm.createNotificationChannel(done)

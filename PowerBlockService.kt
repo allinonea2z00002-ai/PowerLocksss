@@ -565,34 +565,34 @@ class PowerBlockService : AccessibilityService() {
 
     private fun readState() {
         val p = Store.lock(this)
-        active = p.getBoolean("active", false)
-        endAt = p.getLong("end", 0)
-        endElapsedAt = p.getLong("endElapsed", 0)
-        startElapsedAt = p.getLong("startElapsed", 0)
-        locProtecting = p.getBoolean("loc_protecting", false)
-        sessionLocked = p.getBoolean("u_locked", true)
+        active = Store.safeBool(p, "active", false)
+        endAt = Store.safeLong(p, "end", 0)
+        endElapsedAt = Store.safeLong(p, "endElapsed", 0)
+        startElapsedAt = Store.safeLong(p, "startElapsed", 0)
+        locProtecting = Store.safeBool(p, "loc_protecting", false)
+        sessionLocked = Store.safeBool(p, "u_locked", true)
         // the guard follows the session while one runs (locked at its start); otherwise it
         // follows the live "App settings protection" switch in Settings
         val sessionOn = active && sessionTimeLeft()
-        guardOn = if (sessionOn) p.getBoolean("s_guard", true)
-        else Store.settings(this).getBoolean("guard", true)
+        guardOn = if (sessionOn) Store.safeBool(p, "s_guard", true)
+        else Store.safeBool(Store.settings(this), "guard", true)
         val st = Store.settings(this)
-        focusOn = st.getBoolean("focus_on", false)
-        dnsGuardOn = st.getBoolean("dns_guard", true) // DNS change block (build 108): always-on
-        userGuardOn = st.getBoolean("user_guard", true) // Guest user block (build 111): always-on
-        installGuardOn = st.getBoolean("install_guard", true) // Install block (build 120): lock-gated
-        focusApps = (st.getString("focus_apps", "") ?: "").split(",").filter { it.isNotEmpty() }.toSet()
-        abOn = st.getBoolean("ab_on", true)
+        focusOn = Store.safeBool(st, "focus_on", false)
+        dnsGuardOn = Store.safeBool(st, "dns_guard", true) // DNS change block (build 108): always-on
+        userGuardOn = Store.safeBool(st, "user_guard", true) // Guest user block (build 111): always-on
+        installGuardOn = Store.safeBool(st, "install_guard", true) // Install block (build 120): lock-gated
+        focusApps = (Store.safeString(st, "focus_apps", "") ?: "").split(",").filter { it.isNotEmpty() }.toSet()
+        abOn = Store.safeBool(st, "ab_on", true)
         abFull = Extra.appBlockFull(this)
         abReels = Extra.appBlockReels(this)
         abMsg = Extra.appBlockMsg(this)
-        wlOn = st.getBoolean("whitelist_on", false) // Whitelist mode (build 116)
+        wlOn = Store.safeBool(st, "whitelist_on", false) // Whitelist mode (build 116)
         wlApps = Extra.whitelistApps(this)
         limitMap = Extra.dailyLimits(this)
         blockMsg = Extra.blockMessage(this)
-        siteUrlOn = st.getBoolean("site_url_on", false)
+        siteUrlOn = Store.safeBool(st, "site_url_on", false)
         if (siteUrlOn) SiteBlockService.preloadBlocklist(this)
-        siteKwOn = st.getBoolean("site_kw_on", true) // default ON: hard fallback
+        siteKwOn = Store.safeBool(st, "site_kw_on", true) // default ON: hard fallback
         if (siteKwOn) KeywordBlock.preload(this) // built-in keywords load in the background
         // lock just started? scan the foreground window at once: a page
         // already open before the lock (or a keyword already sitting in
@@ -602,7 +602,7 @@ class PowerBlockService : AccessibilityService() {
         // new start time — triggers a scan. Posted to the main thread: the
         // prefs listener can fire off-thread, and the scan needs the
         // service's window access.
-        val start = p.getLong("start", 0)
+        val start = Store.safeLong(p, "start", 0)
         // Build 159: an armed session engaging counts as a lock start too.
         val lockStarted = active && sessionLocked &&
             (!lastLockActive || start != lastLockStart || !lastSessionLocked)

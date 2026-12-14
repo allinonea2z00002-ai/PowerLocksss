@@ -562,6 +562,36 @@ object Store {
     fun lock(ctx: Context): SharedPreferences = ctx.getSharedPreferences("lock", Context.MODE_PRIVATE)
     fun settings(ctx: Context): SharedPreferences = ctx.getSharedPreferences("settings", Context.MODE_PRIVATE)
 
+    // Build 198 (audit A5): type-safe prefs reads. A key holding the
+    // wrong type (corrupt/restored data) makes getBoolean/getLong/
+    // getString throw ClassCastException — in the accessibility
+    // service that killed readState and silently disarmed every
+    // guard while Accessibility still showed "on". These return the
+    // default and remove the bad key so the next write repairs it.
+    fun safeBool(p: SharedPreferences, key: String, def: Boolean): Boolean = try {
+        p.getBoolean(key, def)
+    } catch (e: ClassCastException) {
+        Log.e(TAG, "prefs type mismatch: $key", e)
+        try { p.edit().remove(key).apply() } catch (_: Exception) { }
+        def
+    }
+
+    fun safeLong(p: SharedPreferences, key: String, def: Long): Long = try {
+        p.getLong(key, def)
+    } catch (e: ClassCastException) {
+        Log.e(TAG, "prefs type mismatch: $key", e)
+        try { p.edit().remove(key).apply() } catch (_: Exception) { }
+        def
+    }
+
+    fun safeString(p: SharedPreferences, key: String, def: String?): String? = try {
+        p.getString(key, def)
+    } catch (e: ClassCastException) {
+        Log.e(TAG, "prefs type mismatch: $key", e)
+        try { p.edit().remove(key).apply() } catch (_: Exception) { }
+        def
+    }
+
     fun soundVib(ctx: Context): Boolean = settings(ctx).getBoolean("sound", true)
 
     /** System boot count, -1 when unavailable. Exact reboot detector:
@@ -1556,7 +1586,16 @@ object Store {
         try {
             val p = lock(ctx)
             val min = (s.dur / 60000L).toInt().coerceAtLeast(1)
-            val obj = JSONObject(p.getString("focus_days", "{}"))
+            // Build 198 (audit A5): corrupt focus_days used to throw
+            // here on every completed lock, freezing the streak
+            // forever. Back it up and start fresh so recording resumes.
+            val obj = try {
+                JSONObject(safeString(p, "focus_days", "{}") ?: "{}")
+            } catch (e: Exception) {
+                backupCorruptJson(p, "focus_days", safeString(p, "focus_days", null))
+                Log.e(TAG, "focus days corrupt, restarting", e)
+                JSONObject()
+            }
             // Build 172: a lock crossing midnight splits its minutes
             // across the two days instead of dumping them all on the
             // end day (streak/last-7 now match when the time was spent)
@@ -1622,9 +1661,13 @@ object Store {
             }
         }
         val obj = try {
-            JSONObject(p.getString("focus_days", "{}"))
+            JSONObject(safeString(p, "focus_days", "{}") ?: "{}")
         } catch (e: Exception) {
-            backupCorruptJson(p, "focus_days", p.getString("focus_days", null))
+            // Build 198 (audit A5): reset after backup so the next
+            // recordFocus writes into a clean store instead of
+            // throwing on the same corrupt value forever.
+            backupCorruptJson(p, "focus_days", safeString(p, "focus_days", null))
+            p.edit().putString("focus_days", "{}").apply()
             JSONObject()
         }
         fun hasDay(daysAgo: Int) = obj.optInt(dayKey(daysAgo), 0) > 0
@@ -1648,14 +1691,15 @@ object Store {
         if (!p.contains("focus_days")) focusStats(ctx) // one-time backfill, then cheap reads
         val out = HashMap<String, Int>()
         try {
-            val obj = JSONObject(p.getString("focus_days", "{}"))
+            val obj = JSONObject(safeString(p, "focus_days", "{}") ?: "{}")
             val keys = obj.keys()
             while (keys.hasNext()) {
                 val k = keys.next()
                 out[k] = obj.optInt(k, 0)
             }
         } catch (e: Exception) {
-            backupCorruptJson(p, "focus_days", p.getString("focus_days", null))
+            backupCorruptJson(p, "focus_days", safeString(p, "focus_days", null))
+            p.edit().putString("focus_days", "{}").apply() // build 198: repair, see focusStats
             Log.e(TAG, "focus days read failed", e)
         }
         return out
@@ -1773,14 +1817,17 @@ object Badges {
     fun earned(ctx: Context): Map<String, Long> {
         val out = HashMap<String, Long>()
         try {
-            val obj = JSONObject(Store.lock(ctx).getString("badges", "{}"))
+            val obj = JSONObject(Store.safeString(Store.lock(ctx), "badges", "{}") ?: "{}")
             val keys = obj.keys()
             while (keys.hasNext()) {
                 val k = keys.next()
                 try { out[k] = obj.getLong(k) } catch (_: Exception) { }
             }
         } catch (e: Exception) {
-            backupCorruptJson(Store.lock(ctx), "badges", Store.lock(ctx).getString("badges", null))
+            // Build 198 (audit A5): back up, then reset so award()
+            // can write again instead of failing on the same value.
+            backupCorruptJson(Store.lock(ctx), "badges", Store.safeString(Store.lock(ctx), "badges", null))
+            Store.lock(ctx).edit().putString("badges", "{}").apply()
             Log.e(TAG, "badges read failed", e)
         }
         return out
@@ -1791,7 +1838,14 @@ object Badges {
         val got = earned(ctx)
         if (got.containsKey(id)) return false
         try {
-            val obj = JSONObject(Store.lock(ctx).getString("badges", "{}"))
+            // Build 198 (audit A5): earned() already repaired a
+            // corrupt store; this parse is the belt to its braces.
+            val obj = try {
+                JSONObject(Store.safeString(Store.lock(ctx), "badges", "{}") ?: "{}")
+            } catch (e: Exception) {
+                backupCorruptJson(Store.lock(ctx), "badges", Store.safeString(Store.lock(ctx), "badges", null))
+                JSONObject()
+            }
             obj.put(id, System.currentTimeMillis())
             Store.lock(ctx).edit().putString("badges", obj.toString()).putString("badge_pending", id).apply()
             return true

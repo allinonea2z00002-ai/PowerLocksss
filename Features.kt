@@ -98,7 +98,7 @@ object Extra {
 
     /** Build number, bumped on every push — shown in Settings so the user can
      * confirm which build is installed. A String because L.num takes a String. */
-    const val BUILD_ID = "197"
+    const val BUILD_ID = "198"
 
     // ---------- extend time (never reduce) ----------
 
@@ -254,7 +254,7 @@ object Extra {
 
     /** Packages that are fully blocked: opening one jumps straight back to Home. */
     fun appBlockFull(ctx: Context): Set<String> {
-        val s = Store.settings(ctx).getString("ab_full", "") ?: ""
+        val s = Store.safeString(Store.settings(ctx), "ab_full", "") ?: ""
         return s.split(",").filter { it.isNotEmpty() }.toSet()
     }
 
@@ -264,7 +264,7 @@ object Extra {
 
     /** Packages whose Reels / Shorts feed is blocked; the app itself stays usable. */
     fun appBlockReels(ctx: Context): Set<String> {
-        val s = Store.settings(ctx).getString("ab_reels", "") ?: ""
+        val s = Store.safeString(Store.settings(ctx), "ab_reels", "") ?: ""
         return s.split(",").filter { it.isNotEmpty() }.toSet()
     }
 
@@ -274,7 +274,7 @@ object Extra {
 
     /** Packages whose in-app search is blocked: opening search shows the protection screen. */
     fun appBlockMsg(ctx: Context): Set<String> {
-        val s = Store.settings(ctx).getString("ab_msg", "") ?: ""
+        val s = Store.safeString(Store.settings(ctx), "ab_msg", "") ?: ""
         return s.split(",").filter { it.isNotEmpty() }.toSet()
     }
 
@@ -291,7 +291,7 @@ object Extra {
     /** Packages that are ALLOWED during a lock: everything else is blocked.
      * The launcher, the dialer and PowerLock itself are always allowed. */
     fun whitelistApps(ctx: Context): Set<String> {
-        val s = Store.settings(ctx).getString("whitelist_apps", "") ?: ""
+        val s = Store.safeString(Store.settings(ctx), "whitelist_apps", "") ?: ""
         return s.split(",").filter { it.isNotEmpty() }.toSet()
     }
 
@@ -352,7 +352,7 @@ object Extra {
     /** Per-app daily minute limits: {package: minutes}. 0 / absent = no limit. */
     fun dailyLimits(ctx: Context): Map<String, Int> {
         val out = HashMap<String, Int>()
-        val raw = Store.settings(ctx).getString("dl_limits", "{}")
+        val raw = Store.safeString(Store.settings(ctx), "dl_limits", "{}")
         try {
             val obj = JSONObject(raw)
             val keys = obj.keys()
@@ -498,7 +498,7 @@ object Extra {
     // ---------- custom block-screen message ----------
 
     /** The user's own motivational message, shown on the block screen (blank = default). */
-    fun blockMessage(ctx: Context): String = Store.settings(ctx).getString("block_msg", "") ?: ""
+    fun blockMessage(ctx: Context): String = Store.safeString(Store.settings(ctx), "block_msg", "") ?: ""
 
     fun setBlockMessage(ctx: Context, msg: String) {
         Store.settings(ctx).edit().putString("block_msg", msg).apply()
@@ -4399,6 +4399,8 @@ private fun MainActivity.addPlaceFlow(done: () -> Unit) {
     }
     toast(L.t("Finding your location…", "আপনার অবস্থান খোঁজা হচ্ছে…"))
     Extra.currentLocation(this) { loc ->
+        // Build 198 (audit A6): delayed fix, dead activity = no dialog.
+        if (isFinishing || isDestroyed) return@currentLocation
         if (loc == null) {
             toast(L.t("Could not get the location. Turn on GPS and try again outside.", "অবস্থান পাওয়া যায়নি। GPS চালু করে বাইরে আবার চেষ্টা করুন।"))
         } else {
@@ -4408,6 +4410,8 @@ private fun MainActivity.addPlaceFlow(done: () -> Unit) {
 }
 
 private fun MainActivity.placeDialog(lat: Double, lng: Double, done: () -> Unit) {
+    // Build 198 (audit A6): reached from a delayed GPS callback.
+    if (isFinishing || isDestroyed) return
     val box = LinearLayout(this)
     box.orientation = LinearLayout.VERTICAL
     box.setPadding(dp(24), dp(8), dp(24), 0)

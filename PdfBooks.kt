@@ -1036,14 +1036,15 @@ private class PdfReader(private val act: MainActivity, private val book: PdfBook
                     recycleQuietly(old)
                 }
             }
-            // total cache cap ~48MB: evict farthest-from-current first,
-            // but never a page that is on screen
+            // total cache cap ~32MB (build 198, audit A11: was 48MB,
+            // too much beside a 32MB page on low-RAM phones): evict
+            // farthest-from-current first, but never a page on screen
             fun bytes(b: Bitmap) = if (b.isRecycled) 0L else b.width.toLong() * b.height * 4
             var total = cache.values.sumOf { bytes(it) }
-            if (total > 48_000_000L) {
+            if (total > 32_000_000L) {
                 val sorted = cache.entries.sortedByDescending { kotlin.math.abs(it.key - pageIndex) }
                 for (e in sorted) {
-                    if (total <= 48_000_000L) break
+                    if (total <= 32_000_000L) break
                     if (e.key == i || e.key in displayed) continue
                     if (isBitmapShown(e.key, e.value, displayed)) continue
                     total -= bytes(e.value)
@@ -1393,9 +1394,34 @@ private class PdfReader(private val act: MainActivity, private val book: PdfBook
                         w = (w * scale).toInt().coerceAtLeast(1)
                         h = (h * scale).toInt().coerceAtLeast(1)
                     }
-                    val bmp = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
-                    page.render(bmp, null, null, PdfRenderer.Page.RENDER_MODE_FOR_DISPLAY)
-                    bmp
+                    // Build 198 (audit A11): OutOfMemoryError is an
+                    // Error, not an Exception — the catch below never
+                    // saw it and a big page crashed the reader on
+                    // low-RAM phones. On OOM, retry once at half size;
+                    // still OOM = no page, not a crash.
+                    try {
+                        val bmp = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
+                        try {
+                            page.render(bmp, null, null, PdfRenderer.Page.RENDER_MODE_FOR_DISPLAY)
+                        } catch (oom: OutOfMemoryError) {
+                            try { bmp.recycle() } catch (_: Exception) { }
+                            throw oom
+                        }
+                        bmp
+                    } catch (oom: OutOfMemoryError) {
+                        Log.e(TAG, "pdf render OOM, retrying smaller", oom)
+                        try {
+                            val small = Bitmap.createBitmap(
+                                (w / 2).coerceAtLeast(1), (h / 2).coerceAtLeast(1),
+                                Bitmap.Config.ARGB_8888
+                            )
+                            page.render(small, null, null, PdfRenderer.Page.RENDER_MODE_FOR_DISPLAY)
+                            small
+                        } catch (oom2: OutOfMemoryError) {
+                            Log.e(TAG, "pdf render OOM again, giving up page", oom2)
+                            null
+                        }
+                    }
                 } finally {
                     try {
                         page.close()
