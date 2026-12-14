@@ -264,7 +264,10 @@ object TimeCapsules {
             val dropped = list.removeAt(dropIdx)
             CapsuleAlarms.cancel(ctx, dropped.id)
         }
-        val c = Capsule(nextContentId(), t, System.currentTimeMillis(), openAt, false)
+        // Build 224 (batch 2): creation date on real (NTP-corrected)
+        // time, like openAt is judged — a moved wall clock must not
+        // stamp the capsule with a false creation date.
+        val c = Capsule(nextContentId(), t, Store.realNow(ctx), openAt, false)
         list.add(0, c)
         save(ctx, list)
         CapsuleAlarms.schedule(ctx, c)

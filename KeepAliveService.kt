@@ -259,6 +259,13 @@ class KeepAliveService : Service() {
         val active = Store.isActive(this)
         val remaining = Store.remainingMs(this)
         val realEnd = Store.realNow(this) + remaining
+        // Build 224 (batch 2): the chronometer counts down from
+        // setWhen against the WALL clock, so it must be given the
+        // wall-clock end (now + remaining). Passing realEnd made
+        // the notification countdown wrong by exactly the NTP
+        // offset whenever the phone clock was off. The "Ends at"
+        // text still shows realEnd (the true clock time).
+        val chronometerEnd = System.currentTimeMillis() + remaining
 
         val b = Notification.Builder(this, "powerlock")
             .setSmallIcon(smallIcon)
@@ -288,7 +295,7 @@ class KeepAliveService : Service() {
                         b.setUsesChronometer(true)
                             .setChronometerCountDown(true)
                             .setShowWhen(true)
-                            .setWhen(realEnd)
+                            .setWhen(chronometerEnd)
                     }
                 }
                 mode == UNLOCK_LOC && target != null -> {
@@ -310,14 +317,14 @@ class KeepAliveService : Service() {
                         .setUsesChronometer(true)
                         .setChronometerCountDown(true)
                         .setShowWhen(true)
-                        .setWhen(realEnd)
+                        .setWhen(chronometerEnd)
                 }
                 else -> {
                     b.setContentText(L.t("Ends at ", "শেষ হবে ") + fmtClock(realEnd))
                         .setUsesChronometer(true)
                         .setChronometerCountDown(true)
                         .setShowWhen(true)
-                        .setWhen(realEnd)
+                        .setWhen(chronometerEnd)
                 }
             }
             handler.postDelayed(finishTask, remaining)

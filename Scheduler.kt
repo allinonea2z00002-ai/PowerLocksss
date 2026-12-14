@@ -31,8 +31,12 @@ object Scheduler {
     }
 
     private fun lengthMs(s: Schedule): Long {
-        var len = ((s.endMin - s.startMin) + 1440) % 1440
-        if (len == 0) len = 1440
+        // Build 224 (batch 2): start == end is corrupt (the editor
+        // forbids it), not a 24-hour window. Length 0 = no window;
+        // isValidSchedule already keeps such values out, this is
+        // the second line so a corrupt value can never lock a day.
+        if (!isValidSchedule(s)) return 0L
+        val len = ((s.endMin - s.startMin) + 1440) % 1440
         return len * 60_000L
     }
 
@@ -40,7 +44,7 @@ object Scheduler {
     fun activeWindowEnd(ctx: Context, now: Long): Long? {
         var best: Long? = null
         for (s in Store.schedules(ctx)) {
-            if (!s.enabled) continue
+            if (!s.enabled || !isValidSchedule(s)) continue // build 224
             for (off in -1..0) {
                 val c = atMinute(now, off, s.startMin)
                 if (((s.days shr dayIdx(c)) and 1) == 0) continue
@@ -59,7 +63,7 @@ object Scheduler {
     fun nextStart(ctx: Context, now: Long): Pair<Schedule, Long>? {
         var best: Pair<Schedule, Long>? = null
         for (s in Store.schedules(ctx)) {
-            if (!s.enabled) continue
+            if (!s.enabled || !isValidSchedule(s)) continue // build 224
             for (off in 0..7) {
                 val c = atMinute(now, off, s.startMin)
                 if (((s.days shr dayIdx(c)) and 1) == 0) continue

@@ -201,6 +201,19 @@ object Quotes {
 
 data class Schedule(val id: Long, val days: Int, val startMin: Int, val endMin: Int, val enabled: Boolean)
 
+/**
+ * Build 224 (batch 2): a schedule is only ever valid with at least
+ * one weekday bit (and no bits past Sunday), start/end minutes
+ * inside the day, and start != end — exactly what the editor
+ * enforces. Anything else is corrupt data: before, e.g. start=end
+ * became a 24-hour window (lengthMs mapped 0 to 1440) and days=-1
+ * matched every day, so one corrupt value could lock the whole
+ * day. Corrupt schedules are skipped (safe default), never widened.
+ */
+fun isValidSchedule(s: Schedule): Boolean =
+    s.days in 1..127 && s.startMin in 0..1439 && s.endMin in 0..1439 &&
+        s.startMin != s.endMin
+
 data class Session(val start: Long, val end: Long, val dur: Long, val ok: Boolean, val src: String)
 
 /** What the last completed lock achieved: how long it ran and how many blocks fired. */
@@ -940,6 +953,41 @@ object Store {
             .commit()
     }
 
+    /** Longest a session can ever be (startSession/extend cap): 15 days. */
+    private val MAX_SESSION_MS = MAX_MIN * 60_000L
+
+    /**
+     * Build 224 (batch 2): bounded fallback when every piece of session
+     * evidence (total, start/end, checkpoint) is corrupt. One hour,
+     * fail-closed but never an infinite wait for NTP and never a
+     * 15-day trap from a corrupt value.
+     */
+    private const val CORRUPT_SESSION_FALLBACK_MS = 60L * 60_000L
+
+    /**
+     * Build 224 (batch 2): the session total, validated. A corrupt
+     * total (<= 0, or past the 15-day cap no real session can pass)
+     * falls back to end - start when that is sane; 0 when neither is.
+     */
+    private fun validSessionTotal(ctx: Context, p: SharedPreferences): Long {
+        val total = safeLong(p, "total", 0)
+        if (total in 10_000L..MAX_SESSION_MS) return total
+        val derived = safeLong(p, "end", 0) - safeLong(p, "start", 0)
+        if (derived in 10_000L..MAX_SESSION_MS) return derived
+        // Same boot, the elapsed anchors are exact evidence too.
+        if (!rebootedSinceStart(ctx)) {
+            val elapsedDiff = safeLong(p, "endElapsed", 0) - safeLong(p, "startElapsed", 0)
+            if (elapsedDiff in 10_000L..MAX_SESSION_MS) return elapsedDiff
+        }
+        return 0L
+    }
+
+    /** Build 224: the remaining-time checkpoint, validated (-1 = none/corrupt). */
+    private fun validCheckpoint(p: SharedPreferences): Long {
+        val ckpt = safeLong(p, "ckpt_remaining", -1)
+        return if (ckpt in 0..MAX_SESSION_MS) ckpt else -1L
+    }
+
     /**
      * Build 193 (audit A8): re-anchor a running session to this boot
      * after a reboot, so its fate never rests on an untrusted wall
@@ -947,12 +995,23 @@ object Store {
      * - Trusted NTP offset this boot (and the start was trusted):
      *   remaining = end - realNow, the exact truth.
      * - NTP off by the user's choice: remaining = end - wall clock,
-     *   the clock they chose.
+     *   the clock they chose. Build 224: but never more than the
+     *   checkpoint — a clock moved BACK before the reboot used to
+     *   stretch end - wall past the total and restart the full
+     *   duration; the checkpoint is what was really left. The wall
+     *   start/end are then rewritten and start_untrusted set, so
+     *   turning NTP on later cannot resurrect the stretched end.
      * - No trusted time: remaining = last checkpoint (downtime not
      *   counted). A legacy session with no checkpoint (started before
      *   build 193 and rebooted before the new build ever ran) resumes
      *   with the full duration — bounded, never infinite, and the
      *   same fail-closed direction as the old repair.
+     * Build 224: a corrupt total no longer declines the resume (that
+     * left needsNtpCheck true forever — an infinite NTP wait). The
+     * total is validated/derived (validSessionTotal), the remaining
+     * is capped by the checkpoint and the total, and with no sane
+     * evidence at all a bounded 1-hour fallback re-anchors the
+     * session so finalize can end it normally.
      * The wall start/end are rewritten only in the checkpoint case
      * (they rested on an untrusted clock) and start_untrusted is set,
      * so the first later NTP sync re-anchors them exactly via
@@ -964,22 +1023,38 @@ object Store {
         val p = lock(ctx)
         if (!activeFlag(p)) return false
         if (!rebootedSinceStart(ctx)) return false
-        val total = safeLong(p, "total", 0)
+        val total = validSessionTotal(ctx, p)
+        val ckpt = validCheckpoint(p)
         val end = safeLong(p, "end", 0)
         val ntpOn = safeBool(settings(ctx), "ntp_on", true)
         val trusted = ntpOffset(ctx) != null && !safeBool(p, "start_untrusted", false)
         var rewriteWall = false
-        val remaining: Long = when {
+        var remaining: Long = when {
             trusted -> end - realNow(ctx)
-            !ntpOn -> end - System.currentTimeMillis()
+            !ntpOn -> {
+                val wallRemaining = end - System.currentTimeMillis()
+                if (ckpt >= 0 && wallRemaining > ckpt) {
+                    // Clock moved back: trust the checkpoint, not the
+                    // stretched wall end (build 224, batch 2).
+                    rewriteWall = true
+                    ckpt
+                } else wallRemaining
+            }
             else -> {
                 rewriteWall = true
-                val ckpt = safeLong(p, "ckpt_remaining", -1)
-                if (ckpt >= 0) ckpt else total
+                if (ckpt >= 0) ckpt
+                else if (total > 0) total
+                else CORRUPT_SESSION_FALLBACK_MS
             }
         }
-        if (total <= 0 && remaining <= 0) return false
-        val capped = if (total > 0) remaining.coerceIn(0, total) else remaining.coerceAtLeast(0)
+        // Remaining can never exceed what the checkpoint / total say
+        // was left, whichever clock produced the estimate above.
+        if (ckpt >= 0) remaining = minOf(remaining, ckpt)
+        if (total > 0) remaining = minOf(remaining, total)
+        if (total <= 0 && ckpt < 0 && remaining > CORRUPT_SESSION_FALLBACK_MS) {
+            remaining = CORRUPT_SESSION_FALLBACK_MS
+        }
+        val capped = remaining.coerceIn(0, MAX_SESSION_MS)
         val elapsedNow = SystemClock.elapsedRealtime()
         val e = p.edit()
             .putLong("startElapsed", elapsedNow)
@@ -988,17 +1063,19 @@ object Store {
             .putLong("ckpt_remaining", capped)
             .putLong("ckpt_elapsed", elapsedNow)
             .putInt("ckpt_boot", currentBootCount(ctx))
+            // Build 224: write the validated total back, so a corrupt
+            // total is repaired once instead of re-judged every boot.
+            .putLong("total", if (total > 0) total else capped)
         if (rewriteWall) {
             val wallBase = maxOf(System.currentTimeMillis(), safeLong(p, "real_floor", 0))
             e.putLong("end", wallBase + capped)
-            if (total > 0) {
-                // Never before this boot began: with no boot count,
-                // rebootedSinceStart falls back to start-vs-boot-time,
-                // and an old start would re-trigger resume forever,
-                // resetting the countdown on every check.
-                val bootWall = System.currentTimeMillis() - elapsedNow
-                e.putLong("start", maxOf(wallBase + capped - total, bootWall))
-            }
+            // Never before this boot began: with no boot count,
+            // rebootedSinceStart falls back to start-vs-boot-time,
+            // and an old start would re-trigger resume forever,
+            // resetting the countdown on every check.
+            val bootWall = System.currentTimeMillis() - elapsedNow
+            val effTotal = if (total > 0) total else capped
+            e.putLong("start", maxOf(wallBase + capped - effTotal, bootWall))
             e.putBoolean("start_untrusted", true)
             // lockedTotalMs counts from u_locked_since on the wall
             // clock: re-base it so a moved clock cannot inflate it.
@@ -1039,10 +1116,14 @@ object Store {
         val p = lock(ctx)
         if (!activeFlag(p)) return
         if (!safeBool(p, "start_untrusted", false)) return
-        val total = safeLong(p, "total", 0)
-        if (total <= 0) {
-            p.edit().putBoolean("start_untrusted", false).apply()
-            return
+        // Build 224 (batch 2): a corrupt total used to just clear the
+        // flag and leave the session to the unrepaired end (or, after
+        // a reboot, waiting on NTP). Validate/derive the total; with
+        // no sane total the checkpoint bounds it, and with neither a
+        // bounded 1-hour fallback re-anchors below.
+        val ckpt0 = validCheckpoint(p)
+        val total = validSessionTotal(ctx, p).let {
+            if (it > 0) it else if (ckpt0 > 0) ckpt0 else CORRUPT_SESSION_FALLBACK_MS
         }
         val elapsedNow = SystemClock.elapsedRealtime()
         val endElapsed = safeLong(p, "endElapsed", 0)
@@ -1051,6 +1132,7 @@ object Store {
             // count), a stale endElapsed must not extend past it.
             val remaining = (endElapsed - elapsedNow).coerceAtMost(total)
             val e = p.edit().putBoolean("start_untrusted", false)
+                .putLong("total", total) // build 224: repaired total written back
             if (remaining > 0) {
                 e.putLong("end", realNow + remaining)
                     .putLong("start", realNow + remaining - total)
@@ -1063,10 +1145,12 @@ object Store {
         }
         // Build 193 (audit A8): resume from the checkpoint, not from
         // the full duration. No checkpoint (legacy) = full duration.
-        val ckpt = safeLong(p, "ckpt_remaining", -1)
+        // Build 224: checkpoint validated, total already bounded.
+        val ckpt = validCheckpoint(p)
         val remaining = if (ckpt >= 0) ckpt.coerceAtMost(total) else total
         val e = p.edit()
             .putBoolean("start_untrusted", false)
+            .putLong("total", total)
             .putLong("start", realNow + remaining - total)
             .putLong("end", realNow + remaining)
             .putLong("startElapsed", elapsedNow)
@@ -1171,17 +1255,24 @@ object Store {
         }
         if (sessionTimeLeft(ctx)) return
         val src = safeStringOr(p, "src", "manual") ?: "manual"
-        if (unlockMode(ctx) != UNLOCK_TIME) {
+        val session = if (unlockMode(ctx) != UNLOCK_TIME) {
             // Build 159: a location session that never engaged (armed
             // wait, timer ran out) is not a completed lock.
-            val lockedMs = lockedTotalMs(ctx)
-            addSession(ctx, Session(safeLong(p, "start", end), end, lockedMs, lockedMs > 0, src))
+            val lockedMs = lockedTotalMs(ctx).coerceIn(0, MAX_SESSION_MS)
+            Session(safeLong(p, "start", end), end, lockedMs, lockedMs > 0, src)
         } else {
-            addSession(ctx, Session(safeLong(p, "start", end), end, safeLong(p, "total", 0), true, src))
+            // Build 224: validated total — a corrupt total must not
+            // record an absurd duration into the history/focus stats.
+            Session(safeLong(p, "start", end), end, validSessionTotal(ctx, p), true, src)
         }
-        val e = p.edit().putBoolean("active", false).putLong("lastDone", end)
-        clearUnlock(e)
-        e.commit() // build 202: an expired lock must not come back after power loss
+        // Build 224 (batch 2): record + claim (active=false) in ONE
+        // commit. Before, addSession committed first and the claim
+        // second; dying between them left the session active and
+        // expired, so the next finalize recorded it a second time.
+        addSession(ctx, session) { e ->
+            e.putBoolean("active", false).putLong("lastDone", end)
+            clearUnlock(e)
+        }
         Scheduler.cancelSessionEnd(ctx)
         Dnd.restore(ctx) // lock over: notifications come back
         FocusSound.stop() // lock over: the focus sound stops
@@ -1290,10 +1381,11 @@ object Store {
         val src = safeStringOr(p, "src", "manual") ?: "manual"
         // Build 159: history counts only the time actually locked —
         // an armed wait at home is not focus time.
-        addSession(ctx, Session(start, now, lockedTotalMs(ctx), true, src))
-        val e = p.edit().putBoolean("active", false).putLong("lastDone", now).putLong("end", now)
-        clearUnlock(e)
-        e.commit()
+        // Build 224: record + claim in one commit (see finalizeIfExpired).
+        addSession(ctx, Session(start, now, lockedTotalMs(ctx).coerceIn(0, MAX_SESSION_MS), true, src)) { e ->
+            e.putBoolean("active", false).putLong("lastDone", now).putLong("end", now)
+            clearUnlock(e)
+        }
         Scheduler.cancelSessionEnd(ctx)
         Dnd.restore(ctx) // lock over: notifications come back
         FocusSound.stop() // lock over: the focus sound stops
@@ -1481,8 +1573,8 @@ object Store {
         val now = System.currentTimeMillis()
         val start = safeLong(p, "start", now)
         val src = safeStringOr(p, "src", "manual") ?: "manual"
-        val durMs = if (unlockMode(ctx) != UNLOCK_TIME) lockedTotalMs(ctx) else now - start
-        addSession(ctx, Session(start, now, durMs, false, src))
+        val durMs = (if (unlockMode(ctx) != UNLOCK_TIME) lockedTotalMs(ctx) else now - start)
+            .coerceIn(0, MAX_SESSION_MS) // build 224: a moved clock cannot record a negative/absurd duration
         // Build 220 (serious batch 3): suppress the schedule window
         // ONLY when the stopped session was itself started by the
         // schedule. Before, stopping ANY session (manual, routine,
@@ -1490,10 +1582,13 @@ object Store {
         // so the scheduled lock silently never started that day.
         val w = if (src == "schedule")
             Scheduler.activeWindowEnd(ctx, realNow(ctx)) else null
-        val e = p.edit().putBoolean("active", false).putLong("end", now)
-        if (w != null) e.putLong("suppress", w)
-        clearUnlock(e)
-        e.commit() // build 202: a stopped lock must not return after power loss
+        // Build 224: record + claim in one commit (see finalizeIfExpired);
+        // a stopped lock must not return after power loss (build 202).
+        addSession(ctx, Session(start, now, durMs, false, src)) { e ->
+            e.putBoolean("active", false).putLong("end", now)
+            if (w != null) e.putLong("suppress", w)
+            clearUnlock(e)
+        }
         Scheduler.cancelSessionEnd(ctx)
         Dnd.restore(ctx) // lock over: notifications come back
         FocusSound.stop() // lock over: the focus sound stops
@@ -1745,10 +1840,24 @@ object Store {
 
     // Build 215 (audit C): synchronized + commit - completed_total/sessions
     // are read-modify-write and can be reached from service + UI threads.
+    // Build 224 (batch 2): atomic finalize. The caller's claim
+    // (active=false, lastDone/end, clearUnlock, suppress) is applied
+    // to the SAME editor as the session record, focus totals and
+    // summary, so one commit either records-and-claims or neither —
+    // dying mid-finalize can no longer leave an active expired
+    // session that a second finalize records again. As a second
+    // line, an identical last record (same start/end/dur/ok/src to
+    // the millisecond — no real sequential session can match) is
+    // treated as already recorded: the claim still applies, but the
+    // record, counters and side effects do not run twice.
     @Synchronized
-    private fun addSession(ctx: Context, s: Session) {
+    private fun addSession(
+        ctx: Context, s: Session,
+        claim: ((SharedPreferences.Editor) -> Unit)? = null
+    ) {
         val list = sessions(ctx).toMutableList()
-        list.add(s)
+        val duplicate = list.lastOrNull() == s
+        if (!duplicate) list.add(s)
         val trimmed = if (list.size > 500) list.subList(list.size - 500, list.size) else list
         val arr = JSONArray()
         for (x in trimmed) {
@@ -1760,33 +1869,38 @@ object Store {
             o.put("src", x.src)
             arr.put(o)
         }
-        val le = lock(ctx).edit().putString("sessions", arr.toString())
-        // Build 176: lifetime completed count - the 500-session trim
-        // must not rewind garden/wheel progress
-        if (s.ok) {
-            val cur = if (lock(ctx).contains("completed_total")) safeInt(lock(ctx), "completed_total", 0)
-            else list.count { it.ok } - 1
-            le.putInt("completed_total", cur + 1)
+        val le = lock(ctx).edit()
+        if (!duplicate) {
+            le.putString("sessions", arr.toString())
+            // Build 176: lifetime completed count - the 500-session trim
+            // must not rewind garden/wheel progress
+            if (s.ok) {
+                val cur = if (lock(ctx).contains("completed_total")) safeInt(lock(ctx), "completed_total", 0)
+                else list.count { it.ok } - 1
+                le.putInt("completed_total", cur + 1)
+                recordFocus(ctx, s, le) // build 224: same commit
+                saveSessionSummary(ctx, s, le) // build 224: same commit
+            }
         }
+        claim?.invoke(le)
         le.commit()
-        if (s.ok) recordFocus(ctx, s)
-        if (s.ok) saveSessionSummary(ctx, s)
-        if (s.ok) Badges.check(ctx)
-        if (s.ok) Garden.onLockCompleted(ctx)
+        if (!duplicate && s.ok) Badges.check(ctx)
+        if (!duplicate && s.ok) Garden.onLockCompleted(ctx)
     }
 
     /** The last completed lock's summary (duration + blocks fired in its window),
-     * shown once as a dialog and kept as a line on Home. */
-    private fun saveSessionSummary(ctx: Context, s: Session) {
+     * shown once as a dialog and kept as a line on Home. Build 224:
+     * written into the finalize editor so it commits with the record. */
+    private fun saveSessionSummary(ctx: Context, s: Session, e: SharedPreferences.Editor) {
         try {
             val blocks = Extra.attempts(ctx).count { it.first >= s.start && it.first <= s.end }
             val o = JSONObject()
             o.put("d", s.dur)
             o.put("b", blocks)
             o.put("e", s.end)
-            lock(ctx).edit().putString("last_summary", o.toString()).putBoolean("sum_pending", true).apply()
-        } catch (e: Exception) {
-            Log.e(TAG, "summary save failed", e)
+            e.putString("last_summary", o.toString()).putBoolean("sum_pending", true)
+        } catch (ex: Exception) {
+            Log.e(TAG, "summary save failed", ex)
         }
     }
 
@@ -1807,9 +1921,10 @@ object Store {
         lock(ctx).edit().putBoolean("sum_pending", false).apply()
     }
 
-    /** A completed lock counts toward the streak + focus totals (date-keyed, kept 90 days). */
+    /** A completed lock counts toward the streak + focus totals (date-keyed, kept 90 days).
+     * Build 224: written into the finalize editor, one commit with the record. */
     @Synchronized
-    private fun recordFocus(ctx: Context, s: Session) {
+    private fun recordFocus(ctx: Context, s: Session, e: SharedPreferences.Editor) {
         try {
             val p = lock(ctx)
             val min = (s.dur / 60000L).toInt().coerceAtLeast(1)
@@ -1854,9 +1969,8 @@ object Store {
                 if (k !in keep) drop.add(k)
             }
             for (k in drop) obj.remove(k)
-            p.edit().putString("focus_days", obj.toString())
+            e.putString("focus_days", obj.toString())
                 .putLong("focus_total_min", safeLong(p, "focus_total_min", 0) + min)
-                .commit()
         } catch (e: Exception) {
             Log.e(TAG, "focus record failed", e)
         }
@@ -1986,7 +2100,11 @@ object Store {
             for (i in 0 until arr.length()) {
                 try {
                     val o = arr.getJSONObject(i)
-                    out.add(Schedule(o.getLong("id"), o.getInt("d"), o.getInt("s"), o.getInt("e"), o.getBoolean("on")))
+                    val s = Schedule(o.getLong("id"), o.getInt("d"), o.getInt("s"), o.getInt("e"), o.getBoolean("on"))
+                    // Build 224: corrupt values are skipped, never
+                    // widened into a full-day / every-day lock.
+                    if (isValidSchedule(s)) out.add(s)
+                    else Log.e(TAG, "corrupt schedule skipped: days=${s.days} start=${s.startMin} end=${s.endMin}")
                 } catch (_: Exception) { continue }
             }
         } catch (e: Exception) {
@@ -2005,17 +2123,19 @@ object Store {
      * stay allowed. Callers toast + refresh on false.
      */
     fun saveSchedules(ctx: Context, list: List<Schedule>): Boolean {
+        // Build 224: never persist a corrupt schedule (see isValidSchedule).
+        val clean = list.filter { isValidSchedule(it) }
         if (isActive(ctx) || isLocProtecting(ctx)) {
             val old = schedules(ctx)
             for (o in old) {
-                val n = list.firstOrNull { it.id == o.id } ?: return false // deleted
+                val n = clean.firstOrNull { it.id == o.id } ?: return false // deleted
                 val sameWindow = n.days == o.days && n.startMin == o.startMin && n.endMin == o.endMin
                 if (!sameWindow) return false // edited
                 if (o.enabled && !n.enabled) return false // disabled
             }
         }
         val arr = JSONArray()
-        for (x in list) {
+        for (x in clean) {
             val o = JSONObject()
             o.put("id", x.id)
             o.put("d", x.days)

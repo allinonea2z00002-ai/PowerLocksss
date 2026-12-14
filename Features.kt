@@ -100,7 +100,7 @@ object Extra {
 
     /** Build number, bumped on every push — shown in Settings so the user can
      * confirm which build is installed. A String because L.num takes a String. */
-    const val BUILD_ID = "223"
+    const val BUILD_ID = "224"
 
     // ---------- extend time (never reduce) ----------
 
@@ -4631,7 +4631,10 @@ fun MainActivity.attemptsCard(): View {
     val c = card()
     c.addView(section(L.t("Blocked attempts", "আটকানো চেষ্টা")))
     val list = Extra.attempts(this)
-    val now = System.currentTimeMillis()
+    // Build 224 (batch 2): attempts are stamped in real time
+    // (build 216), so today/week/chart must be judged in real time
+    // too — the wall clock moved blocks across days in this card.
+    val now = Store.realNow(this)
     val today = Store.dayStart(now, 0)
     val week = Store.dayStart(now, -6)
     var nToday = 0
@@ -4764,9 +4767,11 @@ private fun MainActivity.appLabelFor(pkg: String): String {
     }
 }
 
-/** "17:22" today, "23 Nov, 17:22" on earlier days (digits localized). */
-private fun formatDiagTime(t: Long): String {
-    val todayStart = Store.dayStart(System.currentTimeMillis(), 0)
+/** "17:22" today, "23 Nov, 17:22" on earlier days (digits localized).
+ * Build 224: "today" is the real (NTP-corrected) day, matching the
+ * real-time stamps logAttempt writes (build 216). */
+private fun formatDiagTime(t: Long, realNow: Long): String {
+    val todayStart = Store.dayStart(realNow, 0)
     val sdf = if (t >= todayStart) SimpleDateFormat("HH:mm", Locale.getDefault())
     else SimpleDateFormat("d MMM, HH:mm", Locale.getDefault())
     return L.num(sdf.format(Date(t)))
@@ -4779,7 +4784,7 @@ private fun MainActivity.diagRow(ev: Extra.DiagEvent): View {
     top.orientation = LinearLayout.HORIZONTAL
     top.gravity = Gravity.CENTER_VERTICAL
     top.addView(tv(appLabelFor(ev.p), 15f, C.text, 1), lp(0, WRAP, weight = 1f))
-    top.addView(tv(formatDiagTime(ev.t), 12f, C.muted))
+    top.addView(tv(formatDiagTime(ev.t, Store.realNow(this)), 12f, C.muted))
     row.addView(top, lp(MATCH, WRAP))
     // Build 118: also show the package name, so a blocked entry can be
     // identified (the label alone does not say which app it is).
@@ -5075,8 +5080,13 @@ private fun MainActivity.newCapsuleDialog() {
     et.minLines = 3
     // build 216: stated length limit, enforced while typing
     et.filters = arrayOf(InputFilter.LengthFilter(TimeCapsules.MAX_TEXT))
-    // default open date: 30 days from now
+    // Default open date: 30 days from now. Build 224 (batch 2):
+    // based on real (NTP-corrected) time, not the movable wall
+    // clock — openAt is judged against realNow, so a clock set
+    // back must not seal a capsule to a date already past in
+    // real time (or push it out by the clock error).
     val chosen = Calendar.getInstance()
+    chosen.timeInMillis = Store.realNow(this)
     chosen.add(Calendar.DAY_OF_YEAR, 30)
     fun openDayStart(cal: Calendar): Long {
         val c = cal.clone() as Calendar
@@ -5094,8 +5104,10 @@ private fun MainActivity.newCapsuleDialog() {
     val pickDate = outlineBtn(L.t("Pick a date", "তারিখ বাছুন"), C.primary)
     pickDate.setOnClickListener {
         val min = Calendar.getInstance()
+        min.timeInMillis = Store.realNow(this) // build 224: real-time bounds
         min.add(Calendar.DAY_OF_YEAR, 1)
         val max = Calendar.getInstance()
+        max.timeInMillis = Store.realNow(this)
         max.add(Calendar.YEAR, 1)
         val dpd = DatePickerDialog(
             this, android.R.style.Theme_DeviceDefault_Dialog,
