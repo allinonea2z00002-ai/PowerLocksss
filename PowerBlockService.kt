@@ -230,6 +230,7 @@ class PowerBlockService : AccessibilityService() {
     private var installGuardOn = true
     private var lastInstallScan = 0L
     private var lastInstallBlock = 0L
+    private var lastPlayStoreScan = 0L
     // App-info guard (build 141): during a lock, the Settings App info
     // page for PowerLock itself must not be reachable — its Clear storage /
     // Clear cache / Force stop buttons would wipe the session or kill the
@@ -712,9 +713,9 @@ class PowerBlockService : AccessibilityService() {
             onUserGuard(e)
             // New-app install block (build 120): lock-gated — during a lock
             // a new app cannot be installed and PowerLock itself cannot be
-            // updated (updating it mid-lock would remove the lock). Play
-            // Store installs are always allowed (they never show the system
-            // installer screen), and updates to other apps are allowed.
+            // updated (updating it mid-lock would remove the lock). Build
+            // 195: Play Store new installs are blocked too; updates to
+            // other apps are allowed.
             onInstallGuard(e)
             // App-info guard (build 141): lock-gated — during a lock the
             // Settings App info page for PowerLock itself is blocked, so
@@ -1721,11 +1722,86 @@ class PowerBlockService : AccessibilityService() {
     }
 
     /**
+     * Build 195 (audit A1, user choice: block only NEW Play Store
+     * installs, updates keep running). The Store never shows the
+     * system installer screen, so the generic guard below cannot see
+     * it. Two signals, both lock-gated by the caller:
+     * 1. The Install button tap itself (typeViewClicked, added to
+     *    service_config): block at once and re-check the staged
+     *    sessions a few times as the download starts. An Update tap
+     *    is not blocked.
+     * 2. Install sessions staged by the Store, checked on every Store
+     *    window/content event (throttled 100 ms): a session whose
+     *    target package is not installed yet is a new install — try
+     *    to abandon the session and block. An already-installed
+     *    target is an update and runs. PowerLock itself is blocked
+     *    even as an update; allowlisted packages run.
+     * Honest limit: the session belongs to the Store, so abandon may
+     * be refused and a download already started may still finish —
+     * this is best-effort, not the hard wall that blocking the Store
+     * outright would be. Browsing the Store is never blocked.
+     */
+    private fun onPlayStoreInstall(e: AccessibilityEvent) {
+        when (e.eventType) {
+            AccessibilityEvent.TYPE_VIEW_CLICKED -> {
+                val clicked = normaliseName(
+                    (e.text.joinToString(" ") + " " + (e.contentDescription ?: "")).trim()
+                )
+                val isInstallTap = (clicked.contains("install") || clicked.contains("ইনস্টল")) &&
+                    !clicked.contains("uninstall") && !clicked.contains("আনইনস্টল") &&
+                    !clicked.contains("update") && !clicked.contains("আপডেট")
+                if (!isInstallTap) return
+                blockInstall("com.android.vending", "New app (Play Store)")
+                // The session is staged after the tap: re-check as it
+                // appears so abandon gets its chance early.
+                for (delay in longArrayOf(300, 1000, 3000, 8000)) {
+                    handler.postDelayed({ if (protecting()) checkPlayStoreSessions() }, delay)
+                }
+            }
+            AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED,
+            AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED -> {
+                val now = SystemClock.uptimeMillis()
+                if (now - lastPlayStoreScan < 100) return
+                lastPlayStoreScan = now
+                checkPlayStoreSessions()
+            }
+        }
+    }
+
+    /** Build 195: one pass over Store-staged install sessions. */
+    private fun checkPlayStoreSessions() {
+        for (session in installSessions()) {
+            if (session.installerPackageName != "com.android.vending") continue
+            val target = session.appPackageName ?: continue
+            if (target != packageName && target in Extra.installAllowApps(this)) continue
+            val alreadyInstalled = try {
+                packageManager.getApplicationInfo(target, 0); true
+            } catch (_: Exception) { false }
+            // Update of an installed app: allowed (user choice).
+            if (alreadyInstalled && target != packageName) continue
+            // New install (or a PowerLock update): try to abandon the
+            // session — the Store owns it, so this may be refused —
+            // and put the block screen up either way.
+            try {
+                packageManager.packageInstaller.abandonSession(session.sessionId)
+            } catch (ex: Exception) {
+                Log.e(TAG, "abandon Play Store session failed", ex)
+            }
+            blockInstall(
+                "com.android.vending",
+                session.appLabel?.toString()?.takeIf { it.isNotEmpty() } ?: target
+            )
+            return
+        }
+    }
+
+    /**
      * New-app install block (build 120): during a lock, a new app cannot be
      * installed and PowerLock itself cannot be updated — updating it mid-lock
      * would remove the lock (the user caught this hole: build a lock-free
-     * PowerLock update and the lock is gone). Play Store installs are always
-     * allowed (they never show the system installer screen). Updates to
+     * PowerLock update and the lock is gone). Build 195 (audit A1, user
+     * choice): Play Store NEW installs are blocked too, updates still
+     * run — see onPlayStoreInstall. Updates to
      * other already-installed apps are allowed — the user's GitHub APKs are
      * updates — and packages on the install allowlist can be installed or
      * updated. Lock-gated: only fires while protecting(). Toggle:
@@ -1738,12 +1814,16 @@ class PowerBlockService : AccessibilityService() {
         if (!protecting()) return
         val pkg = e.packageName?.toString() ?: return
         if (pkg == packageName) return
-        // Play Store installs are always allowed (build 190: explicit,
-        // before any session/structure logic can mistake a Store screen
-        // for an installer confirmation). The Google package installer
-        // (com.google.android.packageinstaller) is NOT the Play Store
-        // and stays guarded below.
-        if (pkg == "com.android.vending") return
+        // Build 195 (audit A1): the Play Store gets its own session-
+        // based guard (new installs blocked, updates allowed) instead
+        // of the old always-allowed return, and never runs the generic
+        // text logic below — a Store browsing page must not false-block.
+        // The Google package installer (com.google.android.
+        // packageinstaller) is NOT the Play Store and stays guarded below.
+        if (pkg == "com.android.vending") {
+            onPlayStoreInstall(e)
+            return
+        }
         // Not only the system installer: Aurora/F-Droid-style stores
         // stage their own sessions and show their own screens. Any
         // package may trigger, but the session relevance check below
