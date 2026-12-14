@@ -531,6 +531,8 @@ class PowerBlockService : AccessibilityService() {
             registerSiteBlocked()
             Store.kickService(this)
             Scheduler.onAlarm(this)
+            handler.removeCallbacks(limitTicker)
+            handler.postDelayed(limitTicker, 30_000)
         } catch (e: Exception) {
             Log.e(TAG, "onServiceConnected failed", e)
         }
@@ -2322,6 +2324,71 @@ class PowerBlockService : AccessibilityService() {
     }
 
     // ---------- daily limits ----------
+
+
+    /**
+     * Build 210 (audit B): 30-second ticker for the gaps events miss —
+     * a static video crosses its daily limit with no window event;
+     * screen-off time must not count as usage; midnight must reset
+     * even if the app stays open; a block overlay whose app is gone
+     * must not stay stuck on screen.
+     */
+    private val limitTicker = Runnable { limitTick() }
+
+    private fun limitTick() {
+        try {
+            val now = SystemClock.uptimeMillis()
+            val day = Store.dayKey(0)
+            if (day != usageDay) {
+                val prev = usagePkg
+                if (prev != null) {
+                    val secs = (now - usageSince) / 1000
+                    if (secs > 0) Extra.addUsage(this, prev, secs)
+                    usageSince = now
+                }
+                usageDay = day
+                usageToday.clear()
+                usageToday.putAll(Extra.usageTodayAll(this))
+            }
+            val pm = getSystemService(Context.POWER_SERVICE) as android.os.PowerManager
+            if (!pm.isInteractive) {
+                val prev = usagePkg
+                if (prev != null) {
+                    val secs = (now - usageSince) / 1000
+                    if (secs > 0) {
+                        Extra.addUsage(this, prev, secs)
+                        usageToday[prev] = (usageToday[prev] ?: 0L) + secs
+                    }
+                    usagePkg = null
+                    usageSince = now
+                }
+            } else {
+                val cur = usagePkg
+                if (cur != null && limitMap.containsKey(cur) && limitReached(cur) &&
+                    !isBlockOverlayAttached()
+                ) {
+                    limitBlockActive = true
+                    showBlockOverlay(
+                        cur,
+                        L.t("Daily limit reached — opens again tomorrow", "দৈনিক লিমিট শেষ — আগামীকাল আবার খুলবে")
+                    )
+                    Extra.logAttempt(this, "limit", cur)
+                }
+            }
+            if (isBlockOverlayAttached() && !protecting() && !limitBlockActive) {
+                hideBlockOverlay()
+            } else if (isBlockOverlayAttached() && limitBlockActive &&
+                blockedPkg != null && lastForegroundPkg != null &&
+                lastForegroundPkg != blockedPkg && !protecting()
+            ) {
+                hideBlockOverlay()
+                limitBlockActive = false
+            }
+        } catch (e: Exception) {
+            Log.e(TAG, "limit ticker failed", e)
+        }
+        handler.postDelayed(limitTicker, 30_000)
+    }
 
     /** Today's usage, loaded once at start; trackUsage keeps it fresh in memory. */
     private fun loadUsage() {
