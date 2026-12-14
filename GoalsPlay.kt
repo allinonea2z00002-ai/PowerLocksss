@@ -517,11 +517,16 @@ object LuckyWheel {
     fun spinsAvailable(ctx: Context): Int {
         val st = Store.settings(ctx)
         val completed = Store.focusStats(ctx).completed
-        val seen = st.getInt(KEY_SEEN, 0)
+        var seen = st.getInt(KEY_SEEN, 0)
         val banked = st.getInt(KEY_SPINS, 0)
+        // Build 217 (audit C): completed went backwards (history reset) —
+        // reset seen too, or no new spin would ever bank until completed
+        // climbed past the old seen value.
+        val reset = completed < seen
+        if (reset) seen = completed
         val add = (completed - seen).coerceAtLeast(0)
         val total = (banked + add).coerceAtMost(MAX_BANKED)
-        if (add > 0 || total != banked) {
+        if (reset || add > 0 || total != banked) {
             st.edit().putInt(KEY_SEEN, completed).putInt(KEY_SPINS, total).apply()
         }
         return total
@@ -563,10 +568,13 @@ object LuckyWheel {
      * counter, or text only (quote / fun fact).
      */
     fun applyReward(ctx: Context, reward: WheelReward): String {
+        var gardenFull = false
         try {
             when (reward.id) {
-                "flower" -> Garden.addBonus(ctx, "flower")
-                "bush" -> Garden.addBonus(ctx, "bush")
+                // Build 217 (audit C): a full garden adds nothing — the
+                // result line below must not claim a plant bloomed.
+                "flower" -> gardenFull = !Garden.addBonus(ctx, "flower")
+                "bush" -> gardenFull = !Garden.addBonus(ctx, "bush")
                 "treat" -> Pet.treat(ctx)
                 "star" -> {
                     val st = Store.settings(ctx)
@@ -580,6 +588,12 @@ object LuckyWheel {
             Store.settings(ctx).edit().putString(KEY_LAST, o.toString()).apply()
         } catch (e: Exception) {
             Log.e(TAG, "wheel reward failed", e)
+        }
+        if (gardenFull) {
+            return L.t(
+                "Your garden is full (" + Garden.MAX + " plants), so this one could not be planted.",
+                "তোমার বাগান ভরে গেছে (" + L.num(Garden.MAX.toString()) + "টি গাছ), তাই এটা লাগানো গেল না।"
+            )
         }
         return when (reward.id) {
             "flower" -> L.t("A new flower blooms in your garden!", "তোমার বাগানে একটা নতুন ফুল ফুটল!")
@@ -655,7 +669,10 @@ object Journey {
                 // Build 175: yesterday may have been counted mid-day and
                 // then frozen partial - recount it once complete
                 if (d != today && d != yesterday && obj.has(d)) continue
-                val m = Store.distanceForDay(ctx, d).toLong()
+                // Build 217 (audit C): today/yesterday are re-read and
+                // overwritten — never let a re-read shrink a day's
+                // counted distance (route pruning, clock change).
+                val m = maxOf(obj.optLong(d, 0L), Store.distanceForDay(ctx, d).toLong())
                 if (obj.optLong(d, -1L) != m) {
                     obj.put(d, m)
                     changed = true
@@ -673,6 +690,13 @@ object Journey {
             return 0.0
         }
     }
+
+    /**
+     * Km as shown to the user: floored to 0.1 and capped at the total,
+     * so 399.96 km reads "399.9 / 400" — never "400.0" before arrival.
+     */
+    fun displayKm(km: Double): Double =
+        minOf(Math.floor(km.coerceAtLeast(0.0) * 10.0) / 10.0, TOTAL_KM.toDouble())
 
     /** Stops already reached at [km]. */
     fun reached(km: Double): List<JourneyStop> = STOPS.filter { km >= it.km }
@@ -781,17 +805,28 @@ class WheelView(ctx: Context, private val rewards: List<WheelReward>) : View(ctx
             wheelAngle = it.animatedValue as Float
             invalidate()
         }
+        // Build 217 (audit C): cancel() fires onAnimationCancel AND then
+        // onAnimationEnd — without this guard a cancelled spin refunded
+        // the spin and still granted the reward. Exactly one of
+        // onCancel / onEnd may run.
+        var settled = false
         anim.addListener(object : AnimatorListenerAdapter() {
             override fun onAnimationEnd(animation: Animator) {
+                if (settled) return
+                settled = true
                 // Normalise to the same visual position (segmentAt checks out:
                 // the pointer now sits on the target segment's centre).
                 wheelAngle = ((end % 360f) + 360f) % 360f
                 invalidate()
                 animator = null
-                if (segmentAt(wheelAngle) == t) onEnd()
+                // Landed somewhere unexpected: refund like a cancel
+                // instead of silently keeping the spent spin.
+                if (segmentAt(wheelAngle) == t) onEnd() else onCancel()
             }
 
             override fun onAnimationCancel(animation: Animator) {
+                if (settled) return
+                settled = true
                 animator = null
                 onCancel()
             }

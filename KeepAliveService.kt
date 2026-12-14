@@ -16,6 +16,7 @@ import android.app.PendingIntent
 import android.app.Service
 import android.content.Context
 import android.content.Intent
+import android.content.pm.ServiceInfo
 import android.graphics.Color
 import android.os.Build
 import android.os.Bundle
@@ -181,6 +182,21 @@ class KeepAliveService : Service() {
         }
     }
 
+    /**
+     * Go foreground with the explicit dataSync type (build 217, audit C —
+     * same pattern as SiteBlockService). The manifest already declares
+     * foregroundServiceType="dataSync"; naming it here too keeps the
+     * service valid if targetSdk is raised later, where an untyped
+     * startForeground is rejected. dataSync needs no runtime permission.
+     */
+    private fun goForeground(n: Notification) {
+        if (Build.VERSION.SDK_INT >= 29) {
+            startForeground(1, n, ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC)
+        } else {
+            startForeground(1, n)
+        }
+    }
+
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         try {
             L.load(this)
@@ -195,8 +211,7 @@ class KeepAliveService : Service() {
             // sync, icon building) that could throw or stall before
             // reaching its own startForeground at the end. refresh()
             // replaces this notification with the real one.
-            startForeground(
-                1,
+            goForeground(
                 Notification.Builder(this, "powerlock")
                     .setSmallIcon(android.R.drawable.ic_lock_lock)
                     .setContentTitle("PowerLock 2")
@@ -319,7 +334,7 @@ class KeepAliveService : Service() {
             b.setContentTitle(L.t("PowerLock 2 is ready", "PowerLock 2 প্রস্তুত"))
                 .setContentText(L.t("Protection is off", "প্রটেকশন বন্ধ আছে"))
         }
-        startForeground(1, b.build())
+        goForeground(b.build())
         LockWidget.refresh(this) // the notification and the widget show the same state
     }
 

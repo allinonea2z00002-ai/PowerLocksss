@@ -1,5 +1,4 @@
-<?xml version="1.0" encoding="utf-8"?>
-<adaptive-icon xmlns:android="http://schemas.android.com/apk/res/android">
-    <background android:drawable="@color/powerlock_icon_bg" />
-    <foreground android:drawable="@drawable/powerlock_icon_fg" />
-</adaptive-icon>
+<!-- Dead stub (build 217, audit C): root copy, not used by the workflow
+     or the manifest (the real resources live under app/src/main/res and
+     the workflow generates its own icon files). Kept only because the
+     push tool cannot delete files; safe to delete from the repo. -->

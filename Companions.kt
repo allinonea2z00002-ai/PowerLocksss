@@ -68,6 +68,10 @@ data class GardenPlant(val kind: String, val variant: Int, val earnedAt: Long)
 
 object Garden {
     private const val KEY = "garden_plants"
+    // Build 217 (audit C): lock plants planted so far, counted apart from
+    // the garden list — a wheel bonus plant used to occupy a slot and
+    // silently skip the next lock plant (e.g. the 5th-lock bush).
+    private const val KEY_LOCK_COUNT = "garden_lock_count"
     const val MAX = 200
 
     /** What the n-th completed lock (1-based) plants. */
@@ -75,7 +79,9 @@ object Garden {
         return when {
             n % 10 == 0 -> GardenPlant("tree", (n / 10) % 3, 0L)
             n % 5 == 0 -> GardenPlant("bush", (n / 5) % 3, 0L)
-            else -> GardenPlant("flower", n % 5, 0L)
+            // (n - 1) so variant 0 occurs too (n % 5 never gave it for
+            // flowers: n = 5, 10, ... are bush/tree, never flower)
+            else -> GardenPlant("flower", (n - 1) % 5, 0L)
         }
     }
 
@@ -119,13 +125,27 @@ object Garden {
     fun sync(ctx: Context): List<GardenPlant> {
         val have = list(ctx).toMutableList()
         val want = Store.focusStats(ctx).completed.coerceAtMost(MAX)
-        if (have.size >= want) return have
-        val now = System.currentTimeMillis()
-        for (n in have.size + 1..want) {
-            val p = plantFor(n)
-            have.add(p.copy(earnedAt = now))
+        val prefs = Store.settings(ctx)
+        var lockCount = prefs.getInt(KEY_LOCK_COUNT, -1)
+        if (lockCount < 0) {
+            // Migration (build 217): no separate count yet — infer it the
+            // old way (garden size, capped at completed locks). From now
+            // on bonus plants never consume a lock plant's turn.
+            lockCount = minOf(have.size, want)
+            prefs.edit().putInt(KEY_LOCK_COUNT, lockCount).apply()
         }
-        save(ctx, have)
+        if (lockCount >= want) return have
+        val now = System.currentTimeMillis()
+        var changed = false
+        while (lockCount < want && have.size < MAX) {
+            lockCount++
+            have.add(plantFor(lockCount).copy(earnedAt = now))
+            changed = true
+        }
+        if (changed) {
+            save(ctx, have)
+            prefs.edit().putInt(KEY_LOCK_COUNT, lockCount).apply()
+        }
         return have
     }
 
@@ -140,19 +160,22 @@ object Garden {
 
     /**
      * A bonus plant (lucky wheel reward). Only appends — it never removes
-     * or replaces a lock plant, and it stays in the garden forever. (It
-     * does occupy a garden slot, so sync() adds the next lock plant only
-     * once completed locks outnumber the garden — the count catches up.)
+     * or replaces a lock plant, and it stays in the garden forever. It
+     * does not consume a lock plant's turn (sync counts lock plants
+     * separately). Returns false when the garden is already full, so the
+     * caller can say so instead of claiming a plant was added.
      */
-    fun addBonus(ctx: Context, kind: String) {
-        try {
+    fun addBonus(ctx: Context, kind: String): Boolean {
+        return try {
             val have = list(ctx).toMutableList()
-            if (have.size >= MAX) return
+            if (have.size >= MAX) return false
             val variant = (System.currentTimeMillis() / 1000 % 5).toInt()
             have.add(GardenPlant(kind, variant, System.currentTimeMillis()))
             save(ctx, have)
+            true
         } catch (e: Exception) {
             Log.e(TAG, "garden bonus failed", e)
+            false
         }
     }
 }
@@ -247,8 +270,13 @@ object Pet {
     /** Feed Mimi. Returns false when the last meal was under an hour ago. */
     fun feed(ctx: Context): Boolean {
         val s = state(ctx)
-        if (System.currentTimeMillis() - s.lastFed < FEED_COOLDOWN_MS) return false
-        save(ctx, s.copy(fed = s.fed + 1, lastFed = System.currentTimeMillis()))
+        val now = System.currentTimeMillis()
+        // Build 217 (audit C): only a real elapsed time inside the
+        // cooldown blocks. If the clock was moved forward for a feed and
+        // then back, lastFed sits in the future and the old check made
+        // the cooldown last that much longer.
+        if (now - s.lastFed in 0 until FEED_COOLDOWN_MS) return false
+        save(ctx, s.copy(fed = s.fed + 1, lastFed = now))
         return true
     }
 

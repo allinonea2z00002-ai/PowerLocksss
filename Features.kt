@@ -100,7 +100,7 @@ object Extra {
 
     /** Build number, bumped on every push — shown in Settings so the user can
      * confirm which build is installed. A String because L.num takes a String. */
-    const val BUILD_ID = "216"
+    const val BUILD_ID = "217"
 
     // ---------- extend time (never reduce) ----------
 
@@ -5266,6 +5266,7 @@ fun MainActivity.petCard(): View {
     c.addView(
         tv(
             L.t("Level ", "লেভেল ") + L.num(Pet.level(fs.completed).toString()) +
+                " / " + L.num("20") +
                 " · " + L.t(moodEn, moodBn),
             16f, C.text, 1
         ),
@@ -5289,7 +5290,7 @@ fun MainActivity.petCard(): View {
     }
     c.addView(
         tv(
-            L.t("Mimi grows with your focus — one level per 5 completed locks.", "মিমি তোমার ফোকাসের সাথে বড় হয় — প্রতি ৫টা লকে এক লেভেল।"),
+            L.t("Mimi grows with your focus — one level per 5 completed locks, up to level 20.", "মিমি তোমার ফোকাসের সাথে বড় হয় — প্রতি ৫টা লকে এক লেভেল, সর্বোচ্চ লেভেল ২০।"),
             12f, C.muted
         ),
         lp(MATCH, WRAP, t = dp(6))
@@ -5645,7 +5646,7 @@ fun MainActivity.journeyCard(): View {
     c.addView(JourneyTrackView(this, km), lp(MATCH, dp(56), t = dp(12)))
     c.addView(
         tv(
-            L.num(String.format(Locale.US, "%.1f", km)) + " / " +
+            L.num(String.format(Locale.US, "%.1f", Journey.displayKm(km))) + " / " +
                 L.num(Journey.TOTAL_KM.toString()) + L.t(" km", " কিমি"),
             20f, C.text, 1
         ),

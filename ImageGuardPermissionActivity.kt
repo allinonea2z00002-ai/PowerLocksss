@@ -1,5 +1,5 @@
 package com.powerlock.app
 
-// The Image Guard feature (on-screen NSFW detection with on-device AI
-// models) was removed from this app in build 45 at the user's request.
-// This file is kept as a stub so the build's file list stays intact.
+// Dead stub (build 217, audit C): the Image Guard feature was removed
+// in build 45 and nothing references this file. Kept only because the
+// push tool cannot delete files; safe to delete from the repo.

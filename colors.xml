@@ -1,4 +1,4 @@
-<?xml version="1.0" encoding="utf-8"?>
-<resources>
-    <color name="ic_launcher_background">#F6F3EA</color>
-</resources>
+<!-- Dead stub (build 217, audit C): root copy, not used by the workflow
+     or the manifest (the real resources live under app/src/main/res and
+     the workflow generates its own icon files). Kept only because the
+     push tool cannot delete files; safe to delete from the repo. -->
