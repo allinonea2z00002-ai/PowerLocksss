@@ -1885,9 +1885,18 @@ class PowerBlockService : AccessibilityService() {
         // guard's job. But a label containing "uninstall" must not
         // exempt an install/update screen: strip uninstall words and
         // only return when no install/update action remains.
-        val stripped = pageText.replace("uninstall", " ").replace("আনইনস্টল", " ")
-        val isUpdateWord = stripped.contains("update") || stripped.contains("আপডেট")
-        val isInstallWord = stripped.contains("install") || stripped.contains("ইনস্টল")
+        // Build 220 (serious batch 3): Bengali literals must go
+        // through normaliseName like the Play Store path - pageText
+        // is normalised (letters/digits only, so Bengali vowel signs
+        // are stripped) and the raw literals could never match, so
+        // the Bengali install/update words were dead and a Bengali
+        // installer screen relied on structure alone.
+        val stripped = pageText.replace("uninstall", " ")
+            .replace(normaliseName("আনইনস্টল"), " ")
+        val isUpdateWord = stripped.contains("update") ||
+            stripped.contains(normaliseName("আপডেট"))
+        val isInstallWord = stripped.contains("install") ||
+            stripped.contains(normaliseName("ইনস্টল"))
         // Language-independent signal: an install/update stages a
         // PackageInstaller session whose label is on screen, whatever
         // the phone language. A pure uninstall dialog stages none.
@@ -2156,10 +2165,13 @@ class PowerBlockService : AccessibilityService() {
             pageText.contains("forcestop") ||
             pageText.contains("deviceadmin") ||
             pageText.contains("deviceadministrator") ||
-            pageText.contains("ডেটামুছুন") ||
-            pageText.contains("ক্যাশেমুছুন") ||
-            pageText.contains("জোরকরেথামান") ||
-            pageText.contains("ডিভাইসঅ্যাডমিন")
+            // Build 220: normalised Bengali (see install guard) -
+            // raw literals never matched normalised pageText, so
+            // the Bengali App-info page was not recognised.
+            pageText.contains(normaliseName("ডেটা মুছুন")) ||
+            pageText.contains(normaliseName("ক্যাশে মুছুন")) ||
+            pageText.contains(normaliseName("জোর করে থামান")) ||
+            pageText.contains(normaliseName("ডিভাইস অ্যাডমিন"))
         if (!isAppInfoPage) return
         if (now - lastAppInfoBlock < 200) return
         lastAppInfoBlock = now

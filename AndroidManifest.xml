@@ -135,9 +135,17 @@
                 android:resource="@xml/device_admin" />
         </receiver>
 
+        <!-- Build 220 (serious batch 3): exported=false. All four
+             actions are protected system broadcasts (only the system
+             may send them), and the system still delivers them to a
+             non-exported receiver; exported=true only let any other
+             app spoof a boot/time-change and trigger the restore
+             steps. Other receivers already are exported=false;
+             LockWidget stays exported=true (widget host updates,
+             and a spoofed update only refreshes the widget). -->
         <receiver
             android:name=".BootReceiver"
-            android:exported="true">
+            android:exported="false">
             <intent-filter>
                 <action android:name="android.intent.action.BOOT_COMPLETED" />
                 <action android:name="android.intent.action.MY_PACKAGE_REPLACED" />

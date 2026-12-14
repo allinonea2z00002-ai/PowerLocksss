@@ -1483,7 +1483,13 @@ object Store {
         val src = safeStringOr(p, "src", "manual") ?: "manual"
         val durMs = if (unlockMode(ctx) != UNLOCK_TIME) lockedTotalMs(ctx) else now - start
         addSession(ctx, Session(start, now, durMs, false, src))
-        val w = Scheduler.activeWindowEnd(ctx, realNow(ctx)) // build 202: same real-time basis as onAlarm
+        // Build 220 (serious batch 3): suppress the schedule window
+        // ONLY when the stopped session was itself started by the
+        // schedule. Before, stopping ANY session (manual, routine,
+        // location) inside a schedule window suppressed that window,
+        // so the scheduled lock silently never started that day.
+        val w = if (src == "schedule")
+            Scheduler.activeWindowEnd(ctx, realNow(ctx)) else null
         val e = p.edit().putBoolean("active", false).putLong("end", now)
         if (w != null) e.putLong("suppress", w)
         clearUnlock(e)

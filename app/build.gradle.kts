@@ -31,7 +31,7 @@ android {
         applicationId = "com.powerlock.app"
         minSdk = 26
         targetSdk = 34
-        versionCode = 128
+        versionCode = 129
         versionName = "3.0"
     }
 
@@ -47,6 +47,15 @@ android {
     }
 
     buildTypes {
+        // Build 220 (serious batch 3): the shipped APK is the debug
+        // build type (fixed debug signing key, unchanged), but it
+        // must not be debuggable - android:debuggable=true let
+        // anyone with adb run-as the app and edit its prefs to end
+        // a lock. Signing config is untouched, so updates install
+        // over the previous build as before.
+        debug {
+            isDebuggable = false
+        }
         release {
             isMinifyEnabled = false
         }
