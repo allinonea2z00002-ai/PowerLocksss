@@ -423,24 +423,46 @@ object NtpTime {
             try {
                 val res = queryOffset()
                 if (res != null) {
-                    // res = (real millis at res.second elapsed, elapsed, host)
                     val elapsedNow = SystemClock.elapsedRealtime()
                     val wallNow = System.currentTimeMillis()
-                    val realNow = res.first + (elapsedNow - res.second)
+                    val realNow = res.real + (elapsedNow - res.elapsed)
+                    // Build 201 (audit A10): bound the jump. NTP is not
+                    // authenticated: a controlled network can fake two
+                    // agreeing answers and push real_floor into the
+                    // future, opening a lock early and poisoning the
+                    // floor forever (it never moves backwards). A jump
+                    // of more than 7 days past both the wall clock and
+                    // the previous floor therefore needs at least THREE
+                    // agreeing answers from three distinct addresses,
+                    // and a jump over a year is refused outright (the
+                    // previous anchor is kept; the A8 checkpoint keeps
+                    // any lock bounded, and a phone whose clock is over
+                    // a year behind can be corrected by hand once).
+                    // Trade-off: a legitimately far-behind clock gets
+                    // its large correction only with 3 agreeing hosts.
+                    val prevFloor = Store.safeLong(Store.lock(ctx), "real_floor", 0)
+                    val jump = realNow - maxOf(wallNow, prevFloor)
+                    val implausible = jump > 366L * 24 * 3600 * 1000 ||
+                        (jump > 7L * 24 * 3600 * 1000 &&
+                            (res.agreeing < 3 || res.distinctAddrs < 3))
+                    if (implausible) {
+                        Log.e(TAG, "ntp jump refused: jump=$jump agreeing=${res.agreeing} addrs=${res.distinctAddrs}")
+                    } else {
                     // Build 190: real_floor never moves backwards, and a
                     // session started on untrusted time is repaired
                     // against this first trusted instant BEFORE the
                     // done callbacks run (they may finalize/display it).
-                    val floor = maxOf(Store.lock(ctx).getLong("real_floor", 0), realNow)
+                    val floor = maxOf(prevFloor, realNow)
                     Store.lock(ctx).edit()
                         .putLong("ntp_offset", realNow - wallNow)
                         .putLong("ntp_elapsed", elapsedNow)
                         .putInt("ntp_boot", Store.currentBootCount(ctx))
                         .putLong("ntp_at", wallNow)
                         .putLong("real_floor", floor)
-                        .putString("ntp_last_host", res.third)
+                        .putString("ntp_last_host", res.host)
                         .apply()
                     Store.repairSessionAfterSync(ctx, realNow)
+                    }
                 }
             } catch (_: Exception) {
             } finally {
@@ -468,11 +490,17 @@ object NtpTime {
      * never bounded against the wall clock: a tampered clock is
      * exactly the case this exists for. Offline: no answers, null,
      * previous anchor kept. */
-    private fun queryOffset(): Triple<Long, Long, String>? {
-        val answers = ArrayList<Triple<Long, Long, String>>()
+    /** One accepted NTP answer (build 201, audit A10). */
+    private data class NtpAnswer(
+        val real: Long, val elapsed: Long, val host: String,
+        val addr: String, val agreeing: Int = 0, val distinctAddrs: Int = 0
+    )
+
+    private fun queryOffset(): NtpAnswer? {
+        val answers = ArrayList<NtpAnswer>()
         for (host in NTP_HOSTS) {
             try {
-                queryHost(host)?.let { answers.add(Triple(it.first, it.second, host)) }
+                queryHost(host)?.let { answers.add(it) }
             } catch (_: Exception) {
             }
         }
@@ -480,20 +508,27 @@ object NtpTime {
         if (answers.size < 2) return null
         // Compare real time projected to a common elapsed instant: a
         // wall-clock change between hosts then shows as disagreement.
-        val refElapsed = answers.maxOf { it.second }
-        fun projected(a: Triple<Long, Long, String>) = a.first + (refElapsed - a.second)
+        val refElapsed = answers.maxOf { it.elapsed }
+        fun projected(a: NtpAnswer) = a.real + (refElapsed - a.elapsed)
         val sorted = answers.sortedBy { projected(it) }
         val median = projected(sorted[sorted.size / 2])
         val agreeing = sorted.filter { kotlin.math.abs(projected(it) - median) <= 2000 }
         if (agreeing.size < 2) return null
-        return agreeing[agreeing.size / 2]
+        // Build 201 (audit A10): agreeing answers must come from at
+        // least two distinct addresses — one fake server answering
+        // every hostname (DNS hijack to a single IP) no longer counts
+        // as "two independent servers".
+        val distinct = agreeing.map { it.addr }.distinct().size
+        if (distinct < 2) return null
+        val mid = agreeing[agreeing.size / 2]
+        return mid.copy(agreeing = agreeing.size, distinctAddrs = distinct)
     }
 
     /** One SNTP query: (real millis, elapsedRealtime at that instant),
      * null on failure. Wall vs elapsed consistency is checked, so
      * changing the clock DURING the query poisons nothing - the
      * answer is rejected instead of anchoring a wrong real time. */
-    private fun queryHost(host: String): Pair<Long, Long>? {
+    private fun queryHost(host: String): NtpAnswer? {
         val buffer = ByteArray(48)
         buffer[0] = 0x1B // SNTP v3, client mode
         val address = InetAddress.getByName(host)
@@ -509,6 +544,10 @@ object NtpTime {
             socket.send(DatagramPacket(buffer, buffer.size, address, NTP_PORT))
             val response = DatagramPacket(buffer, buffer.size)
             socket.receive(response)
+            // Build 201 (audit A10): the reply must come from the
+            // exact address/port we queried, not any sender who
+            // guessed the socket.
+            if (response.address != address || response.port != NTP_PORT) return null
             val receivedAt = System.currentTimeMillis()
             val receivedElapsed = SystemClock.elapsedRealtime()
             if (response.length < 48) return null
@@ -543,7 +582,7 @@ object NtpTime {
             if (ntpMillis < 1704067200000L || ntpMillis > 4102444800000L) return null
             // real time at the receive instant (half RTT back)
             val rtt = receivedElapsed - sentElapsed
-            return (ntpMillis + rtt / 2) to receivedElapsed
+            return NtpAnswer(ntpMillis + rtt / 2, receivedElapsed, host, address.hostAddress ?: host)
         } finally {
             socket.close()
         }
