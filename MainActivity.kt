@@ -72,6 +72,17 @@ class MainActivity : Activity() {
     /** Refreshes the open PDF library tab, if any (set by PdfBooks.buildPdfLibraryScreen). */
     var pdfLibraryRefresh: (() -> Unit)? = null
 
+    /** Build 225: true while the choose-a-folder dialog for a copied
+     * book is open in this instance, so the resume check below does
+     * not stack a second one. Set by PdfBooks.showPdfFolderDialog. */
+    var pdfPendingDialogOpen = false
+
+    /** Build 225: the "adding book" dialog + its watcher, so a copy
+     * that survives rotation is picked up by the new instance. */
+    private var pdfLoadingDialog: android.app.AlertDialog? = null
+    private var pdfCopyWatching = false
+    private var pdfResumed = false
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         // Build 175: a crash/force-stop while the art section was open
@@ -160,30 +171,30 @@ class MainActivity : Activity() {
             if (resultCode == RESULT_OK) {
                 val uri = data?.data
                 if (uri != null) {
-                    // Build 213 (audit B): copy on a background thread —
-                    // a big PDF used to freeze the UI for seconds.
-                    val loading = dlg()
-                        .setTitle(L.t("Adding book…", "বই যোগ হচ্ছে…"))
-                        .setView(tv(L.t("Please wait…", "একটু অপেক্ষা করুন…"), 14f, C.muted).apply {
-                            setPadding(dp(20), dp(16), dp(20), dp(16))
-                        })
-                        .setCancelable(false)
-                        .show()
-                    Thread {
-                        val copied = PdfBooks.copyFromUri(this, uri)
-                        runOnUiThread {
-                            try { loading.dismiss() } catch (_: Exception) { }
-                            if (isFinishing || isDestroyed) return@runOnUiThread
-                            if (copied != null) {
-                                showPdfFolderDialog(copied)
-                            } else {
-                                toast(
-                                    PdfBooks.lastCopyError
-                                        ?: L.t("Could not add this PDF", "এই পিডিএফটি যোগ করা যায়নি")
-                                )
-                            }
-                        }
-                    }.start()
+                    // Build 225: persist the pick (URI + a persistable
+                    // read grant) BEFORE copying, then let onResume's
+                    // resume check start/watch the copy. Rotation or
+                    // process death during the copy now resumes it
+                    // instead of losing the book and orphaning the file.
+                    // If a provider will not give a persistable grant,
+                    // the immediate copy still works on the temporary
+                    // grant; only a process-death resume could then
+                    // fail, and that failure is reported, not silent.
+                    try {
+                        contentResolver.takePersistableUriPermission(
+                            uri, Intent.FLAG_GRANT_READ_URI_PERMISSION
+                        )
+                    } catch (e: Exception) {
+                        Log.e(TAG, "pdf persistable permission failed", e)
+                    }
+                    if (!PdfBooks.rememberPendingCopy(this, uri)) {
+                        toast(
+                            L.t(
+                                "Finish adding the previous book first",
+                                "আগে আগের বইটি যোগ করা শেষ করুন"
+                            )
+                        )
+                    }
                 }
             }
         }
@@ -211,7 +222,12 @@ class MainActivity : Activity() {
             val intent = Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
                 addCategory(Intent.CATEGORY_OPENABLE)
                 type = "application/pdf"
-                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                // Build 225: persistable, so a copy interrupted by
+                // process death can be resumed on the next start.
+                addFlags(
+                    Intent.FLAG_GRANT_READ_URI_PERMISSION or
+                        Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION
+                )
             }
             startActivityForResult(intent, REQ_PDF_ADD)
         } catch (e: Exception) {
@@ -235,6 +251,72 @@ class MainActivity : Activity() {
         }
     }
 
+    /**
+     * Build 225: pick up a PDF add wherever rotation or process death
+     * left it. A copied book waiting for its folder shows the folder
+     * dialog again; a persisted pick starts (or, after rotation, keeps
+     * watching) the background copy - build 213's off-UI-thread copy
+     * and 200 MB cap are unchanged; a persisted failure is toasted
+     * once. Called from onResume, which also follows the picker
+     * result, so a fresh pick starts here too.
+     */
+    private fun maybeResumePdfCopy() {
+        if (pdfPendingDialogOpen || pdfCopyWatching || isFinishing || isDestroyed) return
+        try {
+            val pending = PdfBooks.pendingBook(this)
+            if (pending != null) {
+                showPdfFolderDialog(pending)
+                return
+            }
+            val uriStr = PdfBooks.pendingCopyUri(this)
+            if (uriStr != null) {
+                if (!PdfBooks.isCopying()) {
+                    val appCtx = applicationContext
+                    val uri = android.net.Uri.parse(uriStr)
+                    Thread { PdfBooks.copyFromUri(appCtx, uri) }
+                        .apply { isDaemon = true }.start()
+                }
+                pdfCopyWatching = true
+                pdfLoadingDialog = dlg()
+                    .setTitle(L.t("Adding book…", "বই যোগ হচ্ছে…"))
+                    .setView(tv(L.t("Please wait…", "একটু অপেক্ষা করুন…"), 14f, C.muted).apply {
+                        setPadding(dp(20), dp(16), dp(20), dp(16))
+                    })
+                    .setCancelable(false)
+                    .show()
+                watchPdfCopy()
+                return
+            }
+            PdfBooks.cleanupStaleParts(this)
+            PdfBooks.takeCopyError(this)?.let { toast(it) }
+        } catch (e: Exception) {
+            Log.e(TAG, "pdf resume failed", e)
+            pdfCopyWatching = false
+        }
+    }
+
+    /** Polls the background copy; when it settles, hands back to
+     * maybeResumePdfCopy for the folder dialog or the error toast. */
+    private fun watchPdfCopy() {
+        handler.postDelayed({
+            if (isFinishing || isDestroyed) {
+                pdfCopyWatching = false
+                return@postDelayed
+            }
+            if (PdfBooks.isCopying() || PdfBooks.pendingCopyUri(this) != null) {
+                watchPdfCopy()
+            } else {
+                pdfCopyWatching = false
+                try { pdfLoadingDialog?.dismiss() } catch (_: Exception) { }
+                pdfLoadingDialog = null
+                // Backgrounded meanwhile: leave the pending book/error
+                // persisted for the next onResume instead of showing a
+                // dialog on a paused activity.
+                if (pdfResumed) maybeResumePdfCopy()
+            }
+        }, 400)
+    }
+
     override fun onSaveInstanceState(outState: Bundle) {
         super.onSaveInstanceState(outState)
         outState.putInt("tab", tab)
@@ -242,6 +324,7 @@ class MainActivity : Activity() {
 
     override fun onResume() {
         super.onResume()
+        pdfResumed = true
         Dnd.restoreIfPending(this) // back from system Settings: DND access may have just been re-granted
         handler.post(ticker)
         // Build 203 (audit B): returning from system Settings used to
@@ -249,6 +332,7 @@ class MainActivity : Activity() {
         // stateful tabs (scroll position is preserved by go()).
         if (tab == 1 || tab == 3 || tab == 4) go(tab, false)
         home?.tick()
+        maybeResumePdfCopy() // build 225: resume an interrupted PDF add
     }
 
     /** Build 203 (audit B): a just-granted permission resumes its work. */
@@ -267,6 +351,7 @@ class MainActivity : Activity() {
     }
 
     override fun onPause() {
+        pdfResumed = false
         VoiceQuotes.stop() // leaving the app stops any spoken quote
         // Build 169: the art-pad-hidden section re-hides itself whenever
         // the app leaves the screen, so it never stays open for the next
@@ -303,6 +388,11 @@ class MainActivity : Activity() {
             for (i in 0 until frame.childCount) frame.getChildAt(i)?.animate()?.cancel()
         }
         pdfLibraryRefresh = null
+        // build 225: the loading dialog dies with this instance; the
+        // copy itself and its persisted state survive for the next one
+        try { pdfLoadingDialog?.dismiss() } catch (_: Exception) { }
+        pdfLoadingDialog = null
+        pdfCopyWatching = false
         home = null
         stats = null
         VoiceQuotes.shutdown()

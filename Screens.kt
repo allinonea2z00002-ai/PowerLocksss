@@ -1620,7 +1620,9 @@ class StatsScreen(private val a: MainActivity) {
         qSummaries["week"] = L.t("This week: ", "এই সপ্তাহ: ") + fmtDur(thisWeekFocus)
         qSummaries["journey"] = L.num(String.format(Locale.US, "%.1f", Journey.displayKm(journeyKm))) + " / " + L.num(Journey.TOTAL_KM.toString()) + L.t(" km", " কিমি")
         qSummaries["games"] = L.num("3") + L.t(" games", "টি গেম")
-        qSummaries["stories"] = L.num(STORIES_COUNT.toString()) // build 213: no story text loaded for a count + L.t(" stories", "টি গল্প")
+        // build 213: count only, no story text loaded; build 225: the
+        // "টি গল্প" suffix was inside the comment and never showed.
+        qSummaries["stories"] = L.num(STORIES_COUNT.toString()) + L.t(" stories", "টি গল্প")
         cardOrder = loadCardOrder()
         gridWrap = LinearLayout(a)
         gridWrap.orientation = LinearLayout.VERTICAL

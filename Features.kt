@@ -100,7 +100,7 @@ object Extra {
 
     /** Build number, bumped on every push — shown in Settings so the user can
      * confirm which build is installed. A String because L.num takes a String. */
-    const val BUILD_ID = "224"
+    const val BUILD_ID = "225"
 
     // ---------- extend time (never reduce) ----------
 
@@ -603,9 +603,15 @@ object Extra {
         Store.settings(ctx).edit().putBoolean("site_url_on", on).apply()
     }
 
-    /** Blocked domains (lowercase, no scheme/path). Defaults apply until the user saves a list. */
+    /** Blocked domains (lowercase, no scheme/path). Defaults apply until the user saves a list.
+     * Build 225: the defaults are returned sorted, like a saved list always
+     * was. The starter list itself is written in importance order, and the
+     * list viewers merge this list into the sorted built-in list assuming
+     * both sides are sorted - unsorted defaults broke the merge order,
+     * left duplicates in, and put the A-Z jump sections in the wrong
+     * places. Same domains, same detection; only the order is sorted. */
     fun siteDomains(ctx: Context): List<String> {
-        val raw = Store.settings(ctx).getString("site_domains", null) ?: return SITE_DEFAULT_DOMAINS
+        val raw = Store.settings(ctx).getString("site_domains", null) ?: return SITE_DEFAULT_DOMAINS.sorted()
         return try {
             val arr = JSONArray(raw)
             val out = ArrayList<String>()
@@ -617,7 +623,7 @@ object Extra {
         } catch (e: Exception) {
             backupCorruptJson(Store.settings(ctx), "site_domains", raw)
             Log.e(TAG, "site domains read failed", e)
-            SITE_DEFAULT_DOMAINS
+            SITE_DEFAULT_DOMAINS.sorted()
         }
     }
 
@@ -687,9 +693,12 @@ object Extra {
         Store.settings(ctx).edit().putBoolean("art_revealed", v).apply()
     }
 
-    /** Blocked keywords (lowercase, trimmed). Defaults apply until the user saves a list. */
+    /** Blocked keywords (lowercase, trimmed). Defaults apply until the user saves a list.
+     * Build 225: defaults returned sorted (see siteDomains) - same
+     * keywords, same detection, only the order is sorted so the list
+     * viewer's merge and A-Z sections are right. */
     fun siteKeywords(ctx: Context): List<String> {
-        val raw = Store.settings(ctx).getString("site_keywords", null) ?: return SITE_DEFAULT_KEYWORDS
+        val raw = Store.settings(ctx).getString("site_keywords", null) ?: return SITE_DEFAULT_KEYWORDS.sorted()
         return try {
             val arr = JSONArray(raw)
             val out = ArrayList<String>()
@@ -701,7 +710,7 @@ object Extra {
         } catch (e: Exception) {
             backupCorruptJson(Store.settings(ctx), "site_keywords", raw)
             Log.e(TAG, "site keywords read failed", e)
-            SITE_DEFAULT_KEYWORDS
+            SITE_DEFAULT_KEYWORDS.sorted()
         }
     }
 

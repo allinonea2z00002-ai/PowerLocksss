@@ -285,19 +285,31 @@ class KeywordListActivity : Activity() {
                     cachedAssetKeywords = parsed
                     parsed
                 }
+                // Build 225: never assume the user's list arrives sorted
+                // (the starter defaults did not) - sort + dedupe it here,
+                // and dedupe the merged result, so the order, the count
+                // and the A-Z / Bengali sections are all correct. The
+                // user's own keywords still show (even short or Bengali
+                // ones the built-in cleaner would drop); display only,
+                // detection untouched.
                 val own = Extra.siteKeywords(this@KeywordListActivity)
+                    .map { it.trim().lowercase() }.filter { it.isNotEmpty() }
+                    .distinct().sorted()
                 val list = ArrayList<String>(base.size + own.size)
+                fun addOnce(s: String) {
+                    if (list.isEmpty() || list.last() != s) list.add(s)
+                }
                 var bi = 0
                 var oi = 0
                 while (bi < base.size && oi < own.size) {
                     when {
-                        base[bi] < own[oi] -> list.add(base[bi++])
-                        base[bi] > own[oi] -> list.add(own[oi++])
-                        else -> { list.add(base[bi]); bi++; oi++ }
+                        base[bi] < own[oi] -> addOnce(base[bi++])
+                        base[bi] > own[oi] -> addOnce(own[oi++])
+                        else -> { addOnce(base[bi]); bi++; oi++ }
                     }
                 }
-                while (bi < base.size) list.add(base[bi++])
-                while (oi < own.size) list.add(own[oi++])
+                while (bi < base.size) addOnce(base[bi++])
+                while (oi < own.size) addOnce(own[oi++])
                 if (destroyed) return@Thread
                 allKeywords = list
                 sectionStarts = buildSections(list)

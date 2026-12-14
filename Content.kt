@@ -496,12 +496,25 @@ object Wallpaper {
         frame.addView(iv, FrameLayout.LayoutParams(MATCH, MATCH))
         val scrim = View(ctx)
         scrim.setBackgroundColor(Color.argb(150, 0, 0, 0))
+        // Build 225: the scrim only appears together with a photo that
+        // actually loaded. Before, it was added up front, so a failed
+        // load (photo deleted, permission lost) left a black layer over
+        // the plain Home background.
+        scrim.visibility = View.GONE
         frame.addView(scrim, FrameLayout.LayoutParams(MATCH, MATCH))
         frame.addView(sv, FrameLayout.LayoutParams(MATCH, MATCH))
         // Decode off main thread; Home appears instantly, photo fades in.
         Thread {
             val bmp = loadBitmap(ctx.applicationContext)
-            if (bmp != null) iv.post { iv.setImageBitmap(bmp) }
+            iv.post {
+                if (bmp != null) {
+                    iv.setImageBitmap(bmp)
+                    scrim.visibility = View.VISIBLE
+                } else {
+                    iv.visibility = View.GONE
+                    scrim.visibility = View.GONE
+                }
+            }
         }.apply { isDaemon = true }.start()
         return frame
     }

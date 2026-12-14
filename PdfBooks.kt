@@ -2,6 +2,7 @@ package com.powerlock.app
 
 import android.app.Dialog
 import android.content.Context
+import android.content.Intent
 import android.content.res.ColorStateList
 import android.graphics.Bitmap
 import android.graphics.Canvas
@@ -88,6 +89,137 @@ object PdfBooks {
 
     fun fileFor(ctx: Context, book: PdfBook): File = File(booksDir(ctx), book.fileName)
 
+    // ---- Build 225: a picked PDF survives rotation / process death ----
+    // Before, the copy thread and the folder dialog were tied to the
+    // activity that picked the file: rotating during the copy (or the
+    // process dying) lost the book and left the copied file orphaned in
+    // books/ with no library entry. Now the picked URI is persisted
+    // (with a persistable read grant) before copying starts, the copy
+    // goes to a ".part" file, the finished book is persisted as
+    // "pending" before the .part is renamed into place, and the next
+    // activity instance resumes from whichever step was reached:
+    // pending book -> folder dialog again; pending URI -> copy again
+    // (the stale .part is deleted first, so no orphan is left).
+    private const val PENDING_URI_KEY = "pdf_pending_copy_uri"
+    private const val PENDING_BOOK_KEY = "pdf_pending_book_v1"
+    private const val COPY_ERROR_KEY = "pdf_copy_error"
+
+    @Volatile
+    private var copying = false
+    private val copyLock = Any()
+
+    fun isCopying(): Boolean = copying
+
+    /** Persists the picked URI before the copy starts. False when a
+     * copy or a folder choice is already pending (that book first). */
+    fun rememberPendingCopy(ctx: Context, uri: Uri): Boolean {
+        if (copying || pendingBook(ctx) != null) return false
+        Store.settings(ctx).edit()
+            .putString(PENDING_URI_KEY, uri.toString())
+            .remove(COPY_ERROR_KEY)
+            .commit()
+        return true
+    }
+
+    fun pendingCopyUri(ctx: Context): String? =
+        Store.settings(ctx).getString(PENDING_URI_KEY, null)
+
+    /** The persisted copy-failure reason, cleared as it is taken, so a
+     * failure during rotation/process death is still reported once. */
+    fun takeCopyError(ctx: Context): String? {
+        val err = Store.settings(ctx).getString(COPY_ERROR_KEY, null) ?: return null
+        Store.settings(ctx).edit().remove(COPY_ERROR_KEY).commit()
+        return err
+    }
+
+    private fun savePendingBook(ctx: Context, pending: PendingPdf) {
+        try {
+            val o = JSONObject()
+            o.put("title", pending.title)
+            o.put("file", pending.fileName)
+            o.put("pages", pending.pageCount)
+            Store.settings(ctx).edit()
+                .putString(PENDING_BOOK_KEY, o.toString())
+                .remove(PENDING_URI_KEY)
+                .remove(COPY_ERROR_KEY)
+                .commit()
+        } catch (e: Exception) {
+            Log.e(TAG, "pdf pending save failed", e)
+        }
+    }
+
+    /** A copied book still waiting for its folder, if any. If the
+     * process died between persisting it and renaming the .part file
+     * into place, the rename is finished here. If both files are gone
+     * the pending record is cleared with an honest error instead of
+     * leaving a dead entry. */
+    fun pendingBook(ctx: Context): PendingPdf? {
+        val raw = Store.settings(ctx).getString(PENDING_BOOK_KEY, null) ?: return null
+        val pending = try {
+            val o = JSONObject(raw)
+            PendingPdf(o.optString("title"), o.optString("file"), o.optInt("pages", 0))
+        } catch (e: Exception) {
+            Log.e(TAG, "pdf pending read failed", e)
+            null
+        }
+        if (pending == null || pending.fileName.isEmpty()) {
+            Store.settings(ctx).edit().remove(PENDING_BOOK_KEY).commit()
+            return null
+        }
+        val dir = booksDir(ctx)
+        val finalFile = File(dir, pending.fileName)
+        if (finalFile.exists()) return pending
+        val part = File(dir, pending.fileName + ".part")
+        if (part.exists() && part.renameTo(finalFile)) return pending
+        Store.settings(ctx).edit()
+            .remove(PENDING_BOOK_KEY)
+            .putString(
+                COPY_ERROR_KEY,
+                L.t(
+                    "That book could not be added — please add it again",
+                    "বইটি যোগ করা যায়নি — আবার যোগ করুন"
+                )
+            )
+            .commit()
+        return null
+    }
+
+    fun clearPendingBook(ctx: Context, fileName: String) {
+        val raw = Store.settings(ctx).getString(PENDING_BOOK_KEY, null) ?: return
+        val stored = try {
+            JSONObject(raw).optString("file")
+        } catch (_: Exception) {
+            ""
+        }
+        if (stored == fileName) {
+            Store.settings(ctx).edit().remove(PENDING_BOOK_KEY).commit()
+        }
+    }
+
+    /** The user cancelled the folder choice: the copied file and its
+     * pending record go together, leaving no orphan. */
+    fun discardPendingBook(ctx: Context, pending: PendingPdf) {
+        try {
+            File(booksDir(ctx), pending.fileName).delete()
+            File(booksDir(ctx), pending.fileName + ".part").delete()
+        } catch (_: Exception) {
+        }
+        clearPendingBook(ctx, pending.fileName)
+    }
+
+    /** Deletes leftover ".part" files from a copy the process died in
+     * the middle of. Never runs while a copy is in flight in this
+     * process (rotation keeps the copy thread alive). */
+    fun cleanupStaleParts(ctx: Context) {
+        if (copying) return
+        try {
+            booksDir(ctx).listFiles()?.forEach { f ->
+                if (f.name.endsWith(".part")) f.delete()
+            }
+        } catch (_: Exception) {
+        }
+    }
+
     /** All books, newest first. A corrupt entry list reads as empty.
      * Books saved before folders (with a category) land in "সব বই". */
     fun all(ctx: Context): List<PdfBook> {
@@ -132,7 +264,9 @@ object PdfBooks {
                 o.put("pages", b.pageCount)
                 arr.put(o)
             }
-            Store.settings(ctx).edit().putString(KEY, arr.toString()).apply()
+            // Build 225: commit, not apply - the list is tiny, and a
+            // process death right after adding a book must not lose it.
+            Store.settings(ctx).edit().putString(KEY, arr.toString()).commit()
         } catch (e: Exception) {
             Log.e(TAG, "pdf books save failed", e)
         }
@@ -165,7 +299,7 @@ object PdfBooks {
             val arr = JSONArray()
             for (f in list) if (f != ALL_FOLDER) arr.put(f)
             arr.put(n)
-            Store.settings(ctx).edit().putString(FOLDERS_KEY, arr.toString()).apply()
+            Store.settings(ctx).edit().putString(FOLDERS_KEY, arr.toString()).commit()
             return true
         } catch (e: Exception) {
             Log.e(TAG, "pdf folder save failed", e)
@@ -177,7 +311,7 @@ object PdfBooks {
         try {
             val arr = JSONArray()
             for (f in list) if (f != ALL_FOLDER) arr.put(f)
-            Store.settings(ctx).edit().putString(FOLDERS_KEY, arr.toString()).apply()
+            Store.settings(ctx).edit().putString(FOLDERS_KEY, arr.toString()).commit()
         } catch (e: Exception) {
             Log.e(TAG, "pdf folders save failed", e)
         }
@@ -237,7 +371,7 @@ object PdfBooks {
                 val o = JSONObject(raw)
                 var changed = false
                 for (id in ids) if (o.has(id)) { o.remove(id); changed = true }
-                if (changed) prefs.edit().putString(key, o.toString()).apply()
+                if (changed) prefs.edit().putString(key, o.toString()).commit()
             } catch (_: Exception) {
             }
         }
@@ -263,8 +397,14 @@ object PdfBooks {
      * Only the first 256 KB are scanned — the page tree sits near the top.
      */
     /** Build 213 (audit B): drop library entries whose file is gone
-     *  (dead entries used to sit in the list forever). Returns count. */
+     *  (dead entries used to sit in the list forever). Returns count.
+     *  Build 225: never prune while a lock is running/armed or location
+     *  protection is on - opening the library during a lock used to
+     *  delete books and their bookmarks/progress through this path,
+     *  bypassing the build-216 no-delete-during-lock guard. Pruning
+     *  simply waits until the lock is over. */
     fun pruneMissing(ctx: Context): Int {
+        if (Store.isActive(ctx) || Store.isLocProtecting(ctx)) return 0
         val list = all(ctx)
         val alive = list.filter { File(booksDir(ctx), it.fileName).exists() }
         val removed = list.size - alive.size
@@ -318,8 +458,53 @@ object PdfBooks {
     /**
      * Copies a picked PDF (Storage Access Framework URI) into the app's
      * private books folder. Returns null when the file is not a readable PDF.
+     * Build 225: one copy at a time (process-wide, so rotation cannot
+     * start a second one); a failure persists its reason and clears the
+     * pending URI, a success has already persisted the pending book
+     * (see doCopyFromUri) - either way nothing is lost or orphaned if
+     * the activity or process dies around the copy.
      */
     fun copyFromUri(ctx: Context, uri: Uri): PendingPdf? {
+        synchronized(copyLock) {
+            if (copying) return null
+            // No copy is running in this process, so any .part file is
+            // a leftover from a process death - remove it before the
+            // (re-)copy starts, leaving no orphan behind.
+            cleanupStaleParts(ctx)
+            copying = true
+        }
+        try {
+            val result = doCopyFromUri(ctx, uri)
+            if (result == null) {
+                Store.settings(ctx).edit()
+                    .remove(PENDING_URI_KEY)
+                    .putString(
+                        COPY_ERROR_KEY,
+                        lastCopyError ?: L.t(
+                            "Could not add this PDF",
+                            "এই পিডিএফটি যোগ করা যায়নি"
+                        )
+                    )
+                    .commit()
+            }
+            // The book is copied (or refused): the persistable grant on
+            // the source is no longer needed. Keep it only if the same
+            // URI is the Home wallpaper.
+            try {
+                if (Wallpaper.uriString(ctx) != uri.toString()) {
+                    ctx.contentResolver.releasePersistableUriPermission(
+                        uri, Intent.FLAG_GRANT_READ_URI_PERMISSION
+                    )
+                }
+            } catch (_: Exception) {
+            }
+            return result
+        } finally {
+            synchronized(copyLock) { copying = false }
+        }
+    }
+
+    private fun doCopyFromUri(ctx: Context, uri: Uri): PendingPdf? {
         var outFile: File? = null
         lastCopyError = null
         return try {
@@ -343,7 +528,11 @@ object PdfBooks {
             }
             val title = name.removeSuffix(".pdf").removeSuffix(".PDF").ifBlank { "বই" }
             val fileName = UUID.randomUUID().toString() + ".pdf"
-            val out = File(booksDir(ctx), fileName)
+            // Build 225: copy into a ".part" file first. A process
+            // death mid-copy leaves only a .part, which the next copy
+            // (resumed from the persisted URI) cleans up - never a
+            // half-written ".pdf" with no library entry.
+            val out = File(booksDir(ctx), fileName + ".part")
             outFile = out
             val input = ctx.contentResolver.openInputStream(uri)
             if (input == null) {
@@ -408,7 +597,21 @@ object PdfBooks {
                 )
                 return null
             }
-            PendingPdf(title, fileName, pages)
+            // Build 225: persist the pending book BEFORE renaming the
+            // .part into place. If the process dies in between,
+            // pendingBook() finishes the rename on the next start; if
+            // it dies after, the folder dialog is simply shown again.
+            val pending = PendingPdf(title, fileName, pages)
+            savePendingBook(ctx, pending)
+            val finalFile = File(booksDir(ctx), fileName)
+            if (!out.renameTo(finalFile)) {
+                out.delete()
+                clearPendingBook(ctx, fileName)
+                lastCopyError = L.t("Could not add this PDF", "এই পিডিএফটি যোগ করা যায়নি")
+                return null
+            }
+            outFile = null
+            pending
         } catch (e: Exception) {
             Log.e(TAG, "pdf copy failed", e)
             try { outFile?.delete() } catch (_: Exception) { }
@@ -553,6 +756,7 @@ private fun MainActivity.buildPdfLibraryHome(
         showPdfNewFolderDialog { pdfLibraryRefresh?.invoke() }
     }
     c.addView(folderBtn, lp(MATCH, dp(44), t = dp(8)))
+    val allFolders = PdfBooks.folders(this)
     if (books.isEmpty()) {
         c.addView(
             tv(
@@ -564,9 +768,14 @@ private fun MainActivity.buildPdfLibraryHome(
             ),
             lp(MATCH, WRAP, t = dp(12))
         )
-        return c
+        // Build 225: do not return here when the user has made folders.
+        // An empty folder (no books anywhere yet) used to be invisible,
+        // so it could not be opened, renamed or deleted. It now lists
+        // below with its count of 0 and its rename/delete menu. With no
+        // user folder at all, the old plain empty screen stays.
+        if (allFolders.size <= 1) return c
     }
-    for (folder in PdfBooks.folders(this)) {
+    for (folder in allFolders) {
         val count = books.count { it.folder == folder }
         val r = LinearLayout(this)
         r.gravity = Gravity.CENTER_VERTICAL
@@ -799,8 +1008,15 @@ fun MainActivity.showPdfFolderDialog(pending: PendingPdf) {
         .map { it as CharSequence }.toTypedArray()
     var chosen = false
     fun deletePending() {
-        try { java.io.File(PdfBooks.booksDir(this), pending.fileName).delete() } catch (_: Exception) { }
+        // Build 225: a dismiss caused by rotation/recreation is not a
+        // cancel - the pending book stays persisted and the new
+        // activity instance shows this dialog again. Only a real
+        // cancel (activity alive, not changing configuration) deletes
+        // the copied file, together with its pending record.
+        if (isChangingConfigurations || isDestroyed) return
+        PdfBooks.discardPendingBook(this, pending)
     }
+    pdfPendingDialogOpen = true
     dlg().setTitle(L.t("Choose a folder", "ফোল্ডার বাছুন"))
         .setItems(items) { _, which ->
             chosen = true
@@ -815,12 +1031,22 @@ fun MainActivity.showPdfFolderDialog(pending: PendingPdf) {
         }
         .setNegativeButton(L.t("Cancel", "বাতিল"), null)
         // Back/dismiss without choosing also deletes the copied file
-        .setOnDismissListener { if (!chosen) deletePending() }
+        // (but not on rotation - see deletePending above).
+        .setOnDismissListener {
+            pdfPendingDialogOpen = false
+            if (!chosen) deletePending()
+        }
         .show()
 }
 
 private fun MainActivity.finishAddBook(pending: PendingPdf, folder: String) {
-    PdfBooks.add(this, pending.title, pending.fileName, folder, pending.pageCount)
+    // Build 225: never add the same copied file twice (the dialog can
+    // be shown again after rotation/process death), and clear the
+    // pending record once the book is safely in the library.
+    if (PdfBooks.all(this).none { it.fileName == pending.fileName }) {
+        PdfBooks.add(this, pending.title, pending.fileName, folder, pending.pageCount)
+    }
+    PdfBooks.clearPendingBook(this, pending.fileName)
     toast(L.t("Book added", "বই যোগ হয়েছে"))
     pdfLibraryRefresh?.invoke()
 }

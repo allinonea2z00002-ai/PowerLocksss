@@ -176,13 +176,28 @@ class MapActivity : Activity() {
             // Keep the map contained: attribution/link taps must not leave
             // the user stranded on an external page inside the app.
             override fun shouldOverrideUrlLoading(view: WebView?, request: WebResourceRequest?): Boolean {
-                val u = request?.url?.toString() ?: return true
-                if (u.startsWith("https://unpkg.com")) return false
+                val uri = request?.url ?: return true
+                // Build 225: exact scheme + host check, not a prefix.
+                // "https://unpkg.com.evil.example" and
+                // "https://unpkg.com@evil.example" both start with the old
+                // prefix but are not unpkg at all.
+                if (uri.scheme == "https" && uri.host == "unpkg.com") return false
+                if (uri.toString() == "about:blank") return false
                 Toast.makeText(this@MapActivity, L.t("External links stay closed inside the map", "ম্যাপের ভিতরে বাইরের লিংক খোলা হয় না"), Toast.LENGTH_SHORT).show()
                 return true
             }
             override fun onReceivedError(view: WebView?, request: WebResourceRequest?, error: WebResourceError?) {
-                if (request?.isForMainFrame == true) {
+                // Build 225: the map page itself is local HTML, so offline
+                // it is the subresources that fail (the MapLibre library
+                // from unpkg, the style/tiles) - the main frame rarely
+                // errors. Report those too, with the real reason
+                // (no internet), instead of leaving the page to claim
+                // WebGL is missing. Build 214's tap-to-retry stays.
+                val host = request?.url?.host ?: ""
+                val mapHost = request?.isForMainFrame == true || host == "unpkg.com" ||
+                    host.endsWith(".cartocdn.com") || host == "tile.openstreetmap.org" ||
+                    host == "server.arcgisonline.com"
+                if (mapHost && this@MapActivity::hintTv.isInitialized) {
                     hintTv.text = L.t("Map could not load — check internet, then tap here to retry. The lock itself works offline on GPS.", "ম্যাপ লোড হয়নি — ইন্টারনেট দেখে আবার চেষ্টা করতে এখানে চাপ দিন। লক নিজে GPS-এ অফলাইনে কাজ করে।")
                 }
             }
@@ -986,7 +1001,24 @@ var POSITRON='https://basemaps.cartocdn.com/gl/positron-gl-style/style.json';
 var SAT_STYLE={version:8,sources:{esri:{type:'raster',tiles:['https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}'],tileSize:256,attribution:'Esri, Maxar, Earthstar Geographics'}},layers:[{id:'esri',type:'raster',source:'esri',minzoom:0,maxzoom:19}]};
 var OSM_STYLE={version:8,sources:{osm:{type:'raster',tiles:['https://tile.openstreetmap.org/{z}/{x}/{y}.png'],tileSize:256,attribution:'© OpenStreetMap contributors'}},layers:[{id:'osm',type:'raster',source:'osm',minzoom:0,maxzoom:19}]};
 var map=null;
-try{ map=new maplibregl.Map({container:'map',style:POSITRON,center:[__LNG__,__LAT__],zoom:15}); }catch(e){ document.getElementById('map').innerHTML='<div style="padding:24px;font-family:sans-serif;color:#333">এই ফোনের WebView-এ WebGL চালু নেই — ম্যাপ দেখা যাবে না।</div>'; }
+// Build 225: tell the real reason apart. Offline, the MapLibre library
+// script itself never arrives (maplibregl is undefined) - that is an
+// internet problem, not missing WebGL, and the old message blamed
+// WebGL for it. WebGL is only blamed when the library loaded but the
+// phone really has no WebGL context.
+function mapFail(msg){ document.getElementById('map').innerHTML='<div style="padding:24px;font-family:sans-serif;color:#333">'+msg+'</div>'; }
+if(typeof maplibregl==='undefined'){
+  mapFail('ম্যাপ লোড হয়নি — ইন্টারনেট নেই বা ধীর। ইন্টারনেট ঠিক করে নিচের লেখায় চাপ দিয়ে আবার চেষ্টা করুন। লক নিজে GPS-এ অফলাইনে কাজ করে।<br><br>Map could not load — no internet. Check the connection, then tap the text below to retry. The lock itself works offline on GPS.');
+}else{
+  var glOk=false;
+  try{ var cv=document.createElement('canvas'); glOk=!!(cv.getContext('webgl2')||cv.getContext('webgl')||cv.getContext('experimental-webgl')); }catch(e){ glOk=false; }
+  if(!glOk){
+    mapFail('এই ফোনের WebView-এ WebGL চালু নেই — ম্যাপ দেখা যাবে না। লক নিজে GPS-এ অফলাইনে কাজ করে।');
+  }else{
+    try{ map=new maplibregl.Map({container:'map',style:POSITRON,center:[__LNG__,__LAT__],zoom:15}); }
+    catch(e){ mapFail('ম্যাপ চালু করা যায়নি — ইন্টারনেট দেখে নিচের লেখায় চাপ দিয়ে আবার চেষ্টা করুন। লক নিজে GPS-এ অফলাইনে কাজ করে।'); }
+  }
+}
 var placesData=[],selId=-1,mePos=null,pendingPos=null,pendingRadius=200,pendingRadiusShown=200,pendingRadiusTarget=200,pendingAnimId=null,curStyle='positron',routeData=[];
 var placeMarkers=[],meMarker=null,pendingMarker=null,lastPlaceTapMs=0;
 function toRad(d){return d*Math.PI/180;}
