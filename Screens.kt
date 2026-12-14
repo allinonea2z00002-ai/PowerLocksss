@@ -1211,6 +1211,7 @@ class HomeScreen(private val a: MainActivity) {
             )
             return
         }
+        val identity = Store.sessionIdentity(a) // batch 4 (item 39)
         val code = (100000..999999).random().toString()
         val box = LinearLayout(a)
         box.orientation = LinearLayout.VERTICAL
@@ -1231,9 +1232,14 @@ class HomeScreen(private val a: MainActivity) {
         d.show()
         d.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener {
             if (normalizeDigits(et.text.toString()).trim() == code) { // build 215: Bengali or English digits
-                Store.stopSession(a)
+                // Batch 4 (item 39): only the session this dialog was
+                // opened for; a newer lock is never stopped by it.
+                if (Store.stopSession(a, expectedIdentity = identity)) {
+                    a.toast(L.t("Protection stopped", "প্রটেকশন বন্ধ হয়েছে"))
+                } else {
+                    a.toast(L.t("The lock changed - open Stop again", "লক বদলে গেছে - আবার বন্ধ খুলুন"))
+                }
                 d.dismiss()
-                a.toast(L.t("Protection stopped", "প্রটেকশন বন্ধ হয়েছে"))
                 tick()
             } else {
                 et.error = L.t("Wrong code", "ভুল কোড")

@@ -1908,6 +1908,7 @@ object Store {
           e.putBoolean("s_strict", strictOverride ?: safeBool(st, "strict", false))
             .putBoolean("s_guard", safeBool(st, "guard", true))
             .putBoolean("active", true)
+            .putLong("session_gen", safeLong(lock(ctx), "session_gen", 0) + 1) // batch 4 (item 39)
             // Build 190: remember whether start/end rest on untrusted
             // time (no NTP anchor this boot; NTP off = user's chosen
             // clock, trusted). The first trusted sync then repairs
@@ -2040,8 +2041,21 @@ object Store {
      * [force] is only for the location lock: leaving/arriving ends the session even in strict
      * mode, because the lock follows presence. The manual Stop button never passes force.
      */
+    /** Batch 4 (item 39): generation of the current session, captured
+     * when a Stop/Extend dialog opens and re-checked when confirmed.
+     * Incremented ONLY by startSession (never cleared), so extend,
+     * location engage and repair re-anchors keep the same generation
+     * while any NEW session (schedule/routine/manual after the old
+     * one ended) differs. Legacy sessions read 0; the next start
+     * writes 1, so a pre-update dialog mismatches - correct. */
+    fun sessionIdentity(ctx: Context): String =
+        safeLong(lock(ctx), "session_gen", 0).toString()
+
     @Synchronized
-    fun stopSession(ctx: Context, force: Boolean = false): Boolean {
+    fun stopSession(ctx: Context, force: Boolean = false, expectedIdentity: String? = null): Boolean {
+        // Batch 4 (item 39): a dialog opened for an earlier session
+        // must never stop the session running now.
+        if (expectedIdentity != null && sessionIdentity(ctx) != expectedIdentity) return false
         // Build 227: identity guard. isActive finalizes an expired
         // session and schedule catch-up may start a NEW schedule
         // lock inside that call; without this, the stop aimed at
@@ -2058,6 +2072,7 @@ object Store {
         if (safeLong(after, "start", 0) != beforeStart ||
             safeLong(after, "startElapsed", 0) != beforeStartElapsed ||
             (safeStringOr(after, "src", "manual") ?: "manual") != beforeSrc) return false
+        if (expectedIdentity != null && sessionIdentity(ctx) != expectedIdentity) return false
         if (!force && safeBool(lock(ctx), "s_strict", false)) return false
         val p = lock(ctx)
         val now = System.currentTimeMillis()

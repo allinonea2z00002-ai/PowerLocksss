@@ -100,19 +100,25 @@ object Extra {
 
     /** Build number, bumped on every push — shown in Settings so the user can
      * confirm which build is installed. A String because L.num takes a String. */
-    const val BUILD_ID = "232"
+    const val BUILD_ID = "233"
 
     // ---------- extend time (never reduce) ----------
 
     /** 0 = extended, 1 = no running session, 2 = would pass the
-     * 15 day limit, 3 = save failed (nothing changed). Batch 3
+     * 15 day limit, 3 = save failed (nothing changed), 4 = stale dialog (session changed). Batch 3
      * (items 15+20): synchronized on Store, identity re-checked,
      * checkpoint recomputed from the new anchor with fresh stamp,
      * commit verified with rollback. */
-    fun extend(ctx: Context, addMs: Long): Int {
+    fun extend(ctx: Context, addMs: Long, expectedIdentity: String? = null): Int {
         if (addMs <= 0L) return 1
         synchronized(Store) {
+            // Batch 4 (item 39): dialog opened for an earlier session
+            // must not extend the session running now (4 = stale).
+            if (expectedIdentity != null &&
+                Store.sessionIdentity(ctx) != expectedIdentity) return 4
             if (!Store.isActive(ctx)) return 1
+            if (expectedIdentity != null &&
+                Store.sessionIdentity(ctx) != expectedIdentity) return 4
             val p = Store.lock(ctx)
             val start = Store.safeLong(p, "start", 0)
             val end = Store.safeLong(p, "end", 0)
@@ -707,17 +713,52 @@ object Extra {
 
     // ---------- art pad trick lock (hides the site block section) ----------
 
-    /** The stored secret drawing, as 32 normalized points "x,y;x,y;..." — null when not set yet. */
-    fun artSecret(ctx: Context): String? = Store.settings(ctx).getString("art_secret", null)
+    /** The stored secret drawing, as 32 normalized points "x,y;x,y;..." — null when not set yet.
+     * Batch 4 (item 44): a corrupt secret (wrong point count, NaN,
+     * huge coords, wrong pref type) used to hide the site section
+     * FOREVER - no drawing could ever match and there was no reset.
+     * Recovery, without opening a bypass: a valid backup copy is
+     * restored at once (same secret, safe even mid-lock); if both
+     * copies are corrupt, they are cleared ONLY while no session is
+     * active/armed, so the two-draw setup runs again. Mid-lock the
+     * corrupt value is returned as-is: section stays hidden, no
+     * reset path exists until the lock ends. */
+    fun artSecret(ctx: Context): String? {
+        val prefs = Store.settings(ctx)
+        val saved = try { prefs.getString("art_secret", null) } catch (e: Exception) { "corrupt" }
+        if (saved == null) return null
+        if (artSecretValid(saved)) {
+            // backfill backup for secrets set by older builds
+            val bak = try { prefs.getString("art_secret_backup", null) } catch (e: Exception) { null }
+            if (bak != saved) prefs.edit().putString("art_secret_backup", saved).apply()
+            return saved
+        }
+        val backup = try { prefs.getString("art_secret_backup", null) } catch (e: Exception) { null }
+        if (backup != null && artSecretValid(backup)) {
+            prefs.edit().putString("art_secret", backup).apply()
+            return backup
+        }
+        if (!Store.isActive(ctx) && !Store.isLocProtecting(ctx)) {
+            prefs.edit().remove("art_secret").remove("art_secret_backup")
+                .putBoolean("art_changing", false).apply()
+            return null
+        }
+        return saved
+    }
 
     fun setArtSecret(ctx: Context, secret: String?) {
         val e = Store.settings(ctx).edit()
-        if (secret == null) e.remove("art_secret") else e.putString("art_secret", secret)
+        if (secret == null) {
+            e.remove("art_secret").remove("art_secret_backup")
+        } else {
+            e.putString("art_secret", secret).putString("art_secret_backup", secret)
+        }
         e.apply()
     }
 
     /** True while the site block section is revealed (until the user hides it again). */
-    fun artRevealed(ctx: Context): Boolean = Store.settings(ctx).getBoolean("art_revealed", false)
+    fun artRevealed(ctx: Context): Boolean =
+        Store.safeBool(Store.settings(ctx), "art_revealed", false)
 
     fun setArtRevealed(ctx: Context, v: Boolean) {
         Store.settings(ctx).edit().putBoolean("art_revealed", v).apply()
@@ -1932,6 +1973,7 @@ private fun MainActivity.addLabel(min: Int): String = "+ " + fmtDur(min * 60_000
 
 fun MainActivity.extendFlow(done: () -> Unit) {
     if (!Store.isActive(this)) return
+    val identity = Store.sessionIdentity(this) // batch 4 (item 39)
     val mins = intArrayOf(10, 30, 60, 180, 1440, -1)
     val labels = Array(mins.size) { i ->
         if (mins[i] > 0) addLabel(mins[i]) else L.t("Custom…", "কাস্টম…")
@@ -1939,12 +1981,12 @@ fun MainActivity.extendFlow(done: () -> Unit) {
     dlg()
         .setTitle(L.t("Add time", "সময় বাড়ান"))
         .setItems(labels) { _, which ->
-            if (mins[which] > 0) confirmExtend(mins[which], done) else customExtend(done)
+            if (mins[which] > 0) confirmExtend(mins[which], done, identity) else customExtend(done, identity)
         }
         .show()
 }
 
-private fun MainActivity.confirmExtend(min: Int, done: () -> Unit) {
+private fun MainActivity.confirmExtend(min: Int, done: () -> Unit, identity: String) {
     val newEnd = Store.lock(this).getLong("end", 0) + min * 60_000L
     val at = fmtClock(newEnd)
     dlg()
@@ -1956,10 +1998,11 @@ private fun MainActivity.confirmExtend(min: Int, done: () -> Unit) {
             )
         )
         .setPositiveButton(L.t("Add", "বাড়ান")) { _, _ ->
-            when (Extra.extend(this, min * 60_000L)) {
+            when (Extra.extend(this, min * 60_000L, identity)) {
                 0 -> toast(L.t("Time added", "সময় বাড়ানো হয়েছে"))
                 2 -> toast(L.t("Maximum 15 days", "সর্বোচ্চ ১৫ দিন"))
                 3 -> toast(L.t("Could not save - try again", "সংরক্ষণ হয়নি - আবার চেষ্টা করুন"))
+                4 -> toast(L.t("The lock changed - open Add time again", "লক বদলে গেছে - আবার সময় বাড়ান খুলুন"))
                 else -> toast(L.t("No running session", "কোনো সেশন চলছে না"))
             }
             done()
@@ -1968,7 +2011,7 @@ private fun MainActivity.confirmExtend(min: Int, done: () -> Unit) {
         .show()
 }
 
-private fun MainActivity.customExtend(done: () -> Unit) {
+private fun MainActivity.customExtend(done: () -> Unit, identity: String) {
     val box = LinearLayout(this)
     box.orientation = LinearLayout.VERTICAL
     box.setPadding(dp(24), dp(8), dp(24), 0)
@@ -1993,7 +2036,7 @@ private fun MainActivity.customExtend(done: () -> Unit) {
             mEt.error = L.t("1 minute to 15 days", "১ মিনিট থেকে ১৫ দিন")
         } else {
             d.dismiss()
-            confirmExtend(total.toInt(), done)
+            confirmExtend(total.toInt(), done, identity)
         }
     }
 }
@@ -2364,6 +2407,30 @@ private fun artNormalize(pts: List<PointF>): List<PointF> {
 private fun artEncode(pts: List<PointF>): String =
     pts.joinToString(";") { "${String.format(Locale.US, "%.1f", it.x)},${String.format(Locale.US, "%.1f", it.y)}" }
 
+/** Batch 4 (item 44): a stored secret is usable only as exactly 32
+ * finite, in-box points with some spread. Anything else is corrupt
+ * and can never match a drawing. */
+private fun artSecretValid(s: String): Boolean {
+    if (s.length > 2000) return false
+    val pts = artDecode(s)
+    if (pts.size != ART_POINTS) return false
+    var minX = Float.MAX_VALUE; var maxX = -Float.MAX_VALUE
+    var minY = Float.MAX_VALUE; var maxY = -Float.MAX_VALUE
+    for (pt in pts) {
+        if (!pt.x.isFinite() || !pt.y.isFinite()) return false
+        if (pt.x < -250f || pt.x > 250f || pt.y < -250f || pt.y > 250f) return false
+        if (pt.x < minX) minX = pt.x
+        if (pt.x > maxX) maxX = pt.x
+        if (pt.y < minY) minY = pt.y
+        if (pt.y > maxY) maxY = pt.y
+    }
+    // a real secret is centroid-0 with a 200-wide/tall box
+    if (maxOf(maxX - minX, maxY - minY) < 50f) return false
+    var cx = 0f; var cy = 0f
+    for (pt in pts) { cx += pt.x; cy += pt.y }
+    return kotlin.math.abs(cx / pts.size) <= 10f && kotlin.math.abs(cy / pts.size) <= 10f
+}
+
 private fun artDecode(s: String): List<PointF> {
     val out = ArrayList<PointF>()
     for (part in s.split(";")) {
@@ -2465,7 +2532,7 @@ fun MainActivity.artPadCard(): View {
     // Build 169: changing the secret art - the revealed section's
     // "change" button sets this flag and hides the section; the pad then
     // runs the two-draw setup again and replaces the old secret.
-    val changing = Store.settings(this).getBoolean("art_changing", false)
+    val changing = Store.safeBool(Store.settings(this), "art_changing", false)
     val status = tv(
         when {
             changing -> L.t("Draw your new secret art, then draw it again.", "নতুন গোপন আর্ট আঁকুন, তারপর আবার আঁকুন।")
@@ -2486,7 +2553,7 @@ fun MainActivity.artPadCard(): View {
         } else {
             val drawn = artNormalize(artResample(raw))
             val saved = Extra.artSecret(this)
-            if (saved == null || Store.settings(this).getBoolean("art_changing", false)) {
+            if (saved == null || Store.safeBool(Store.settings(this), "art_changing", false)) {
                 // setup: first draw, then confirm with the same drawing
                 val first = pending
                 if (first == null) {
@@ -2499,7 +2566,7 @@ fun MainActivity.artPadCard(): View {
                     pad.clear()
                     if (score < ART_MATCH_DIST) {
                         Extra.setArtSecret(this, artEncode(drawn))
-                        val wasChanging = Store.settings(this).getBoolean("art_changing", false)
+                        val wasChanging = Store.safeBool(Store.settings(this), "art_changing", false)
                         Store.settings(this).edit().putBoolean("art_changing", false).apply()
                         status.text = L.t("Draw here.", "এখানে আঁকুন।")
                         toast(L.t("Secret art set", "গোপন আর্ট সেট হয়েছে"))

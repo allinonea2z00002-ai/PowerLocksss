@@ -99,6 +99,9 @@ class SiteBlockService : VpnService() {
 
         private const val NOTIF_ID = 3
         private const val CHANNEL_ID = "powerlock_vpn"
+        // Batch 4 (item 38): list-load failure warning.
+        private const val WARN_NOTIF_ID = 4
+        private const val WARN_CHANNEL_ID = "powerlock_vpn_alert"
 
         /** Broadcast when the VPN blocks a DNS query: PowerBlockService covers the screen. */
         const val ACTION_SITE_BLOCKED = "com.powerlock.app.SITE_BLOCKED"
@@ -265,19 +268,32 @@ class SiteBlockService : VpnService() {
                 val loaded = blocklist
                 if (loaded.size >= MIN_BLOCKLIST_DOMAINS) return loaded
                 blocklistLoadStarted.set(true)
-                val set = HashSet<String>(110000)
+                val set = HashSet<String>(140000)
                 try {
                     ctx.assets.open(BLOCKLIST_ASSET).bufferedReader().useLines { lines ->
                         for (raw in lines) {
                             val d = raw.trim().lowercase()
-                            if (d.isNotEmpty() && !d.startsWith("#")) set.add(d)
+                            if (d.isNotEmpty() && !d.startsWith("#")) {
+                                set.add(d)
+                                // Batch 4 (item 27): 3,178 entries exist
+                                // only as www.<apex>; suffix matching then
+                                // covered www and below but NOT the bare
+                                // apex, so dropping "www." opened the
+                                // site. Add the apex too - suffix match
+                                // then covers apex + every subdomain.
+                                if (d.startsWith("www.")) {
+                                    val apex = d.substring(4)
+                                    if (apex.contains('.')) set.add(apex)
+                                }
+                            }
                         }
                     }
                     // A truncated asset must not count as ready: only
                     // publish a plausibly complete list, else retry.
                     if (set.size >= MIN_BLOCKLIST_DOMAINS) {
                         blocklist = set
-                        blocklistCachedCount = set.size
+                        // batch 4: cached count stays the asset line
+                        // count (100,000), not set size with apexes
                     } else {
                         Log.e(TAG, "blocklist too small: ${set.size} domains, not ready")
                         blocklistLoadStarted.set(false)
@@ -469,6 +485,9 @@ class SiteBlockService : VpnService() {
     @Volatile
     private var kwOn = false
 
+    /** Batch 4 (item 38): one background list-retry thread at a time. */
+    private val listRetryStarted = AtomicBoolean(false)
+
     /** Throttles the blocked-site broadcast: browsers retry a failed lookup hard. */
     private var lastSiteBroadcastAt = 0L
 
@@ -498,6 +517,12 @@ class SiteBlockService : VpnService() {
             // (and get cached by the browser) in the first moments.
             ensureBlocklistLoaded(this)
             KeywordBlock.preload(this)
+            // Batch 4 (item 38): keyword block strengthened mid-lock
+            // with its list not ready - SERVFAIL already applies in
+            // handlePacket; make sure retry + warning also run.
+            if (running.get() && (!blocklistReady() || (kwOn && !KeywordBlock.ready()))) {
+                startListRetry()
+            }
             if (running.get()) return START_STICKY // already up: the list is refreshed, nothing else to do
             if (!establishTunnel()) {
                 running.set(false); isRunning = false
@@ -610,16 +635,27 @@ class SiteBlockService : VpnService() {
         )
         dnsPool = pool
         // Fail closed: never answer a query before the blocklist (and,
-        // when on, the built-in keywords) are in memory. Queries queue
-        // in the tunnel meanwhile and clients retry; a permanently
-        // unreadable asset stalls DNS during the lock instead of
-        // silently allowing blocked sites. Retries until loaded or
-        // the service stops.
+        // when on, the built-in keywords) are in memory.
+        // Batch 4 (item 38): the hold is now BOUNDED. Before, a
+        // permanently unreadable/corrupt asset looped here forever:
+        // DNS hung silently for the whole lock and the notification
+        // still said the site block was on. Now: try for up to 15 s,
+        // then warn loudly, keep retrying in the background, and fall
+        // through to the read loop where handlePacket answers
+        // SERVFAIL (fail-closed, standard signal, clients back off)
+        // instead of hanging. Never a passthrough answer.
+        val holdDeadline = SystemClock.uptimeMillis() + 15_000L
         while (running.get() &&
-            (!loadBlocklistBlocking(this) || (kwOn && !KeywordBlock.loadBlocking(this)))
+            (!loadBlocklistBlocking(this) || (kwOn && !KeywordBlock.loadBlocking(this))) &&
+            SystemClock.uptimeMillis() < holdDeadline
         ) {
             Log.e(TAG, "site block lists not ready - holding DNS answers")
             try { Thread.sleep(1000) } catch (_: Exception) { }
+        }
+        if (running.get() && (!blocklistReady() || (kwOn && !KeywordBlock.ready()))) {
+            Log.e(TAG, "site block lists FAILED to load - SERVFAIL + warning")
+            warnListFailure()
+            startListRetry()
         }
         while (running.get()) {
             val len = try {
@@ -690,7 +726,7 @@ class SiteBlockService : VpnService() {
             // Unparsable question: forward untouched ONLY once the lists
             // are ready - before that it could be a blocked name we
             // cannot read, so drop it (client retries).
-            if (!blocklistReady()) return null
+            if (!blocklistReady() || (kwOn && !KeywordBlock.ready())) return null
             val ans = forwardUpstream(pkt, dnsOff, dnsLen) ?: return null
             return wrapResponse(pkt, ihl, srcPort, dstPort, ans)
         }
@@ -1117,8 +1153,75 @@ class SiteBlockService : VpnService() {
         super.onRevoke()
     }
 
+    /** Batch 4 (item 38): loud, ongoing warning that the lists failed
+     * to load and DNS is being held fail-closed (SERVFAIL). */
+    private fun warnListFailure() {
+        try {
+            val nm = getSystemService(NOTIFICATION_SERVICE) as NotificationManager
+            nm.createNotificationChannel(
+                NotificationChannel(WARN_CHANNEL_ID, L.t("Site block warning", "সাইট ব্লক সতর্কবার্তা"), NotificationManager.IMPORTANCE_HIGH)
+            )
+            val open = PendingIntent.getActivity(
+                this, 1, Intent(this, MainActivity::class.java), PendingIntent.FLAG_IMMUTABLE
+            )
+            val n = Notification.Builder(this, WARN_CHANNEL_ID)
+                .setSmallIcon(android.R.drawable.stat_sys_warning)
+                .setContentTitle(L.t("Site block list failed to load", "সাইট ব্লকের তালিকা লোড হয়নি"))
+                .setContentText(L.t("Internet name lookups are held closed so blocked sites cannot open. Reinstall/update PowerLock 2 if this stays.", "ব্লক করা সাইট যাতে না খোলে, ইন্টারনেটের নাম খোঁজা বন্ধ রাখা হয়েছে। থেকে গেলে PowerLock 2 আবার install/update করুন।"))
+                .setStyle(Notification.BigTextStyle().bigText(L.t("Internet name lookups are held closed so blocked sites cannot open. Reinstall/update PowerLock 2 if this stays.", "ব্লক করা সাইট যাতে না খোঁলে, ইন্টারনেটের নাম খোঁজা বন্ধ রাখা হয়েছে। থেকে গেলে PowerLock 2 আবার install/update করুন।")))
+                .setOngoing(true)
+                .setOnlyAlertOnce(true)
+                .setContentIntent(open)
+                .build()
+            nm.notify(WARN_NOTIF_ID, n)
+        } catch (e: Exception) {
+            Log.e(TAG, "list failure warning failed", e)
+        }
+    }
+
+    private fun clearListWarning() {
+        try {
+            (getSystemService(NOTIFICATION_SERVICE) as NotificationManager).cancel(WARN_NOTIF_ID)
+        } catch (_: Exception) { }
+    }
+
+    /** Batch 4 (item 38): keep trying to load the lists while the
+     * tunnel runs; success clears the warning and normal answers
+     * resume by themselves (handlePacket re-checks readiness). */
+    private fun startListRetry() {
+        if (!listRetryStarted.compareAndSet(false, true)) return
+        val t = Thread({
+            try {
+                var waitMs = 5_000L
+                while (running.get() &&
+                    (!blocklistReady() || (kwOn && !KeywordBlock.ready()))
+                ) {
+                    try { Thread.sleep(waitMs) } catch (_: Exception) { break }
+                    waitMs = 30_000L
+                    if (!running.get()) break
+                    loadBlocklistBlocking(this)
+                    if (kwOn) KeywordBlock.loadBlocking(this)
+                    if (running.get() && (!blocklistReady() || (kwOn && !KeywordBlock.ready()))) {
+                        warnListFailure()
+                    }
+                }
+                if (blocklistReady() && (!kwOn || KeywordBlock.ready())) {
+                    Log.i(TAG, "site block lists recovered")
+                    clearListWarning()
+                }
+            } catch (e: Exception) {
+                Log.e(TAG, "list retry failed", e)
+            } finally {
+                listRetryStarted.set(false)
+            }
+        }, "siteblock-list-retry")
+        t.isDaemon = true
+        t.start()
+    }
+
     override fun onDestroy() {
         running.set(false)
+        clearListWarning()
         isRunning = false
         try {
             dnsPool?.shutdownNow()
