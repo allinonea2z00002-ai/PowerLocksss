@@ -676,6 +676,11 @@ class PowerBlockService : AccessibilityService() {
             if (now - lastKeepAliveCheck < 30_000) return
             lastKeepAliveCheck = now
             if (!protecting()) return
+            // Build 194 (A8 check): checkpoint here too (throttled to
+            // once a minute inside), so the remaining time stays fresh
+            // even if the KeepAlive heartbeat is dead — otherwise a
+            // reboot could resume from a long-stale checkpoint.
+            Store.checkpointSession(this)
             val hb = Store.lock(this).getLong("kas_heartbeat", 0)
             if (System.currentTimeMillis() - hb < 90_000) return
             Store.kickService(this)
