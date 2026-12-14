@@ -154,15 +154,22 @@ object PdfBooks {
      * the pending record is cleared with an honest error instead of
      * leaving a dead entry. */
     fun pendingBook(ctx: Context): PendingPdf? {
-        val raw = Store.settings(ctx).getString(PENDING_BOOK_KEY, null) ?: return null
+        val raw = try { Store.settings(ctx).getString(PENDING_BOOK_KEY, null) } catch (e: Exception) {
+            backupCorruptJson(Store.settings(ctx), PENDING_BOOK_KEY,
+                rawPrefValue(Store.settings(ctx), PENDING_BOOK_KEY))
+            Store.settings(ctx).edit().remove(PENDING_BOOK_KEY).commit()
+            return null
+        } ?: return null
         val pending = try {
             val o = JSONObject(raw)
             PendingPdf(o.optString("title"), o.optString("file"), o.optInt("pages", 0))
         } catch (e: Exception) {
+            backupCorruptJson(Store.settings(ctx), PENDING_BOOK_KEY, raw)
             Log.e(TAG, "pdf pending read failed", e)
             null
         }
         if (pending == null || pending.fileName.isEmpty()) {
+            if (pending != null) backupCorruptJson(Store.settings(ctx), PENDING_BOOK_KEY, raw)
             Store.settings(ctx).edit().remove(PENDING_BOOK_KEY).commit()
             return null
         }
@@ -185,10 +192,14 @@ object PdfBooks {
     }
 
     fun clearPendingBook(ctx: Context, fileName: String) {
-        val raw = Store.settings(ctx).getString(PENDING_BOOK_KEY, null) ?: return
+        val raw = try { Store.settings(ctx).getString(PENDING_BOOK_KEY, null) } catch (_: Exception) {
+            backupCorruptJson(Store.settings(ctx), PENDING_BOOK_KEY,
+                rawPrefValue(Store.settings(ctx), PENDING_BOOK_KEY)); null
+        } ?: return
         val stored = try {
             JSONObject(raw).optString("file")
         } catch (_: Exception) {
+            backupCorruptJson(Store.settings(ctx), PENDING_BOOK_KEY, raw)
             ""
         }
         if (stored == fileName) {
@@ -936,9 +947,8 @@ private fun MainActivity.showPdfRenameFolderDialog(folder: String) {
         .setView(wrap)
         .setPositiveButton(L.t("Save", "সংরক্ষণ"), null)
         .setNegativeButton(L.t("Cancel", "বাতিল"), null)
-        .create()
-    d.show()
-    d.getButton(android.app.AlertDialog.BUTTON_POSITIVE).setOnClickListener {
+        .show()
+    d.positiveButton()?.setOnClickListener {
         if (pdfChangeBlocked()) { d.dismiss(); return@setOnClickListener }
         val name = et.text.toString().trim()
         when {
@@ -1005,10 +1015,9 @@ fun MainActivity.showPdfNewFolderDialog(
         .setPositiveButton(L.t("Create", "বানাও"), null)
         .setNegativeButton(L.t("Cancel", "বাতিল"), null)
         .setOnDismissListener { if (!created) onCancel?.invoke() }
-        .create()
-    d.show()
+        .show()
     // invalid name keeps the dialog (and any pending book) for retry
-    d.getButton(android.app.AlertDialog.BUTTON_POSITIVE).setOnClickListener {
+    d.positiveButton()?.setOnClickListener {
         val name = et.text.toString().trim()
         if (name.isEmpty()) {
             et.error = L.t("Write a folder name first", "আগে ফোল্ডারের নাম লিখুন")
@@ -1104,6 +1113,9 @@ fun MainActivity.openPdfReader(book: PdfBook) {
     }
     try {
         PdfReader(this, book).show()
+    } catch (e: OutOfMemoryError) {
+        Log.e(TAG, "pdf reader OOM", e)
+        toast(L.t("Not enough memory to open this PDF", "মেমরি কম থাকায় এই পিডিএফটি খোলা যায়নি"))
     } catch (e: Exception) {
         Log.e(TAG, "pdf reader failed", e)
         toast(L.t("Could not open this PDF", "এই পিডিএফটি খোলা যায়নি"))
@@ -1302,6 +1314,9 @@ private class PdfPageView(ctx: Context) : View(ctx) {
  * (RecyclerView, lazy rendering, page tracking + resume), toggled
  * against the default page-by-page mode. */
 private class PdfReader(private val act: MainActivity, private val book: PdfBook) {
+    companion object {
+        private var currentReader: java.lang.ref.WeakReference<Dialog>? = null
+    }
     private val uiHandler = Handler(Looper.getMainLooper())
     private val screenW = act.resources.displayMetrics.widthPixels
     private val prefs = Store.settings(act)
@@ -1309,10 +1324,10 @@ private class PdfReader(private val act: MainActivity, private val book: PdfBook
     private var pfd: ParcelFileDescriptor? = null
     private var renderer: PdfRenderer? = null
     private var pageCount = 0
-    private var pageIndex = 0
-    private var closed = false
+    @Volatile private var pageIndex = 0
+    @Volatile private var closed = false
 
-    private var zoomPct = prefs.getInt("pdf_zoom_v1", 100).coerceIn(100, 300)
+    @Volatile private var zoomPct = prefs.getInt("pdf_zoom_v1", 100).coerceIn(100, 300)
     // Float zoom percent: pinch scale factors multiply this, so a slow
     // pinch (factor ~1.004/event) accumulates instead of truncating
     // back to the same whole percent on every event. zoomPct is its
@@ -1336,13 +1351,13 @@ private class PdfReader(private val act: MainActivity, private val book: PdfBook
     private var scrollHsv: HorizontalScrollView? = null
     private var scrollAdapter: PdfScrollAdapter? = null
     private var scrollLm: LinearLayoutManager? = null
-    private var scrollFirstVisible = 0
-    private var scrollLastVisible = 0
+    @Volatile private var scrollFirstVisible = 0
+    @Volatile private var scrollLastVisible = 0
     // Scroll renders use their own generation: page-mode renders bump the
     // shared `generation` per call, which would discard in-flight scroll
     // renders during a fast fling. A scroll render is only stale when the
     // mode changes or the zoom changes (both bump scrollGen).
-    private var scrollGen = 0
+    @Volatile private var scrollGen = 0
     // True while an auto-turn smooth scroll is running, so its own
     // onScrolled events do not reset the auto-turn timer. Cleared on
     // scroll-state IDLE (finished) or DRAGGING (user grabbed the list),
@@ -1380,7 +1395,27 @@ private class PdfReader(private val act: MainActivity, private val book: PdfBook
     // Guarded by cacheLock; entries are (page, bitmap).
     private val pendingRecycle = ArrayList<Pair<Int, Bitmap>>()
     private val renderLock = Any()
-    private var generation = 0
+    @Volatile private var generation = 0
+    // Build 234 (item 23): one render thread + in-flight dedup. Fast
+    // flings used to spawn hundreds of threads queued on renderLock,
+    // each rendering an obsolete 32MB page; Thread.start() OOM on
+    // the UI thread crashed outright.
+    private val renderExec = java.util.concurrent.Executors.newSingleThreadExecutor { r ->
+        Thread(r, "pdf-render").apply { isDaemon = true }
+    }
+    private val inFlight = java.util.Collections.synchronizedSet(HashSet<String>())
+    private fun submitRender(key: String, task: () -> Unit) {
+        if (closed || !inFlight.add(key)) return
+        try {
+            renderExec.execute {
+                try { if (!closed) task() } finally { inFlight.remove(key) }
+            }
+        } catch (_: OutOfMemoryError) {
+            inFlight.remove(key)
+        } catch (_: Exception) {
+            inFlight.remove(key)
+        }
+    }
 
     private lateinit var dialog: Dialog
     private lateinit var root: FrameLayout
@@ -1580,7 +1615,7 @@ private class PdfReader(private val act: MainActivity, private val book: PdfBook
             // too much beside a 32MB page on low-RAM phones): evict
             // farthest-from-current first, but never a page on screen
             fun bytes(b: Bitmap) = if (b.isRecycled) 0L else b.width.toLong() * b.height * 4
-            var total = cache.values.sumOf { bytes(it) }
+            var total = cache.values.sumOf { bytes(it) } + pendingRecycle.sumOf { bytes(it.second) }
             if (total > 32_000_000L) {
                 val sorted = cache.entries.sortedByDescending { kotlin.math.abs(it.key - pageIndex) }
                 for (e in sorted) {
@@ -1672,7 +1707,7 @@ private class PdfReader(private val act: MainActivity, private val book: PdfBook
         val aspect = if (b != null && !b.isRecycled && b.width > 0) {
             (b.height.toFloat() / b.width).also { pageAspects[pos] = it }
         } else pageAspects[pos] ?: pageAspect
-        return (screenW * aspect * zoomPct / 100f).toInt().coerceAtLeast(1)
+        return (screenW * aspect.coerceIn(0.05f, 20f) * zoomPct / 100f).toInt().coerceIn(1, screenW * 60)
     }
 
     /** Renders one scroll page lazily on a background thread. The bitmap
@@ -1683,9 +1718,10 @@ private class PdfReader(private val act: MainActivity, private val book: PdfBook
         if (pos !in 0 until pageCount) return
         val gen = scrollGen
         val z = zoomPct
-        Thread {
-            if (closed || cacheContains(pos)) return@Thread
-            val bmp = renderBitmap(pos) ?: return@Thread
+        submitRender("s:$pos:$gen:$z") {
+            if (closed || gen != scrollGen || z != zoomPct || cacheContains(pos)) return@submitRender
+            if (pos < scrollFirstVisible - 2 || pos > scrollLastVisible + 2) return@submitRender
+            val bmp = renderBitmap(pos) ?: return@submitRender
             uiHandler.post {
                 if (closed || gen != scrollGen || z != zoomPct) {
                     try {
@@ -1702,8 +1738,9 @@ private class PdfReader(private val act: MainActivity, private val book: PdfBook
                     as? PdfScrollAdapter.Holder
                 holder?.pv?.setPageBitmap(bmp, 1f, false)
                 cachePut(pos, bmp)
+                flushPendingRecycle()
             }
-        }.start()
+        }
     }
 
     /** Prefetch the pages just outside the visible scroll window. */
@@ -1921,14 +1958,17 @@ private class PdfReader(private val act: MainActivity, private val book: PdfBook
                 val r = renderer ?: return null
                 val page = r.openPage(i)
                 try {
-                    var w = (screenW * 2 * zoomPct / 100).coerceIn(1, 3000)
-                    var h = (w * page.height / page.width).coerceAtLeast(1)
-                    // cap height AND total pixels (~8MP = 32MB max)
-                    if (h > 6000) {
-                        w = (w * 6000 / h).coerceAtLeast(1)
-                        h = 6000
+                    if (page.width <= 0 || page.height <= 0) return null
+                    // Build 234 (item 23): 1.5x supersample and a 4MP
+                    // (16MB) page cap; 2x/8MP made every zoomed page
+                    // 32MB and peak bitmap memory 128-160MB.
+                    var w = (screenW * 3 * zoomPct / 200).coerceIn(1, 2400)
+                    var h = (w.toLong() * page.height / page.width).coerceAtLeast(1L).toInt()
+                    if (h > 4800) {
+                        w = (w.toLong() * 4800 / h).coerceAtLeast(1L).toInt()
+                        h = 4800
                     }
-                    val maxPixels = 8_000_000L
+                    val maxPixels = 4_000_000L
                     if (w.toLong() * h > maxPixels) {
                         val scale = kotlin.math.sqrt(maxPixels.toDouble() / (w.toLong() * h))
                         w = (w * scale).toInt().coerceAtLeast(1)
@@ -1939,29 +1979,30 @@ private class PdfReader(private val act: MainActivity, private val book: PdfBook
                     // saw it and a big page crashed the reader on
                     // low-RAM phones. On OOM, retry once at half size;
                     // still OOM = no page, not a crash.
-                    try {
-                        val bmp = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
+                    // OOM: retry at half, then quarter size, recycling
+                    // every failed bitmap; still OOM = no page, no crash.
+                    var result: Bitmap? = null
+                    var divisor = 1
+                    while (divisor <= 4 && result == null) {
+                        var bmp: Bitmap? = null
                         try {
-                            page.render(bmp, null, null, PdfRenderer.Page.RENDER_MODE_FOR_DISPLAY)
-                        } catch (oom: OutOfMemoryError) {
-                            try { bmp.recycle() } catch (_: Exception) { }
-                            throw oom
-                        }
-                        bmp
-                    } catch (oom: OutOfMemoryError) {
-                        Log.e(TAG, "pdf render OOM, retrying smaller", oom)
-                        try {
-                            val small = Bitmap.createBitmap(
-                                (w / 2).coerceAtLeast(1), (h / 2).coerceAtLeast(1),
+                            bmp = Bitmap.createBitmap(
+                                (w / divisor).coerceAtLeast(1),
+                                (h / divisor).coerceAtLeast(1),
                                 Bitmap.Config.ARGB_8888
                             )
-                            page.render(small, null, null, PdfRenderer.Page.RENDER_MODE_FOR_DISPLAY)
-                            small
-                        } catch (oom2: OutOfMemoryError) {
-                            Log.e(TAG, "pdf render OOM again, giving up page", oom2)
-                            null
+                            page.render(bmp, null, null, PdfRenderer.Page.RENDER_MODE_FOR_DISPLAY)
+                            result = bmp
+                        } catch (oom: OutOfMemoryError) {
+                            Log.e(TAG, "pdf render OOM at 1/$divisor", oom)
+                            try { bmp?.recycle() } catch (_: Exception) { }
+                            divisor *= 2
+                        } catch (e: Exception) {
+                            try { bmp?.recycle() } catch (_: Exception) { }
+                            throw e
                         }
                     }
+                    result
                 } finally {
                     try {
                         page.close()
@@ -1985,8 +2026,18 @@ private class PdfReader(private val act: MainActivity, private val book: PdfBook
         }
         generation++
         val gen = generation
-        Thread {
-            val bmp = renderBitmap(i) ?: return@Thread
+        submitRender("p:$i:$gen") {
+            if (gen != generation) return@submitRender
+            val bmp = renderBitmap(i)
+            if (bmp == null) {
+                uiHandler.post {
+                    if (!closed && gen == generation && i == pageIndex) {
+                        pageView.setPageBitmap(null, zoomPct / 100f, false)
+                        act.toast(L.t("This page could not be shown", "এই পৃষ্ঠাটি দেখানো যায়নি"))
+                    }
+                }
+                return@submitRender
+            }
             uiHandler.post {
                 if (closed || gen != generation) {
                     try {
@@ -1997,16 +2048,18 @@ private class PdfReader(private val act: MainActivity, private val book: PdfBook
                 }
                 cachePut(i, bmp)
                 if (i == pageIndex) pageView.setPageBitmap(bmp, zoomPct / 100f, resetPan)
+                flushPendingRecycle()
                 prefetchNeighbours()
             }
-        }.start()
+        }
     }
 
     private fun prefetchNeighbours() {
         for (n in listOf(pageIndex - 1, pageIndex + 1)) {
             if (n !in 0 until pageCount || cacheContains(n)) continue
-            Thread {
-                val bmp = renderBitmap(n) ?: return@Thread
+            submitRender("n:$n") {
+                if (kotlin.math.abs(n - pageIndex) > 1 || cacheContains(n)) return@submitRender
+                val bmp = renderBitmap(n) ?: return@submitRender
                 uiHandler.post {
                     if (closed) {
                         try {
@@ -2026,7 +2079,7 @@ private class PdfReader(private val act: MainActivity, private val book: PdfBook
                         cachePut(n, bmp)
                     }
                 }
-            }.start()
+            }
         }
     }
 
@@ -2283,8 +2336,7 @@ private class PdfReader(private val act: MainActivity, private val book: PdfBook
                 goToPage(pages[which])
             }
             .setNegativeButton(L.t("Close", "বন্ধ করুন"), null)
-            .create()
-        d.show()
+            .show()
         d.listView?.setOnItemLongClickListener { _, _, which, _ ->
             bookmarks[book.id]?.remove(pages[which])
             saveBookmarks()
@@ -2756,10 +2808,19 @@ private class PdfReader(private val act: MainActivity, private val book: PdfBook
     }
 
     fun show() {
+        // Build 234 (items 23/45): no double reader, no show on a
+        // dead activity.
+        if (act.isFinishing || act.isDestroyed) return
+        if (currentReader?.get()?.isShowing == true) return
         val file = PdfBooks.fileFor(act, book)
         try {
             pfd = ParcelFileDescriptor.open(file, ParcelFileDescriptor.MODE_READ_ONLY)
             renderer = PdfRenderer(pfd!!)
+        } catch (e: OutOfMemoryError) {
+            Log.e(TAG, "pdf open OOM", e)
+            cleanup()
+            act.toast(L.t("Not enough memory to open this PDF", "মেমরি কম থাকায় এই পিডিএফটি খোলা যায়নি"))
+            return
         } catch (e: Exception) {
             Log.e(TAG, "pdf open failed", e)
             cleanup()
@@ -2786,17 +2847,33 @@ private class PdfReader(private val act: MainActivity, private val book: PdfBook
                 p0?.close()
             } catch (_: Exception) {
             }
-            a
+            a.coerceIn(0.05f, 20f)
         } catch (_: Exception) {
             1.414f
         }
-        buildUi()
+        try {
+            buildUi()
+        } catch (e: OutOfMemoryError) {
+            Log.e(TAG, "pdf reader UI OOM", e)
+            cleanup()
+            act.toast(L.t("Not enough memory to open this PDF", "মেমরি কম থাকায় এই পিডিএফটি খোলা যায়নি"))
+            return
+        } catch (e: Exception) {
+            Log.e(TAG, "pdf reader UI failed", e)
+            cleanup()
+            act.toast(L.t("Could not open this PDF", "এই পিডিএফটি খোলা যায়নি"))
+            return
+        }
         pageView.updateZoom(zoomPct / 100f)
         applyTheme()
         applyBrightness()
         updateZoomLabels()
         updateChrome()
-        dialog.show()
+        if (!act.showDialogSafe(dialog) { cleanup() }) {
+            cleanup()
+            return
+        }
+        currentReader = java.lang.ref.WeakReference(dialog)
         try {
             dialog.window?.setLayout(MATCH, MATCH)
         } catch (_: Exception) {
@@ -2811,7 +2888,10 @@ private class PdfReader(private val act: MainActivity, private val book: PdfBook
     }
 
     private fun cleanup() {
+        if (closed) return
         closed = true
+        try { renderExec.shutdownNow() } catch (_: Exception) { }
+        if (::dialog.isInitialized && currentReader?.get() === dialog) currentReader = null
         try {
             uiHandler.removeCallbacksAndMessages(null)
         } catch (_: Exception) {

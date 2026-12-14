@@ -43,17 +43,30 @@ const val MAX_MIN = 15 * 24 * 60
  * same corrupt value do not rewrite it); a different corrupt value
  * replaces the older backup.
  */
-fun backupCorruptJson(p: SharedPreferences, key: String, raw: String?) {
-    if (raw.isNullOrEmpty()) return
-    val bk = key + "_corrupt"
-    try {
-        if (p.getString(bk, null) != raw) p.edit().putString(bk, raw).apply()
-    } catch (e: Exception) {
-        // e.g. the backup key itself holds a wrong type: clear and retry once
-        try { p.edit().remove(bk).putString(bk, raw).apply() } catch (_: Exception) { }
-        Log.e(TAG, "corrupt backup failed for $key", e)
+fun backupCorruptJson(p: SharedPreferences, key: String, raw: String?): Boolean {
+    if (raw.isNullOrEmpty()) return false
+    // Build 234 (item 25): two slots, never evict. A later different
+    // corrupt/dropped raw used to overwrite the only backup of the
+    // original list; now the first keeps <key>_corrupt and a second
+    // distinct raw takes <key>_corrupt2 if free. commit(), not
+    // apply(): this runs only on corruption, and the backup must be
+    // on disk before any save overwrites the main key.
+    for (bk in listOf(key + "_corrupt", key + "_corrupt2")) {
+        try {
+            val cur = p.all[bk]
+            if (cur == raw) return true
+            if (cur == null || cur !is String) return p.edit().putString(bk, raw).commit()
+        } catch (e: Exception) {
+            Log.e(TAG, "corrupt backup failed for $key", e)
+            return false
+        }
     }
+    return false // both slots hold other raws; caller must not reset main
 }
+
+/** Raw stored value as text, whatever its type (wrong-type safe). */
+fun rawPrefValue(p: SharedPreferences, key: String): String? =
+    try { p.all[key]?.toString() } catch (_: Exception) { null }
 
 /** Language helper: every visible text is written as (English, Bangla). */
 object L {
@@ -776,6 +789,10 @@ object Store {
         p.getBoolean(key, def)
     } catch (e: ClassCastException) {
         Log.e(TAG, "prefs type mismatch: $key", e)
+        // Build 234 (item 25): keep the wrong-type value recoverable
+        // before removing it - JSON stores read through here used to
+        // lose it with no backup at all.
+        backupCorruptJson(p, key, rawPrefValue(p, key))
         try { p.edit().remove(key).apply() } catch (_: Exception) { }
         def
     }
@@ -784,6 +801,7 @@ object Store {
         p.getLong(key, def)
     } catch (e: ClassCastException) {
         Log.e(TAG, "prefs type mismatch: $key", e)
+        backupCorruptJson(p, key, rawPrefValue(p, key)) // build 234 item 25
         try { p.edit().remove(key).apply() } catch (_: Exception) { }
         def
     }
@@ -792,6 +810,7 @@ object Store {
         p.getString(key, def)
     } catch (e: ClassCastException) {
         Log.e(TAG, "prefs type mismatch: $key", e)
+        backupCorruptJson(p, key, rawPrefValue(p, key)) // build 234 item 25
         try { p.edit().remove(key).apply() } catch (_: Exception) { }
         def
     }
@@ -800,6 +819,7 @@ object Store {
         p.getInt(key, def)
     } catch (e: ClassCastException) {
         Log.e(TAG, "prefs type mismatch: $key", e)
+        backupCorruptJson(p, key, rawPrefValue(p, key)) // build 234 item 25
         try { p.edit().remove(key).apply() } catch (_: Exception) { }
         def
     }
@@ -2172,7 +2192,9 @@ object Store {
         try {
             raw = safeStringOr(locData(ctx), "route_days", "[]")
             val arr = JSONArray(raw ?: "[]")
-            for (i in 0 until arr.length()) try { out.add(arr.getString(i)) } catch (_: Exception) { }
+            var droppedEntry = false
+            for (i in 0 until arr.length()) try { out.add(arr.getString(i)) } catch (_: Exception) { droppedEntry = true }
+            if (droppedEntry) backupCorruptJson(locData(ctx), "route_days", raw)
         } catch (e: Exception) {
             backupCorruptJson(locData(ctx), "route_days", raw)
             Log.e(TAG, "route days read failed", e)
@@ -2194,12 +2216,14 @@ object Store {
             }
             if (raw == null) return out
             val arr = JSONArray(raw)
+            var droppedEntry = false
             for (i in 0 until arr.length()) {
                 try {
                     val o = arr.getJSONObject(i)
                     out.add(RoutePoint(o.getDouble("la"), o.getDouble("lo"), o.getLong("t")))
-                } catch (_: Exception) { continue }
+                } catch (_: Exception) { droppedEntry = true; continue }
             }
+            if (droppedEntry) backupCorruptJson(locData(ctx), srcKey, raw)
         } catch (e: Exception) {
             backupCorruptJson(locData(ctx), srcKey, raw)
             Log.e(TAG, "route read failed", e)
@@ -2281,13 +2305,15 @@ object Store {
         try {
             raw = safeStringOr(locData(ctx), "events", "[]")
             val arr = JSONArray(raw ?: "[]")
+            var droppedEntry = false
             for (i in 0 until arr.length()) {
                 // Build 176: one corrupt entry must not drop the rest
                 try {
                     val o = arr.getJSONObject(i)
                     out.add(PlaceEvent(o.getLong("id"), o.getString("n"), o.getLong("in"), o.optLong("out", 0)))
-                } catch (_: Exception) { continue }
+                } catch (_: Exception) { droppedEntry = true; continue }
             }
+            if (droppedEntry) backupCorruptJson(locData(ctx), "events", raw)
         } catch (e: Exception) {
             backupCorruptJson(locData(ctx), "events", raw)
             Log.e(TAG, "events read failed", e)
@@ -2340,13 +2366,15 @@ object Store {
         try {
             raw = safeStringOr(lock(ctx), "sessions", "[]")
             val arr = JSONArray(raw ?: "[]")
+            var droppedEntry = false
             for (i in 0 until arr.length()) {
                 // Build 176: one corrupt entry must not drop the rest
                 try {
                     val o = arr.getJSONObject(i)
                     out.add(Session(o.getLong("s"), o.getLong("e"), o.getLong("d"), o.getBoolean("ok"), o.optString("src", "manual")))
-                } catch (_: Exception) { continue }
+                } catch (_: Exception) { droppedEntry = true; continue }
             }
+            if (droppedEntry) backupCorruptJson(lock(ctx), "sessions", raw)
         } catch (e: Exception) {
             backupCorruptJson(lock(ctx), "sessions", raw)
             Log.e(TAG, "sessions read failed", e)
@@ -2427,6 +2455,7 @@ object Store {
             val o = JSONObject(raw)
             SessionSummary(o.getLong("d"), o.getInt("b"), o.getLong("e"))
         } catch (e: Exception) {
+            backupCorruptJson(lock(ctx), "last_summary", rawPrefValue(lock(ctx), "last_summary"))
             null
         }
     }
@@ -2451,7 +2480,8 @@ object Store {
             val obj = try {
                 JSONObject(safeString(p, "focus_days", "{}") ?: "{}")
             } catch (e: Exception) {
-                backupCorruptJson(p, "focus_days", safeString(p, "focus_days", null))
+                // No backup slot = do not overwrite the only copy.
+                if (!backupCorruptJson(p, "focus_days", rawPrefValue(p, "focus_days"))) return
                 Log.e(TAG, "focus days corrupt, restarting", e)
                 JSONObject()
             }
@@ -2514,8 +2544,8 @@ object Store {
                 p.edit().putString("focus_days", obj.toString()).putLong("focus_total_min", total).apply()
             } catch (e: Exception) {
                 Log.e(TAG, "focus backfill failed", e)
-                backupCorruptJson(p, "focus_days", safeString(p, "focus_days", null))
-                p.edit().putString("focus_days", "{}").apply()
+                if (backupCorruptJson(p, "focus_days", rawPrefValue(p, "focus_days")))
+                    p.edit().putString("focus_days", "{}").apply()
             }
         }
         val obj = try {
@@ -2524,8 +2554,8 @@ object Store {
             // Build 198 (audit A5): reset after backup so the next
             // recordFocus writes into a clean store instead of
             // throwing on the same corrupt value forever.
-            backupCorruptJson(p, "focus_days", safeString(p, "focus_days", null))
-            p.edit().putString("focus_days", "{}").apply()
+            if (backupCorruptJson(p, "focus_days", rawPrefValue(p, "focus_days")))
+                p.edit().putString("focus_days", "{}").apply()
             JSONObject()
         }
         fun hasDay(daysAgo: Int) = obj.optInt(dayKey(ctx, daysAgo), 0) > 0 // build 216
@@ -2556,8 +2586,8 @@ object Store {
                 out[k] = obj.optInt(k, 0)
             }
         } catch (e: Exception) {
-            backupCorruptJson(p, "focus_days", safeString(p, "focus_days", null))
-            p.edit().putString("focus_days", "{}").apply() // build 198: repair, see focusStats
+            if (backupCorruptJson(p, "focus_days", rawPrefValue(p, "focus_days")))
+                p.edit().putString("focus_days", "{}").apply() // build 198: repair, see focusStats
             Log.e(TAG, "focus days read failed", e)
         }
         return out
@@ -2614,6 +2644,7 @@ object Store {
         val raw = safeStringOr(settings(ctx), "schedules", "[]")
         try {
             val arr = JSONArray(raw)
+            var droppedEntry = false
             for (i in 0 until arr.length()) {
                 try {
                     val o = arr.getJSONObject(i)
@@ -2621,9 +2652,10 @@ object Store {
                     // Build 224: corrupt values are skipped, never
                     // widened into a full-day / every-day lock.
                     if (isValidSchedule(s)) out.add(s)
-                    else Log.e(TAG, "corrupt schedule skipped: days=${s.days} start=${s.startMin} end=${s.endMin}")
-                } catch (_: Exception) { continue }
+                    else { droppedEntry = true; Log.e(TAG, "corrupt schedule skipped: days=${s.days} start=${s.startMin} end=${s.endMin}") }
+                } catch (_: Exception) { droppedEntry = true; continue }
             }
+            if (droppedEntry) backupCorruptJson(settings(ctx), "schedules", raw)
         } catch (e: Exception) {
             backupCorruptJson(settings(ctx), "schedules", raw)
             Log.e(TAG, "schedules read failed", e)
@@ -2731,17 +2763,20 @@ object Badges {
     fun earned(ctx: Context): Map<String, Long> {
         val out = HashMap<String, Long>()
         try {
-            val obj = JSONObject(Store.safeString(Store.lock(ctx), "badges", "{}") ?: "{}")
+            val rawBadges = Store.safeString(Store.lock(ctx), "badges", "{}") ?: "{}"
+            val obj = JSONObject(rawBadges)
             val keys = obj.keys()
+            var droppedEntry = false
             while (keys.hasNext()) {
                 val k = keys.next()
-                try { out[k] = obj.getLong(k) } catch (_: Exception) { }
+                try { out[k] = obj.getLong(k) } catch (_: Exception) { droppedEntry = true }
             }
+            if (droppedEntry) backupCorruptJson(Store.lock(ctx), "badges", rawBadges)
         } catch (e: Exception) {
             // Build 198 (audit A5): back up, then reset so award()
             // can write again instead of failing on the same value.
-            backupCorruptJson(Store.lock(ctx), "badges", Store.safeString(Store.lock(ctx), "badges", null))
-            Store.lock(ctx).edit().putString("badges", "{}").apply()
+            if (backupCorruptJson(Store.lock(ctx), "badges", rawPrefValue(Store.lock(ctx), "badges")))
+                Store.lock(ctx).edit().putString("badges", "{}").apply()
             Log.e(TAG, "badges read failed", e)
         }
         return out
@@ -2757,7 +2792,8 @@ object Badges {
             val obj = try {
                 JSONObject(Store.safeString(Store.lock(ctx), "badges", "{}") ?: "{}")
             } catch (e: Exception) {
-                backupCorruptJson(Store.lock(ctx), "badges", Store.safeString(Store.lock(ctx), "badges", null))
+                if (!backupCorruptJson(Store.lock(ctx), "badges",
+                        rawPrefValue(Store.lock(ctx), "badges"))) return false
                 JSONObject()
             }
             obj.put(id, System.currentTimeMillis())

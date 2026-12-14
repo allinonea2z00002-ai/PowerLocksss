@@ -661,6 +661,7 @@ object LuckyWheel {
             val o = JSONObject(raw)
             Pair(o.getString("id"), o.getLong("t"))
         } catch (e: Exception) {
+            backupCorruptJson(Store.settings(ctx), KEY_LAST, rawPrefValue(Store.settings(ctx), KEY_LAST))
             null
         }
     }
@@ -752,6 +753,7 @@ object Journey {
             val obj = try {
                 JSONObject(st.getString(KEY_DAYS, "{}"))
             } catch (e: Exception) {
+                backupCorruptJson(st, KEY_DAYS, rawPrefValue(st, KEY_DAYS))
                 JSONObject()
             }
             var banked = st.getLong(KEY_BANKED, 0L)

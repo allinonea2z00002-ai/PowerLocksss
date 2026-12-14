@@ -100,7 +100,7 @@ object Extra {
 
     /** Build number, bumped on every push — shown in Settings so the user can
      * confirm which build is installed. A String because L.num takes a String. */
-    const val BUILD_ID = "233"
+    const val BUILD_ID = "234"
 
     // ---------- extend time (never reduce) ----------
 
@@ -429,13 +429,22 @@ object Extra {
             val o = JSONObject(Store.settings(ctx).getString("install_allow_labels", "{}"))
             if (o.has(pkg)) o.optString(pkg).ifBlank { null } else null
         } catch (e: Exception) {
+            backupCorruptJson(Store.settings(ctx), "install_allow_labels",
+                rawPrefValue(Store.settings(ctx), "install_allow_labels"))
             null
         }
     }
 
     fun setInstallAllowLabel(ctx: Context, pkg: String, label: String) {
         try {
-            val o = JSONObject(Store.settings(ctx).getString("install_allow_labels", "{}"))
+            // Build 234: corrupt labels used to wedge this forever.
+            val o = try {
+                JSONObject(Store.settings(ctx).getString("install_allow_labels", "{}"))
+            } catch (e: Exception) {
+                backupCorruptJson(Store.settings(ctx), "install_allow_labels",
+                    rawPrefValue(Store.settings(ctx), "install_allow_labels"))
+                JSONObject()
+            }
             if (label.isBlank()) o.remove(pkg) else o.put(pkg, label)
             Store.settings(ctx).edit().putString("install_allow_labels", o.toString()).apply()
         } catch (e: Exception) {
@@ -460,7 +469,11 @@ object Extra {
     /** Per-app daily minute limits: {package: minutes}. 0 / absent = no limit. */
     fun dailyLimits(ctx: Context): Map<String, Int> {
         val out = HashMap<String, Int>()
+        val rawBefore = rawPrefValue(Store.settings(ctx), "dl_limits")
         val raw = Store.safeString(Store.settings(ctx), "dl_limits", "{}")
+        if (raw == "{}" && rawBefore != null && rawBefore != "{}" &&
+            Store.settings(ctx).all["dl_limits"] == null
+        ) backupCorruptJson(Store.settings(ctx), "dl_limits", rawBefore)
         try {
             val obj = JSONObject(raw)
             val keys = obj.keys()
@@ -478,8 +491,11 @@ object Extra {
 
     /** Set a daily minute limit for one app (min <= 0 removes it). */
     fun setDailyLimit(ctx: Context, pkg: String, min: Int) {
-        val raw = Store.settings(ctx).getString("dl_limits", "{}")
         try {
+            val raw = try { Store.settings(ctx).getString("dl_limits", "{}") } catch (e: Exception) {
+                backupCorruptJson(Store.settings(ctx), "dl_limits",
+                    rawPrefValue(Store.settings(ctx), "dl_limits")); "{}"
+            }
             val obj = try { JSONObject(raw) } catch (e: Exception) {
                 backupCorruptJson(Store.settings(ctx), "dl_limits", raw); JSONObject()
             }
@@ -507,11 +523,13 @@ object Extra {
         if (seconds <= 0) return
         try {
             val p = usagePrefs(ctx)
-            val obj = JSONObject(p.getString("u_$day", "{}"))
+            val obj = try { JSONObject(p.getString("u_$day", "{}")) } catch (e: Exception) {
+                backupCorruptJson(p, "u_$day", rawPrefValue(p, "u_$day")); JSONObject()
+            }
             obj.put(pkg, obj.optLong(pkg, 0) + seconds)
             val e = p.edit().putString("u_$day", obj.toString())
             val keep = (0 until 30).map { "u_" + Store.dayKey(ctx, it) }.toSet() // build 216
-            for (k in p.all.keys) if (k.startsWith("u_") && k !in keep) e.remove(k)
+            for (k in p.all.keys) if (k.startsWith("u_") && "_corrupt" !in k && k !in keep) e.remove(k)
             e.apply()
         } catch (e: Exception) {
             Log.e(TAG, "usage save failed", e)
@@ -529,6 +547,12 @@ object Extra {
                 out[k] = obj.optLong(k, 0)
             }
         } catch (e: Exception) {
+            val p = usagePrefs(ctx)
+            for (k in p.all.keys) if (k.startsWith("u_") && "_corrupt" !in k) {
+                try { JSONObject(p.getString(k, "{}")) } catch (_: Exception) {
+                    backupCorruptJson(p, k, rawPrefValue(p, k))
+                }
+            }
             Log.e(TAG, "usage read failed", e)
         }
         return out
@@ -547,6 +571,12 @@ object Extra {
                 out[k] = obj.optLong(k, 0)
             }
         } catch (e: Exception) {
+            val p = usagePrefs(ctx)
+            for (k in p.all.keys) if (k.startsWith("u_") && "_corrupt" !in k) {
+                try { JSONObject(p.getString(k, "{}")) } catch (_: Exception) {
+                    backupCorruptJson(p, k, rawPrefValue(p, k))
+                }
+            }
             Log.e(TAG, "usage read failed", e)
         }
         return out
@@ -647,14 +677,21 @@ object Extra {
      * left duplicates in, and put the A-Z jump sections in the wrong
      * places. Same domains, same detection; only the order is sorted. */
     fun siteDomains(ctx: Context): List<String> {
-        val raw = Store.settings(ctx).getString("site_domains", null) ?: return SITE_DEFAULT_DOMAINS.sorted()
+        val raw = try { Store.settings(ctx).getString("site_domains", null) } catch (e: Exception) {
+            backupCorruptJson(Store.settings(ctx), "site_domains",
+                rawPrefValue(Store.settings(ctx), "site_domains"))
+            return SITE_DEFAULT_DOMAINS.sorted()
+        } ?: return SITE_DEFAULT_DOMAINS.sorted()
         return try {
             val arr = JSONArray(raw)
             val out = ArrayList<String>()
+            var droppedEntry = false
             for (i in 0 until arr.length()) {
-                val d = normalizeDomain(arr.optString(i, "")) ?: continue
+                val d = normalizeDomain(arr.optString(i, ""))
+                if (d == null) { droppedEntry = true; continue }
                 if (d !in out) out.add(d)
             }
+            if (droppedEntry) backupCorruptJson(Store.settings(ctx), "site_domains", raw)
             out.sorted()
         } catch (e: Exception) {
             backupCorruptJson(Store.settings(ctx), "site_domains", raw)
@@ -769,14 +806,21 @@ object Extra {
      * keywords, same detection, only the order is sorted so the list
      * viewer's merge and A-Z sections are right. */
     fun siteKeywords(ctx: Context): List<String> {
-        val raw = Store.settings(ctx).getString("site_keywords", null) ?: return SITE_DEFAULT_KEYWORDS.sorted()
+        val raw = try { Store.settings(ctx).getString("site_keywords", null) } catch (e: Exception) {
+            backupCorruptJson(Store.settings(ctx), "site_keywords",
+                rawPrefValue(Store.settings(ctx), "site_keywords"))
+            return SITE_DEFAULT_KEYWORDS.sorted()
+        } ?: return SITE_DEFAULT_KEYWORDS.sorted()
         return try {
             val arr = JSONArray(raw)
             val out = ArrayList<String>()
+            var droppedEntry = false
             for (i in 0 until arr.length()) {
-                val k = normalizeKeyword(arr.optString(i, "")) ?: continue
+                val k = normalizeKeyword(arr.optString(i, ""))
+                if (k == null) { droppedEntry = true; continue }
                 if (k !in out) out.add(k)
             }
+            if (droppedEntry) backupCorruptJson(Store.settings(ctx), "site_keywords", raw)
             out.sorted()
         } catch (e: Exception) {
             backupCorruptJson(Store.settings(ctx), "site_keywords", raw)
@@ -848,7 +892,11 @@ object Extra {
     /** A named set of apps. Groups never block by themselves — "block all" just
      * adds every app in the group to the full-block list at once. */
     fun appGroups(ctx: Context): List<AppGroup> {
-        val raw = Store.settings(ctx).getString("app_groups", null)
+        val raw = try { Store.settings(ctx).getString("app_groups", null) } catch (e: Exception) {
+            backupCorruptJson(Store.settings(ctx), "app_groups",
+                rawPrefValue(Store.settings(ctx), "app_groups"))
+            return emptyList()
+        }
         if (raw == null) {
             // first read: seed the two starter groups, keeping only installed apps
             val seeded = starterGroups(ctx)
@@ -858,6 +906,7 @@ object Extra {
         val out = ArrayList<AppGroup>()
         try {
             val arr = JSONArray(raw)
+            var droppedEntry = false
             for (i in 0 until arr.length()) {
                 // Build 176: one corrupt entry must not drop the rest
                 try {
@@ -865,11 +914,12 @@ object Extra {
                     val pkgs = ArrayList<String>()
                     val pa = o.optJSONArray("pkgs")
                     if (pa != null) for (j in 0 until pa.length()) {
-                        try { pkgs.add(pa.getString(j)) } catch (_: Exception) { }
+                        try { pkgs.add(pa.getString(j)) } catch (_: Exception) { droppedEntry = true }
                     }
                     out.add(AppGroup(o.getLong("id"), o.getString("name"), pkgs))
-                } catch (_: Exception) { continue }
+                } catch (_: Exception) { droppedEntry = true; continue }
             }
+            if (droppedEntry) backupCorruptJson(Store.settings(ctx), "app_groups", raw)
         } catch (e: Exception) {
             backupCorruptJson(Store.settings(ctx), "app_groups", raw)
             Log.e(TAG, "app groups read failed", e)
@@ -919,12 +969,14 @@ object Extra {
 
     fun lockProfiles(ctx: Context): List<LockProfile> {
         val out = ArrayList<LockProfile>()
+        var raw: String? = null
         try {
-            val raw = Store.settings(ctx).getString("lock_profiles", "[]")
+            raw = Store.settings(ctx).getString("lock_profiles", "[]")
             val arr = try { JSONArray(raw) } catch (e: Exception) {
                 backupCorruptJson(Store.settings(ctx), "lock_profiles", raw)
                 throw e
             }
+            var droppedEntry = false
             for (i in 0 until arr.length()) {
                 // Build 176: one corrupt entry must not drop the rest
                 try {
@@ -943,9 +995,11 @@ object Extra {
                         o.optInt("dr", 0)
                     )
                 )
-                } catch (_: Exception) { continue }
+                } catch (_: Exception) { droppedEntry = true; continue }
             }
+            if (droppedEntry) backupCorruptJson(Store.settings(ctx), "lock_profiles", raw)
         } catch (e: Exception) {
+            backupCorruptJson(Store.settings(ctx), "lock_profiles", raw ?: rawPrefValue(Store.settings(ctx), "lock_profiles"))
             Log.e(TAG, "lock profiles read failed", e)
         }
         return out
@@ -1113,12 +1167,14 @@ object Extra {
 
     fun places(ctx: Context): List<Place> {
         val out = ArrayList<Place>()
+        var raw: String? = null
         try {
-            val raw = Store.settings(ctx).getString("places", "[]")
+            raw = Store.settings(ctx).getString("places", "[]")
             val arr = try { JSONArray(raw) } catch (e: Exception) {
                 backupCorruptJson(Store.settings(ctx), "places", raw)
                 throw e
             }
+            var droppedEntry = false
             for (i in 0 until arr.length()) {
                 // Build 176: one corrupt entry must not drop the rest
                 try {
@@ -1130,9 +1186,11 @@ object Extra {
                             o.optInt("md", PLACE_MODE_INSIDE)
                         )
                     )
-                } catch (_: Exception) { continue }
+                } catch (_: Exception) { droppedEntry = true; continue }
             }
+            if (droppedEntry) backupCorruptJson(Store.settings(ctx), "places", raw)
         } catch (e: Exception) {
+            backupCorruptJson(Store.settings(ctx), "places", raw ?: rawPrefValue(Store.settings(ctx), "places"))
             Log.e(TAG, "places read failed", e)
         }
         return out
@@ -1207,6 +1265,8 @@ object Extra {
                 }
             }
         } catch (e: Exception) {
+            backupCorruptJson(Store.settings(ctx), "unlock_dest",
+                rawPrefValue(Store.settings(ctx), "unlock_dest"))
             Log.e(TAG, "dest cleanup on place save failed", e)
         }
         val arr = JSONArray()
@@ -2028,9 +2088,8 @@ private fun MainActivity.customExtend(done: () -> Unit, identity: String) {
         .setView(box)
         .setPositiveButton(L.t("Next", "পরবর্তী"), null)
         .setNegativeButton(L.t("Cancel", "বাতিল"), null)
-        .create()
-    d.show()
-    d.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener {
+        .show()
+    d.positiveButton()?.setOnClickListener {
         val total = parseCustomMinutes(dEt.text.toString(), hEt.text.toString(), mEt.text.toString())
         if (total == null) {
             mEt.error = L.t("1 minute to 15 days", "১ মিনিট থেকে ১৫ দিন")
@@ -3010,8 +3069,8 @@ private fun MainActivity.profileEditorDialog(existing: LockProfile?) {
                 .show()
         }
     }
-    d.show()
-    d.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener {
+    showDialogSafe(d)
+    d.positiveButton()?.setOnClickListener {
         val name = nameEt.text.toString().trim()
         val min = (parseCustomMinutes("", "", minEt.text.toString()) ?: 0L).toInt()
         if (name.isEmpty()) {
@@ -3101,6 +3160,7 @@ private fun MainActivity.appPicker(done: () -> Unit) {
             val loaded = loadLaunchableApps()
             runOnUiThread {
                 try { loading.dismiss() } catch (_: Exception) { }
+                if (isFinishing || isDestroyed) return@runOnUiThread // build 234 item 45
                 if (loaded.isEmpty()) {
                     toast(L.t("No apps found", "কোনো অ্যাপ পাওয়া যায়নি"))
                 } else {
@@ -3528,6 +3588,7 @@ private fun MainActivity.appBlockPicker(mode: String, addOnly: Boolean, done: ()
         val apps = loadLaunchableApps()
         runOnUiThread {
             try { loading.dismiss() } catch (_: Exception) { }
+            if (isFinishing || isDestroyed) return@runOnUiThread // build 234 item 45
             if (apps.isEmpty()) {
                 toast(L.t("No apps found", "কোনো অ্যাপ পাওয়া যায়নি"))
                 return@runOnUiThread
@@ -3822,7 +3883,6 @@ private fun MainActivity.showAppBlockPicker(
             done()
         }
         .setNegativeButton(L.t("Cancel", "বাতিল"), null)
-        .show()
         .setOnDismissListener {
             // build 215 (audit C): no animator/listener outlives the picker
             scrollAnimator?.cancel()
@@ -3831,6 +3891,7 @@ private fun MainActivity.showAppBlockPicker(
             for (v in letterViews) v.animate().cancel()
             lettersCol.setOnTouchListener(null)
         }
+        .show()
 }
 
 /** Diagnostic card: what the service sees on a reels screen, so a missed block
@@ -4081,6 +4142,7 @@ private fun MainActivity.dailyLimitPicker(done: () -> Unit) {
         val apps = loadLaunchableApps()
         runOnUiThread {
             try { loading.dismiss() } catch (_: Exception) { }
+            if (isFinishing || isDestroyed) return@runOnUiThread // build 234 item 45
             if (apps.isEmpty()) {
                 toast(L.t("No apps found", "কোনো অ্যাপ পাওয়া যায়নি"))
                 return@runOnUiThread
@@ -4119,8 +4181,7 @@ private fun MainActivity.showDailyLimitPicker(apps: List<Triple<String, String, 
         .setTitle(L.t("Choose an app", "অ্যাপ বাছুন"))
         .setView(sv)
         .setNegativeButton(L.t("Cancel", "বাতিল"), null)
-        .create()
-    pickerDlg.show()
+        .show()
 }
 
 /** Minute options for one app's daily limit (0 = remove the limit). */
@@ -4317,6 +4378,7 @@ private fun MainActivity.groupAppPicker(initial: Set<String>, onSave: (Set<Strin
         val apps = loadLaunchableApps()
         runOnUiThread {
             try { loading.dismiss() } catch (_: Exception) { }
+            if (isFinishing || isDestroyed) return@runOnUiThread // build 234 item 45
             if (apps.isEmpty()) {
                 toast(L.t("No apps found", "কোনো অ্যাপ পাওয়া যায়নি"))
                 return@runOnUiThread
@@ -4743,9 +4805,8 @@ private fun MainActivity.placeDialog(lat: Double, lng: Double, done: () -> Unit)
         .setView(box)
         .setPositiveButton(L.t("Save", "সংরক্ষণ"), null)
         .setNegativeButton(L.t("Cancel", "বাতিল"), null)
-        .create()
-    d.show()
-    d.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener {
+        .show()
+    d.positiveButton()?.setOnClickListener {
         val name = nameEt.text.toString().trim()
         if (name.isEmpty()) {
             nameEt.error = L.t("Enter a name", "নাম লিখুন")
@@ -5257,7 +5318,7 @@ private fun MainActivity.newCapsuleDialog() {
         )
         dpd.datePicker.minDate = openDayStart(min)
         dpd.datePicker.maxDate = openDayStart(max)
-        dpd.show()
+        showDialogSafe(dpd)
     }
     val body = LinearLayout(this)
     body.orientation = LinearLayout.VERTICAL
@@ -5284,7 +5345,7 @@ private fun MainActivity.newCapsuleDialog() {
         .setPositiveButton(L.t("Seal it", "সিল করুন"), null)
         .setNegativeButton(L.t("Cancel", "বাতিল"), null)
         .show()
-    dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener {
+    dialog.positiveButton()?.setOnClickListener {
         val text = et.text.toString()
         if (text.isBlank()) {
             toast(L.t("Write a message first", "আগে মেসেজ লিখুন"))
@@ -5752,7 +5813,7 @@ private fun MainActivity.editTaskDialog(t: RoutineTask) {
         .setPositiveButton(L.t("Save", "সংরক্ষণ"), null)
         .setNegativeButton(L.t("Cancel", "বাতিল"), null)
         .show()
-    dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener {
+    dialog.positiveButton()?.setOnClickListener {
         if (Routine.update(this, t.id, et.text.toString())) {
             dialog.dismiss()
             go(0)
@@ -6019,9 +6080,9 @@ private fun MainActivity.openMemoryGame() {
         .setTitle(L.t("Memory match", "মেমরি ম্যাচ"))
         .setView(body)
         .setPositiveButton(L.t("Done", "ঠিক আছে"), null)
+        .setOnDismissListener { alive[0] = false; handler.removeCallbacksAndMessages(null) }
         .show()
-    dialog.setOnDismissListener { alive[0] = false; handler.removeCallbacksAndMessages(null) }
-    dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener {
+    dialog.positiveButton()?.setOnClickListener {
         dialog.dismiss()
         go(2)
     }
@@ -6105,9 +6166,9 @@ private fun MainActivity.openReactionGame() {
         .setTitle(L.t("Reaction tap", "রিঅ্যাকশন ট্যাপ"))
         .setView(body)
         .setPositiveButton(L.t("Done", "ঠিক আছে"), null)
+        .setOnDismissListener { alive[0] = false; handler.removeCallbacksAndMessages(null) }
         .show()
-    dialog.setOnDismissListener { alive[0] = false; handler.removeCallbacksAndMessages(null) }
-    dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener {
+    dialog.positiveButton()?.setOnClickListener {
         dialog.dismiss()
         go(2)
     }
@@ -6171,7 +6232,7 @@ private fun MainActivity.openGuessGame() {
         .setView(body)
         .setPositiveButton(L.t("Done", "ঠিক আছে"), null)
         .show()
-    dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener {
+    dialog.positiveButton()?.setOnClickListener {
         dialog.dismiss()
         go(2)
     }

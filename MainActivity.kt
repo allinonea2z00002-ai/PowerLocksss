@@ -381,6 +381,7 @@ class MainActivity : Activity() {
     }
 
     override fun onDestroy() {
+        dismissAllDialogs(this) // build 234 item 45: no leaked windows
         // build 215 (audit C): no ticker/animator outlives the activity
         handler.removeCallbacksAndMessages(null)
         for (ic in navIcons) ic.animate().cancel()
@@ -473,6 +474,7 @@ class MainActivity : Activity() {
     fun refreshTab() = go(tab)
 
     fun go(i: Int, animate: Boolean = true) {
+        if (isDestroyed || isFinishing) return // build 234 item 45: teardown dismiss must not rebuild
         VoiceQuotes.stop() // leaving a screen stops any spoken quote
         // Build 169: leaving the Settings tab re-hides the art-pad
         // section; go(3) rebuilds within Settings keep it as drawn.

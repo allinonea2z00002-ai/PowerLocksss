@@ -8,6 +8,7 @@ import android.app.AlertDialog
 import android.content.Context
 import android.content.DialogInterface
 import android.os.Build
+import android.util.Log
 import android.content.res.ColorStateList
 import android.graphics.Canvas
 import android.graphics.Color
@@ -347,9 +348,10 @@ fun Context.edit(hint: String, number: Boolean): EditText {
  * same-signature repeat (the double-tap case) is swallowed. A dialog
  * with no title/message/buttons at all keeps the old behaviour.
  */
-class GuardedDialogBuilder(ctx: Context) :
+class GuardedDialogBuilder(private val ctx: Context) :
     AlertDialog.Builder(ctx, android.R.style.Theme_DeviceDefault_Dialog_Alert) {
     private val sig = StringBuilder()
+    private var callerDismiss: DialogInterface.OnDismissListener? = null
     private fun addSig(part: String) { sig.append(part).append('\u0001') }
 
     override fun setTitle(title: CharSequence?): AlertDialog.Builder {
@@ -374,24 +376,120 @@ class GuardedDialogBuilder(ctx: Context) :
         addSig("u:" + (text ?: "")); return super.setNeutralButton(text, listener)
     }
 
+    override fun setView(view: View?): AlertDialog.Builder {
+        addSig("v"); return super.setView(view)
+    }
+    override fun setOnDismissListener(listener: DialogInterface.OnDismissListener?): AlertDialog.Builder {
+        callerDismiss = listener; return super.setOnDismissListener(listener)
+    }
     override fun show(): AlertDialog {
+        // Build 234 (item 45): async callbacks (app-picker loads) can
+        // land after Back/dark-mode recreate; showing then crashed
+        // with BadToken. A dead owner gets an inert, unshown dialog.
+        val act = activityOf(ctx)
+        if (act == null || act.isFinishing || act.isDestroyed) return super.create()
         val now = android.os.SystemClock.uptimeMillis()
         val prev = lastDialog?.get()
         val mine = sig.toString()
-        if (prev != null && prev.isShowing && now - lastShowAt < 700 &&
-            (mine.isEmpty() || mine == lastSignature)
+        if (prev != null && prev.isShowing && lastOwner?.get() === act &&
+            now - lastShowAt < 700 && (mine.isEmpty() || mine == lastSignature)
         ) return prev
-        val d = super.show()
+        val d = try {
+            super.show()
+        } catch (e: Exception) {
+            Log.e(TAG, "dialog show failed", e)
+            return super.create()
+        }
         lastDialog = java.lang.ref.WeakReference(d)
+        lastOwner = java.lang.ref.WeakReference(act)
         lastShowAt = now
         lastSignature = mine
+        registerDialog(act, d, callerDismiss)
         return d
     }
     companion object {
         private var lastDialog: java.lang.ref.WeakReference<AlertDialog>? = null
+        private var lastOwner: java.lang.ref.WeakReference<android.app.Activity>? = null
         private var lastShowAt = 0L
         private var lastSignature = ""
     }
+}
+
+/** Unwrap a context to its Activity, or null. */
+fun activityOf(ctx: Context?): android.app.Activity? {
+    var c = ctx
+    while (c is android.content.ContextWrapper) {
+        if (c is android.app.Activity) return c
+        c = c.baseContext
+    }
+    return c as? android.app.Activity
+}
+
+// Build 234 (item 45): every shown dialog is registered under its
+// owner so onDestroy can dismiss them all (leaked-window crash on
+// dark-mode/font/fold recreate). Weak refs only; pruned on use.
+private val dialogRegistry =
+    java.util.WeakHashMap<android.app.Activity, MutableList<java.lang.ref.WeakReference<android.app.Dialog>>>()
+
+fun registerDialog(
+    act: android.app.Activity, d: android.app.Dialog,
+    callerDismiss: DialogInterface.OnDismissListener? = null
+) {
+    synchronized(dialogRegistry) {
+        val list = dialogRegistry.getOrPut(act) { ArrayList() }
+        list.removeAll { it.get() == null || it.get()?.isShowing != true }
+        list.add(java.lang.ref.WeakReference(d))
+    }
+    d.setOnDismissListener { di ->
+        synchronized(dialogRegistry) {
+            dialogRegistry[act]?.removeAll { it.get() == null || it.get() === d }
+        }
+        try { callerDismiss?.onDismiss(di) } catch (_: Exception) { }
+    }
+}
+
+/** Dismiss every dialog this activity still shows. onDestroy only. */
+fun dismissAllDialogs(act: android.app.Activity) {
+    val list = synchronized(dialogRegistry) { dialogRegistry.remove(act) } ?: return
+    for (ref in list) {
+        try { ref.get()?.dismiss() } catch (_: Exception) { }
+    }
+}
+
+/** Show a picker/reader dialog only while its activity lives, and
+ * never stack a second dialog of the same class (double-tap). */
+fun android.app.Activity.showDialogSafe(
+    d: android.app.Dialog,
+    callerDismiss: DialogInterface.OnDismissListener? = null
+): Boolean {
+    if (isFinishing || isDestroyed) return false
+    synchronized(dialogRegistry) {
+        val list = dialogRegistry[this]
+        if (list != null && list.any {
+                val o = it.get(); o != null && o.isShowing && o.javaClass == d.javaClass
+            }
+        ) return false
+    }
+    return try {
+        d.show()
+        registerDialog(this, d, callerDismiss)
+        true
+    } catch (e: Exception) {
+        Log.e(TAG, "picker show failed", e)
+        false
+    }
+}
+
+private val wiredDialogs =
+    java.util.Collections.newSetFromMap(java.util.WeakHashMap<android.app.Dialog, Boolean>())
+
+/** Wire the positive button once, only on a really-showing dialog:
+ * a suppressed duplicate or inert dialog must not rewire the visible
+ * dialog's Save to the discarded copy's empty fields (item 45). */
+fun AlertDialog.positiveButton(): android.widget.Button? {
+    if (!isShowing) return null
+    synchronized(wiredDialogs) { if (!wiredDialogs.add(this)) return null }
+    return getButton(AlertDialog.BUTTON_POSITIVE)
 }
 
 fun Context.dlg(): AlertDialog.Builder = GuardedDialogBuilder(this)
@@ -403,9 +501,7 @@ fun Context.dlg(): AlertDialog.Builder = GuardedDialogBuilder(this)
  * Usage: setPositiveButton(label, null), show(), then this.
  */
 fun AlertDialog.onPositiveKeepOpen(block: () -> Boolean) {
-    getButton(AlertDialog.BUTTON_POSITIVE)?.setOnClickListener {
-        if (block()) dismiss()
-    }
+    positiveButton()?.setOnClickListener { if (block()) dismiss() }
 }
 
 fun Context.page(): Pair<ScrollView, LinearLayout> {

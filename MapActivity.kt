@@ -424,6 +424,7 @@ class MapActivity : Activity() {
     }
 
     override fun onDestroy() {
+        dismissAllDialogs(this) // build 234 item 45
         handler.removeCallbacks(tick)
         try {
             web.destroy()
@@ -847,9 +848,8 @@ class MapActivity : Activity() {
             .setView(box)
             .setPositiveButton(L.t("Save", "সংরক্ষণ"), null)
             .setNegativeButton(L.t("Cancel", "বাতিল"), null)
-            .create()
-        d.show()
-        d.getButton(android.app.AlertDialog.BUTTON_POSITIVE).setOnClickListener {
+            .show()
+        d.positiveButton()?.setOnClickListener {
             val name = nameEt.text.toString().trim()
             if (name.isEmpty()) {
                 nameEt.error = L.t("Enter a name", "নাম লিখুন")

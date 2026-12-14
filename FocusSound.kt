@@ -111,6 +111,7 @@ object FocusSound {
             for ((ch, vol) in mix) {
                 if (!streams.containsKey(ch)) startStream(ch, vol)
             }
+            abandonFocusIfIdle() // build 234: all failed = do not hold focus
         }
     }
 
@@ -187,7 +188,7 @@ object FocusSound {
                 if (obj.has(ch)) out[ch] = obj.optDouble(ch, DEFAULT_MIX_VOLUME.toDouble()).toFloat().coerceIn(0f, 1f)
             }
         } catch (e: Exception) {
-            backupCorruptJson(Store.settings(ctx), "mixer", Store.settings(ctx).getString("mixer", null))
+            backupCorruptJson(Store.settings(ctx), "mixer", Store.settings(ctx).all["mixer"]?.toString())
             Log.e(TAG, "mixer read failed", e)
         }
         return out
@@ -279,6 +280,7 @@ object FocusSound {
         var tr: AudioTrack? = null
         try {
             val minBuf = AudioTrack.getMinBufferSize(RATE, AudioFormat.CHANNEL_OUT_MONO, AudioFormat.ENCODING_PCM_16BIT)
+            if (minBuf <= 0) return false // build 234: dead audio path, do not start a zombie
             val bufSize = (minBuf * 2).coerceAtLeast(RATE / 2)
             tr = AudioTrack.Builder()
                 .setAudioAttributes(
@@ -297,6 +299,7 @@ object FocusSound {
                 .setBufferSizeInBytes(bufSize)
                 .setTransferMode(AudioTrack.MODE_STREAM)
                 .build()
+            if (tr.state != AudioTrack.STATE_INITIALIZED) throw IllegalStateException("track not initialized")
             tr.setVolume(vol.coerceIn(0f, 1f))
             tr.play()
             val st = Stream(ch, tr, vol.coerceIn(0f, 1f)) // build 216
@@ -305,6 +308,11 @@ object FocusSound {
             streams[ch] = st
             w.start()
             return true
+        } catch (e: OutOfMemoryError) {
+            Log.e(TAG, "focus sound: start OOM", e)
+            streams.remove(ch)?.halt()
+            try { tr?.stop(); tr?.release() } catch (_: Exception) { }
+            return false
         } catch (e: Exception) {
             Log.e(TAG, "focus sound: start failed", e)
             streams.remove(ch)?.halt()
@@ -339,6 +347,7 @@ object FocusSound {
             for ((ch, vol) in mix) {
                 if (!streams.containsKey(ch)) startStream(ch, vol)
             }
+            abandonFocusIfIdle()
             return
         }
         // wantsPlay already means a protecting lock asked for sound;
@@ -420,7 +429,10 @@ object FocusSound {
         var brownLast = 0f
         var lp = 0f
         var phase = 0.0
-        while (st.running) {
+        var deadWrites = 0
+        var fastChunks = 0
+        var chunks = 0
+        loop@ while (st.running) {
             try {
                 for (i in chunk.indices) {
                     val w = rnd.nextFloat() * 2f - 1f
@@ -441,11 +453,38 @@ object FocusSound {
                     chunk[i] = (v * 12000f).toInt().coerceIn(-32768, 32767).toShort()
                 }
                 if (!st.running) break
-                val written = st.track.write(chunk, 0, chunk.size)
-                if (written < 0) {
-                    Log.e(TAG, "focus sound: write error $written")
-                    break
+                // Build 234 (item 46): a dead sink can return 0 or eat
+                // chunks instantly instead of erroring; without pacing
+                // this loop pinned a CPU core for the whole lock.
+                // Partial writes keep their remainder; 0-writes back
+                // off then give up; a sink far faster than real time
+                // (93 ms chunk in <15 ms, 100x after warmup) is dead.
+                val t0 = System.nanoTime()
+                var offset = 0
+                while (offset < chunk.size && st.running) {
+                    val written = st.track.write(chunk, offset, chunk.size - offset)
+                    if (written < 0) {
+                        Log.e(TAG, "focus sound: write error $written")
+                        break@loop
+                    }
+                    if (written == 0) {
+                        if (++deadWrites >= 20) {
+                            Log.e(TAG, "focus sound: write stuck at 0, dead stream")
+                            break@loop
+                        }
+                        try { Thread.sleep(50) } catch (_: InterruptedException) { break@loop }
+                    } else {
+                        deadWrites = 0
+                        offset += written
+                    }
                 }
+                chunks++
+                if (chunks > 10 && (System.nanoTime() - t0) / 1_000_000 < 15) {
+                    if (++fastChunks >= 100) {
+                        Log.e(TAG, "focus sound: sink too fast, dead stream")
+                        break
+                    }
+                } else fastChunks = 0
             } catch (e: Exception) {
                 Log.e(TAG, "focus sound: write failed", e)
                 break

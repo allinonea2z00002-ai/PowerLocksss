@@ -111,7 +111,7 @@ object Garden {
             // next save - keep the raw list as backup first.
             if (droppedEntry) backupCorruptJson(Store.settings(ctx), KEY, raw)
         } catch (e: Exception) {
-            backupCorruptJson(Store.settings(ctx), KEY, raw)
+            backupCorruptJson(Store.settings(ctx), KEY, raw ?: rawPrefValue(Store.settings(ctx), KEY))
             Log.e(TAG, "garden read failed", e)
         }
         return out
@@ -271,7 +271,7 @@ object Pet {
             val o = JSONObject(Store.settings(ctx).getString(KEY, "{}"))
             State(o.optInt("fed", 0), o.optInt("pet", 0), o.optLong("lf", 0L), o.optLong("lp", 0L))
         } catch (e: Exception) {
-            backupCorruptJson(Store.settings(ctx), KEY, Store.settings(ctx).getString(KEY, null))
+            backupCorruptJson(Store.settings(ctx), KEY, rawPrefValue(Store.settings(ctx), KEY))
             State(0, 0, 0L, 0L)
         }
     }
@@ -397,10 +397,13 @@ object Story {
     fun readIds(ctx: Context): Set<Int> {
         val out = HashSet<Int>()
         try {
-            val arr = JSONArray(Store.settings(ctx).getString(KEY, "[]"))
-            for (i in 0 until arr.length()) try { out.add(arr.getInt(i)) } catch (_: Exception) { }
+            val raw = Store.settings(ctx).getString(KEY, "[]")
+            val arr = JSONArray(raw)
+            var droppedEntry = false
+            for (i in 0 until arr.length()) try { out.add(arr.getInt(i)) } catch (_: Exception) { droppedEntry = true }
+            if (droppedEntry) backupCorruptJson(Store.settings(ctx), KEY, raw)
         } catch (e: Exception) {
-            backupCorruptJson(Store.settings(ctx), KEY, Store.settings(ctx).getString(KEY, null))
+            backupCorruptJson(Store.settings(ctx), KEY, rawPrefValue(Store.settings(ctx), KEY))
             Log.e(TAG, "story read failed", e)
         }
         return out

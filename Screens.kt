@@ -287,11 +287,15 @@ class HomeScreen(private val a: MainActivity) {
 
     /** The chosen unlock destination (settings), or null when none was picked yet. */
     private fun unlockDest(): UnlockTarget? {
-        val raw = Store.settings(a).getString("unlock_dest", null) ?: return null
+        val raw = try { Store.settings(a).getString("unlock_dest", null) } catch (_: Exception) {
+            backupCorruptJson(Store.settings(a), "unlock_dest",
+                rawPrefValue(Store.settings(a), "unlock_dest")); null
+        } ?: return null
         return try {
             val o = JSONObject(raw)
             UnlockTarget(o.getDouble("la"), o.getDouble("lo"), o.getInt("r"), o.getString("n"))
         } catch (e: Exception) {
+            backupCorruptJson(Store.settings(a), "unlock_dest", raw)
             Log.e(TAG, "unlock dest read failed", e)
             null
         }
@@ -1228,9 +1232,8 @@ class HomeScreen(private val a: MainActivity) {
             .setView(box)
             .setPositiveButton(L.t("Stop", "বন্ধ করুন"), null)
             .setNegativeButton(L.t("Cancel", "বাতিল"), null)
-            .create()
-        d.show()
-        d.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener {
+            .show()
+        d.positiveButton()?.setOnClickListener {
             if (normalizeDigits(et.text.toString()).trim() == code) { // build 215: Bengali or English digits
                 // Batch 4 (item 39): only the session this dialog was
                 // opened for; a newer lock is never stopped by it.
@@ -1267,9 +1270,8 @@ class HomeScreen(private val a: MainActivity) {
             .setView(box)
             .setPositiveButton(L.t("Set", "ঠিক আছে"), null)
             .setNegativeButton(L.t("Cancel", "বাতিল"), null)
-            .create()
-        d.show()
-        d.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener {
+            .show()
+        d.positiveButton()?.setOnClickListener {
             val total = parseCustomMinutes(dEt.text.toString(), hEt.text.toString(), mEt.text.toString())
             if (total == null) {
                 mEt.error = L.t("1 minute to 15 days", "১ মিনিট থেকে ১৫ দিন")
@@ -1429,13 +1431,13 @@ class ScheduleScreen(private val a: MainActivity) {
             TimePickerDialog(a, android.R.style.Theme_DeviceDefault_Dialog, { _, h, m ->
                 sMin = h * 60 + m
                 render()
-            }, sMin / 60, sMin % 60, false).show()
+            }, sMin / 60, sMin % 60, false).also { a.showDialogSafe(it) }
         }
         endView.setOnClickListener {
             TimePickerDialog(a, android.R.style.Theme_DeviceDefault_Dialog, { _, h, m ->
                 eMin = h * 60 + m
                 render()
-            }, eMin / 60, eMin % 60, false).show()
+            }, eMin / 60, eMin % 60, false).also { a.showDialogSafe(it) }
         }
         val tr = LinearLayout(a)
         tr.addView(startView, lp(0, WRAP, r = a.dp(8), weight = 1f))
@@ -1449,9 +1451,8 @@ class ScheduleScreen(private val a: MainActivity) {
             .setView(box)
             .setPositiveButton(L.t("Save", "সংরক্ষণ"), null)
             .setNegativeButton(L.t("Cancel", "বাতিল"), null)
-            .create()
-        d.show()
-        d.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener {
+            .show()
+        d.positiveButton()?.setOnClickListener {
             val all = Store.schedules(a)
             if (days == 0) {
                 a.toast(L.t("Select at least one day", "কমপক্ষে একটি দিন বাছুন"))
@@ -2521,7 +2522,7 @@ class SettingsScreen(private val a: MainActivity) {
             if (!MorningReminder.isOn(a)) MorningReminder.setOn(a, true)
             a.toast(L.t("Morning reminder set for ", "সকালের রিমাইন্ডার ঠিক হয়েছে ") + fmtMin(h * 60 + m))
             a.go(3)
-        }, cur / 60, cur % 60, false).show()
+        }, cur / 60, cur % 60, false).also { a.showDialogSafe(it) }
     }
 
     /** Pick the lock sound, mix sounds together, or hear today's quote spoken. */
