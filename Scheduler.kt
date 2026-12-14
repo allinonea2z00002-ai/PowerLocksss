@@ -84,7 +84,33 @@ object Scheduler {
         return PendingIntent.getBroadcast(ctx, 77, i, PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT)
     }
 
+    /** Batch 3 (item 18): elapsed-clock retry while time is
+     * untrusted - an RTC alarm would fire on the fake clock. */
+    private fun armUntrustedRetry(ctx: Context) {
+        try {
+            val am = ctx.getSystemService(Context.ALARM_SERVICE) as AlarmManager
+            val pi = pending(ctx)
+            am.cancel(pi)
+            val at = SystemClock.elapsedRealtime() + 5 * 60_000L
+            if (Build.VERSION.SDK_INT < 31 || am.canScheduleExactAlarms()) {
+                am.setExactAndAllowWhileIdle(AlarmManager.ELAPSED_REALTIME_WAKEUP, at, pi)
+            } else {
+                am.setWindow(AlarmManager.ELAPSED_REALTIME_WAKEUP, at, 5 * 60_000L, pi)
+            }
+        } catch (e: Exception) {
+            Log.e(TAG, "untrusted retry arm failed", e)
+        }
+    }
+
     fun reschedule(ctx: Context) {
+        // Item 18: never judge/arm a schedule on untrusted time.
+        if (!Store.realTimeTrusted(ctx)) {
+            if (Store.schedules(ctx).any { it.enabled }) {
+                NtpTime.sync(ctx) { if (Store.realTimeTrusted(ctx)) onAlarm(ctx) }
+                armUntrustedRetry(ctx)
+            }
+            return
+        }
         try {
             val am = ctx.getSystemService(Context.ALARM_SERVICE) as AlarmManager
             val pi = pending(ctx)
@@ -112,6 +138,23 @@ object Scheduler {
 
     /** Called by alarm, boot, app open and schedule edits. Starts protection if we are inside a window. */
     fun onAlarm(ctx: Context) {
+        // Batch 3 (item 18): untrusted clock - defer judgement,
+        // sync, retry on elapsed clock. No fake start, no suppress
+        // poisoning, no skipped-window decision on fake time.
+        if (!Store.realTimeTrusted(ctx)) {
+            Store.finalizeIfExpired(ctx)
+            if (Store.schedules(ctx).any { it.enabled }) {
+                NtpTime.sync(ctx) { if (Store.realTimeTrusted(ctx)) onAlarm(ctx) }
+                armUntrustedRetry(ctx)
+            }
+            return
+        }
+        // A suppress written on wall-clock basis (NTP off / untrusted)
+        // must not suppress the real window once time is trusted.
+        if (Store.safeBool(Store.settings(ctx), "ntp_on", true) &&
+            Store.safeStringOr(Store.lock(ctx), "suppress_basis", "") == "wall") {
+            Store.lock(ctx).edit().remove("suppress").remove("suppress_basis").apply()
+        }
         try {
             Store.finalizeIfExpired(ctx)
             val now = Store.realNow(ctx) // build 202: real time, not the movable wall clock

@@ -100,34 +100,64 @@ object Extra {
 
     /** Build number, bumped on every push — shown in Settings so the user can
      * confirm which build is installed. A String because L.num takes a String. */
-    const val BUILD_ID = "231"
+    const val BUILD_ID = "232"
 
     // ---------- extend time (never reduce) ----------
 
-    /** 0 = extended, 1 = no running session, 2 = would pass the 15 day limit. */
+    /** 0 = extended, 1 = no running session, 2 = would pass the
+     * 15 day limit, 3 = save failed (nothing changed). Batch 3
+     * (items 15+20): synchronized on Store, identity re-checked,
+     * checkpoint recomputed from the new anchor with fresh stamp,
+     * commit verified with rollback. */
     fun extend(ctx: Context, addMs: Long): Int {
         if (addMs <= 0L) return 1
-        if (!Store.isActive(ctx)) return 1
-        val p = Store.lock(ctx)
-        val start = p.getLong("start", 0)
-        val end = p.getLong("end", 0)
-        val newEnd = end + addMs
-        if (newEnd - start > MAX_MIN * 60_000L) return 2
-        // Build 147: the expiry checks run on the elapsed anchor, so the
-        // anchor must move too — otherwise the session still ends at the
-        // original time. endElapsed is 0 for legacy sessions (no anchor);
-        // shifting 0 would invent a bogus one, so only shift an existing
-        // anchor. The service re-reads endElapsed via its lock-prefs
-        // listener (readState), so its cached copy picks this up.
-        val endElapsed = p.getLong("endElapsed", 0)
-        val e = p.edit().putLong("end", newEnd).putLong("total", newEnd - start)
-        if (endElapsed > 0) e.putLong("endElapsed", endElapsed + addMs)
-        // Build 193 (audit A8): the checkpoint must grow too, or a
-        // reboot would resume from the pre-extend remaining time.
-        val ckpt = p.getLong("ckpt_remaining", -1)
-        if (ckpt >= 0) e.putLong("ckpt_remaining", ckpt + addMs)
-        e.commit() // build 202: power-loss safe
-        Scheduler.armSessionEnd(ctx) // lock-end alarm follows the new end
+        synchronized(Store) {
+            if (!Store.isActive(ctx)) return 1
+            val p = Store.lock(ctx)
+            val start = Store.safeLong(p, "start", 0)
+            val end = Store.safeLong(p, "end", 0)
+            val startElapsed = Store.safeLong(p, "startElapsed", 0)
+            val endElapsed = Store.safeLong(p, "endElapsed", 0)
+            val total = Store.safeLong(p, "total", 0)
+            val prevCkpt = Store.safeLong(p, "ckpt_remaining", -1)
+            val prevCkptElapsed = Store.safeLong(p, "ckpt_elapsed", 0)
+            val prevCkptBoot = Store.safeInt(p, "ckpt_boot", -2)
+            // Corrupt wall start/end: rebuild from anchor remaining
+            // so extend never shrinks the lock via a bogus total.
+            val wallSane = start > 0 && end > start &&
+                (end - start) in 10_000L..(MAX_MIN * 60_000L)
+            val elapsedNow0 = android.os.SystemClock.elapsedRealtime()
+            val remBefore = if (endElapsed > elapsedNow0) endElapsed - elapsedNow0
+                else if (prevCkpt >= 0) prevCkpt else 0L
+            val effStart = if (wallSane) start
+                else Store.realNow(ctx) + remBefore - maxOf(total, remBefore)
+            val effEnd = if (wallSane) end else Store.realNow(ctx) + remBefore
+            val newEnd = effEnd + addMs
+            if (newEnd - effStart > MAX_MIN * 60_000L) return 2
+            val elapsedNow = android.os.SystemClock.elapsedRealtime()
+            val newEndElapsed = if (endElapsed > 0) endElapsed + addMs else 0L
+            val remaining = if (newEndElapsed > 0)
+                (newEndElapsed - elapsedNow).coerceAtLeast(0)
+                else (newEnd - Store.realNow(ctx)).coerceAtLeast(0)
+            val ok = Store.commitRetry(p) { e ->
+                e.putLong("start", effStart).putLong("end", newEnd).putLong("total", newEnd - effStart)
+                if (endElapsed > 0) e.putLong("endElapsed", newEndElapsed)
+                e.putLong("ckpt_remaining", remaining)
+                    .putLong("ckpt_elapsed", elapsedNow)
+                    .putInt("ckpt_boot", Store.currentBootCount(ctx))
+            }
+            if (!ok) {
+                val rb = p.edit().putLong("start", start).putLong("end", end)
+                    .putLong("total", total).putLong("endElapsed", endElapsed)
+                    .putLong("ckpt_elapsed", prevCkptElapsed)
+                    .putInt("ckpt_boot", prevCkptBoot)
+                if (prevCkpt >= 0) rb.putLong("ckpt_remaining", prevCkpt)
+                else rb.remove("ckpt_remaining")
+                rb.apply()
+                return 3
+            }
+        }
+        Scheduler.armSessionEnd(ctx)
         Store.kickService(ctx)
         return 0
     }
@@ -1554,6 +1584,9 @@ object PlaceWatcher {
         // locked at the place, open away — given outside it waits
         // armed, engages on arrival, opens on leaving and ends.
         // The hysteresis band (radius..radius*1.3) changes nothing.
+        if (res[0].isNaN()) { arrivalHits = 0; return }
+        val modeNow = Store.unlockMode(ctx)
+        if (modeNow != UNLOCK_LOC && modeNow != UNLOCK_EITHER) { arrivalHits = 0; return }
         val inside = res[0] <= target.radius
         val outside = res[0] > target.radius * 1.3f
         if (!inside && !outside) { arrivalHits = 0; return }
@@ -1926,6 +1959,7 @@ private fun MainActivity.confirmExtend(min: Int, done: () -> Unit) {
             when (Extra.extend(this, min * 60_000L)) {
                 0 -> toast(L.t("Time added", "সময় বাড়ানো হয়েছে"))
                 2 -> toast(L.t("Maximum 15 days", "সর্বোচ্চ ১৫ দিন"))
+                3 -> toast(L.t("Could not save - try again", "সংরক্ষণ হয়নি - আবার চেষ্টা করুন"))
                 else -> toast(L.t("No running session", "কোনো সেশন চলছে না"))
             }
             done()
@@ -5530,7 +5564,7 @@ fun MainActivity.routineCard(): View {
     toggleRow.addView(tcol, lp(0, WRAP, weight = 1f))
     toggleRow.addView(toggle(on) { checked ->
         if (!Routine.setOn(this, checked)) {
-            toast(L.t("Cannot turn the routine off while a lock is running", "লক চলাকালীন রুটিন বন্ধ করা যাবে না"))
+            toast(L.t("Cannot turn off now - lock running or tasks sealed after 8pm", "এখন বন্ধ করা যাবে না - লক চলছে বা রাত ৮টার পর কাজ সিল করা"))
         }
         go(0)
     })
@@ -5543,6 +5577,10 @@ fun MainActivity.routineCard(): View {
         return c
     }
     Routine.snapshotToday(this)
+    if (Routine.sealedIds(this).isNotEmpty()) {
+        c.addView(tv(L.t("After 8pm undone tasks are sealed: tick them done, but they cannot be deleted/edited and routine cannot be turned off until judged.",
+            "রাত ৮টার পর বাকি কাজ সিল করা: টিক দেওয়া যাবে, কিন্তু মোছা/বদল/রুটিন বন্ধ করা যাবে না বিচার না হওয়া পর্যন্ত।"), 12f, C.muted), lp(MATCH, WRAP, t = dp(6)))
+    }
     val tasks = Routine.list(this)
     val done = Routine.doneToday(this)
     val doneCount = tasks.count { it.id in done }
@@ -5591,7 +5629,7 @@ fun MainActivity.routineCard(): View {
         del.pressFeedback()
         del.setOnClickListener {
             if (!Routine.delete(this, t.id)) {
-                toast(L.t("Cannot delete tasks while a lock is running", "লক চলাকালীন কাজ মোছা যাবে না"))
+                toast(L.t("Cannot delete now - lock running or task sealed after 8pm", "এখন মোছা যাবে না - লক চলছে বা রাত ৮টার পর কাজ সিল করা"))
             }
             go(0)
         }
@@ -5651,8 +5689,8 @@ private fun MainActivity.editTaskDialog(t: RoutineTask) {
         if (Routine.update(this, t.id, et.text.toString())) {
             dialog.dismiss()
             go(0)
-        } else if (Routine.frozen(this)) {
-            toast(L.t("Cannot edit tasks while a lock is running", "লক চলাকালীন কাজ বদলানো যাবে না"))
+        } else if (Routine.editFrozen(this, t.id)) {
+            toast(L.t("Cannot edit now - lock running or task sealed after 8pm", "এখন বদলানো যাবে না - লক চলছে বা রাত ৮টার পর কাজ সিল করা"))
         } else {
             toast(L.t("Write something first", "আগে কিছু লিখুন"))
         }

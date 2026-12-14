@@ -2905,9 +2905,20 @@ class SettingsScreen(private val a: MainActivity) {
                 prefs.getBoolean("ntp_on", true),
                 locked
             ) { v ->
-                prefs.edit().putBoolean("ntp_on", v).apply()
-                ntpWarn.visibility = if (v) View.GONE else View.VISIBLE
-                updateNtpStatus()
+                // Batch 3: turning network time OFF while routine
+                // tasks are sealed or a schedule is enabled would
+                // let a moved clock evade them - refuse (turning
+                // ON always allowed).
+                if (!v && (Routine.isOn(a) ||
+                        Store.schedules(a).any { it.enabled })) {
+                    a.toast(L.t("Cannot turn off while routine is sealed or a schedule is on",
+                        "রুটিন সিল থাকলে বা শিডিউল চালু থাকলে বন্ধ করা যাবে না"))
+                    a.go(2)
+                } else {
+                    prefs.edit().putBoolean("ntp_on", v).apply()
+                    ntpWarn.visibility = if (v) View.GONE else View.VISIBLE
+                    updateNtpStatus()
+                }
             },
             lp(MATCH, WRAP, t = a.dp(2))
         )

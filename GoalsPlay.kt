@@ -77,9 +77,51 @@ object Routine {
      * (strengthening) stays allowed. */
     fun frozen(ctx: Context): Boolean = Store.isActive(ctx) || Store.isLocProtecting(ctx)
 
+    /** Batch 3 (item 19): sealed task ids. Before 20:00 a task may
+     * be deleted/edited and never punishes. From 20:00, today's
+     * undone snapshot tasks are sealed until judged next morning
+     * (or noon); yesterday's undone unsettled tasks stay sealed
+     * through the fire window, and while time is untrusted. */
+    fun sealedIds(ctx: Context): Set<Long> {
+        if (!isOn(ctx)) return emptySet()
+        val out = HashSet<Long>()
+        val settledMap = settled(ctx)
+        if (!Store.realTimeTrusted(ctx)) {
+            // No snapshot yet (phone off all day, reboot offline):
+            // current tasks are sealed until time is trusted.
+            out.addAll(list(ctx).map { it.id })
+            for ((day, ids) in readIdMap(ctx, KEY_SNAP)) {
+                if (settledMap.containsKey(day)) continue
+                val done = doneIds(ctx, day)
+                out.addAll(ids.filter { it !in done })
+            }
+            return out
+        }
+        val now = Store.realNow(ctx)
+        val today = Store.realDayKey(ctx, 0)
+        if (now >= Store.dayStart(now, 0) + 20 * 60 * 60_000L &&
+            !settledMap.containsKey(today)) {
+            val done = doneIds(ctx, today)
+            out.addAll((snapshotFor(ctx, today) ?: emptyList()).filter { it !in done })
+        }
+        val yday = Store.realDayKey(ctx, 1)
+        val morning = now - Store.dayStart(now, 0) <= FIRE_WINDOW_MS
+        if (morning && !settledMap.containsKey(yday)) {
+            val done = doneIds(ctx, yday)
+            out.addAll((snapshotFor(ctx, yday) ?: emptyList()).filter { it !in done })
+        }
+        return out
+    }
+
+    fun editFrozen(ctx: Context, id: Long? = null): Boolean =
+        frozen(ctx) || (id != null && id in sealedIds(ctx))
+
     fun setOn(ctx: Context, on: Boolean): Boolean {
-        if (!on && frozen(ctx)) return false
-        Store.settings(ctx).edit().putBoolean(KEY_ON, on).apply()
+        if (!on && (frozen(ctx) || sealedIds(ctx).isNotEmpty())) return false
+        if (!Store.commitRetry(Store.settings(ctx)) { it.putBoolean(KEY_ON, on) }) {
+            Store.settings(ctx).edit().putBoolean(KEY_ON, !on).apply()
+            return false
+        }
         // Turning off settles yesterday only: today stays open, so
         // off->on the same day does not forgive today's tasks.
         // But a yesterday that was fully done keeps its "full" credit:
@@ -88,8 +130,7 @@ object Routine {
         if (!on && Store.realTimeTrusted(ctx)) {
             val yday = Store.realDayKey(ctx, 1)
             if (!settled(ctx).containsKey(yday)) {
-                val existingIds = list(ctx).map { it.id }.toSet() // build 221
-                val snap = snapshotFor(ctx, yday)?.filter { it in existingIds }
+                val snap = snapshotFor(ctx, yday)
                 val full = !snap.isNullOrEmpty() && snap.all { it in doneIds(ctx, yday) }
                 markSettled(ctx, yday, if (full) "full" else "off")
             }
@@ -158,7 +199,7 @@ object Routine {
 
     /** Returns false when blank, gone, or frozen (edit during a lock). */
     fun update(ctx: Context, id: Long, text: String): Boolean {
-        if (frozen(ctx)) return false
+        if (editFrozen(ctx, id)) return false
         val t = text.trim()
         if (t.isEmpty()) return false
         val cur = list(ctx)
@@ -169,7 +210,7 @@ object Routine {
 
     /** False when frozen (delete during a lock). */
     fun delete(ctx: Context, id: Long): Boolean {
-        if (frozen(ctx)) return false
+        if (editFrozen(ctx, id)) return false
         saveTasks(ctx, list(ctx).filter { it.id != id })
         return true
     }
@@ -295,7 +336,13 @@ object Routine {
         // consequence - accepted, because a task the user removed
         // must never punish them.
         val existing = tasks.map { it.id }.toSet()
-        val ids = (((map[day] ?: emptyList()).filter { it in existing }) + eligible).distinct()
+        // Batch 3 (item 19): before 20:00 a deleted task leaves the
+        // snapshot (never punishes); at/after 20:00 the raw union is
+        // sealed, so no path can erase an undone task before judging.
+        val sealed = now >= cutoff
+        val prior = if (sealed) (map[day] ?: emptyList())
+            else (map[day] ?: emptyList()).filter { it in existing }
+        val ids = (prior + eligible).distinct()
         if (map[day] == ids) return
         map[day] = ids.toMutableList()
         saveIdMap(ctx, KEY_SNAP, map)
@@ -330,16 +377,37 @@ object Routine {
         return out
     }
 
-    private fun markSettled(ctx: Context, day: String, how: String) {
-        try {
+    private fun markSettled(ctx: Context, day: String, how: String): Boolean {
+        return try {
             val map = settled(ctx).toMutableMap()
             map[day] = how
             val keep = keep90(ctx)
             val obj = JSONObject()
             for ((k, v) in map) if (keep == null || k in keep) obj.put(k, v)
-            Store.settings(ctx).edit().putString(KEY_SETTLED, obj.toString()).apply()
+            val raw = obj.toString()
+            val oldRaw = Store.safeStringOr(Store.settings(ctx), KEY_SETTLED, "{}")
+            val ok = Store.commitRetry(Store.settings(ctx)) { it.putString(KEY_SETTLED, raw) }
+            if (!ok) Store.settings(ctx).edit().putString(KEY_SETTLED, oldRaw).apply()
+            ok
         } catch (e: Exception) {
             Log.e(TAG, "routine settled save failed", e)
+            false
+        }
+    }
+
+    private fun unmarkSettled(ctx: Context, day: String) {
+        try {
+            val map = settled(ctx).toMutableMap()
+            map.remove(day)
+            val obj = JSONObject()
+            for ((k, v) in map) obj.put(k, v)
+            val raw = obj.toString()
+            val oldRaw = Store.safeStringOr(Store.settings(ctx), KEY_SETTLED, "{}")
+            if (!Store.commitRetry(Store.settings(ctx)) { it.putString(KEY_SETTLED, raw) }) {
+                Store.settings(ctx).edit().putString(KEY_SETTLED, oldRaw).apply()
+            }
+        } catch (e: Exception) {
+            Log.e(TAG, "routine settled rollback failed", e)
         }
     }
 
@@ -374,7 +442,6 @@ object Routine {
             }
             val timeWasUnknown = Store.settings(ctx).getBoolean(KEY_TIME_UNKNOWN, false)
             val tasks = list(ctx)
-            val existingIds = tasks.map { it.id }.toSet() // build 221: deleted tasks never count
             snapshotToday(ctx, tasks)
             val now = Store.realNow(ctx)
             val morning = now - Store.dayStart(now, 0) <= FIRE_WINDOW_MS
@@ -385,7 +452,7 @@ object Routine {
             for (day in snapMap.keys.sorted()) {
                 if (day >= Store.realDayKey(ctx, 0) || settledMap.containsKey(day)) continue
                 if (day == Store.realDayKey(ctx, 1)) continue // handled below (may fire)
-                val snapOld = snapMap[day]?.filter { it in existingIds }
+                val snapOld = snapMap[day]
                 if (snapOld.isNullOrEmpty()) markSettled(ctx, day, "off")
                 else {
                     val doneOld = doneIds(ctx, day)
@@ -394,14 +461,17 @@ object Routine {
                     // still fires once (within a week), instead of
                     // being settled away by the clock jump.
                     if (missedOld && timeWasUnknown && morning &&
-                        day >= Store.realDayKey(ctx, 7) && !Store.isActive(ctx)
+                        day >= Store.realDayKey(ctx, 7) && !Store.isActive(ctx) &&
+                        !Store.isLocProtecting(ctx) && !Store.activeFlag(Store.lock(ctx))
                     ) {
-                        markSettled(ctx, day, "fired")
-                        Store.settings(ctx).edit().putBoolean(KEY_TIME_UNKNOWN, false).apply()
+                        if (!markSettled(ctx, day, "fired")) return
                         val missedCount = snapOld.count { it !in doneOld }
-                        if (Store.startSession(ctx, CONSEQUENCE_MIN * 60_000L, "routine")) {
-                            Store.lock(ctx).edit().putBoolean("s_strict", true).commit()
+                        if (Store.startSession(ctx, CONSEQUENCE_MIN * 60_000L, "routine",
+                                null, UNLOCK_TIME, strictOverride = true)) {
+                            Store.settings(ctx).edit().putBoolean(KEY_TIME_UNKNOWN, false).apply()
                             notifyConsequence(ctx, missedCount)
+                        } else {
+                            unmarkSettled(ctx, day) // retry a later pass
                         }
                         return
                     }
@@ -412,7 +482,7 @@ object Routine {
             if (settled(ctx).containsKey(yday)) return
             // No snapshot for yesterday means we cannot prove tasks existed
             // then (routine was off, or no tasks yet): never fire on a guess.
-            val snap = snapshotFor(ctx, yday)?.filter { it in existingIds }
+            val snap = snapshotFor(ctx, yday)
             if (snap.isNullOrEmpty()) {
                 // still settle after the window so accounting is not lost
                 if (!morning) markSettled(ctx, yday, "off")
@@ -430,20 +500,21 @@ object Routine {
                 return
             }
             // A lock is already running: wait for a later pass (still morning).
-            if (Store.isActive(ctx)) return
-            Store.settings(ctx).edit().putBoolean(KEY_TIME_UNKNOWN, false).apply()
-            // Fire, exactly once: record the decision BEFORE starting the lock.
-            markSettled(ctx, yday, "fired")
+            if (Store.isActive(ctx) || Store.isLocProtecting(ctx) ||
+                Store.activeFlag(Store.lock(ctx))) return
+            // Fire, exactly once: durable decision BEFORE the lock;
+            // if the start fails, roll back so a later pass retries
+            // instead of forgiving the day (batch 3, items 19+20).
+            if (!markSettled(ctx, yday, "fired")) return
             val missed = snap.count { it !in done }
-            val ok = Store.startSession(ctx, CONSEQUENCE_MIN * 60_000L, "routine")
+            val ok = Store.startSession(ctx, CONSEQUENCE_MIN * 60_000L, "routine",
+                null, UNLOCK_TIME, strictOverride = true)
             if (ok) {
-                // A consequence lock is always strict: it cannot be stopped
-                // early, whatever the user's normal strict setting is.
-                Store.lock(ctx).edit().putBoolean("s_strict", true).commit()
+                Store.settings(ctx).edit().putBoolean(KEY_TIME_UNKNOWN, false).apply()
                 notifyConsequence(ctx, missed)
+            } else {
+                unmarkSettled(ctx, yday)
             }
-            // If startSession failed (a session began in between), the
-            // settled mark stands: one attempt per day, never a retry loop.
         } catch (e: Exception) {
             Log.e(TAG, "routine day-end check failed", e)
         }

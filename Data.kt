@@ -369,7 +369,10 @@ object Dnd {
             if (!nm.isNotificationPolicyAccessGranted) return // keep user choice + stored prev
             val p = Store.lock(ctx)
             if (!p.contains("dnd_prev")) {
-                p.edit().putInt("dnd_prev", nm.currentInterruptionFilter).commit() // build 202: survive sudden power loss
+                val prev = nm.currentInterruptionFilter
+                if (!Store.commitRetry(p) { it.putInt("dnd_prev", prev) }) {
+                    p.edit().remove("dnd_prev").apply(); return
+                }
             }
             nm.setInterruptionFilter(NotificationManager.INTERRUPTION_FILTER_ALARMS)
         } catch (e: Exception) {
@@ -389,7 +392,7 @@ object Dnd {
             val nm = ctx.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
             if (nm.isNotificationPolicyAccessGranted) {
                 nm.setInterruptionFilter(prev)
-                p.edit().remove("dnd_prev").commit()
+                Store.commitRetry(p) { it.remove("dnd_prev") }
             } else {
                 // keep dnd_prev: restored when permission returns
             }
@@ -623,6 +626,7 @@ object NtpTime {
                         .putInt("ntp_jump_debt_boot", nowBoot)
                         .apply()
                     Store.repairSessionAfterSync(ctx, realNow)
+                    try { Scheduler.onAlarm(ctx) } catch (e: Exception) { Log.e(TAG, "schedule after sync failed", e) }
                     }
                 }
             } catch (_: Exception) {
@@ -803,6 +807,71 @@ object Store {
     fun safeStringOr(p: SharedPreferences, key: String, def: String): String =
         safeString(p, key, def) ?: def
 
+    /** Batch 3 (item 20): commit with bounded retry. A false commit
+     * means the disk write failed while memory already changed -
+     * claiming success then loses the lock/state on power loss.
+     * The editor is rebuilt each attempt (a spent editor is cleared). */
+    fun commitRetry(p: SharedPreferences, build: (SharedPreferences.Editor) -> Unit): Boolean {
+        repeat(3) {
+            val e = p.edit()
+            build(e)
+            if (e.commit()) return true
+        }
+        Log.e(TAG, "prefs commit failed after retries")
+        return false
+    }
+
+    /** Like commitRetry but [build] runs ONCE on a recording editor
+     * and the captured writes are replayed each attempt - for builds
+     * that read-modify-write (focus totals) and must not double-count
+     * on a retry after a failed disk write updated memory. */
+    fun commitRetryOnce(p: SharedPreferences, build: (SharedPreferences.Editor) -> Unit): Boolean {
+        val writes = LinkedHashMap<String, Any?>()
+        val removed = Any()
+        lateinit var proxy: SharedPreferences.Editor
+        proxy = java.lang.reflect.Proxy.newProxyInstance(
+            SharedPreferences.Editor::class.java.classLoader,
+            arrayOf(SharedPreferences.Editor::class.java)
+        ) { _, method, args ->
+            when {
+                method.name.startsWith("put") && args != null && args.size >= 2 -> {
+                    writes[args[0] as String] = args[1]; proxy
+                }
+                method.name == "remove" && args != null && args.isNotEmpty() -> {
+                    writes[args[0] as String] = removed; proxy
+                }
+                method.name == "clear" -> { writes.clear(); proxy }
+                method.name == "commit" -> true
+                else -> null
+            }
+        } as SharedPreferences.Editor
+        build(proxy)
+        return commitRetry(p) { e ->
+            for ((k, v) in writes) {
+                when {
+                    v === removed -> e.remove(k)
+                    v is String -> e.putString(k, v)
+                    v is Boolean -> e.putBoolean(k, v)
+                    v is Int -> e.putInt(k, v)
+                    v is Long -> e.putLong(k, v)
+                    v is Float -> e.putFloat(k, v)
+                    v is Set<*> -> @Suppress("UNCHECKED_CAST") e.putStringSet(k, v as Set<String>)
+                    v == null -> e.putString(k, null)
+                }
+            }
+        }
+    }
+
+    /** Delayed whole-map heal after a failed claim commit. */
+    fun healLockPrefs(ctx: Context, attempt: Int = 0) {
+        if (attempt >= 5) return
+        Handler(Looper.getMainLooper()).postDelayed({
+            try {
+                if (!lock(ctx).edit().commit()) healLockPrefs(ctx, attempt + 1)
+            } catch (_: Exception) { healLockPrefs(ctx, attempt + 1) }
+        }, 60_000L)
+    }
+
     /**
      * Build 218 (audit A5 remainder): the session "active" flag,
      * fail-closed. A corrupt (wrong-type) value used to read as
@@ -822,11 +891,11 @@ object Store {
         // by clearUnlock on every finish, so its presence is the
         // running-session marker; a still-future end covers legacy
         // sessions from before checkpoints existed.
-        val evidence = safeLong(p, "ckpt_remaining", -1) >= 0 ||
+        val evidence = safeLong(p, "ckpt_remaining", -1) in 0..(15L * 24 * 3600_000L) ||
             (safeLong(p, "total", 0) > 0 &&
                 safeLong(p, "end", 0) > System.currentTimeMillis())
         try {
-            if (evidence) p.edit().putBoolean("active", true).commit()
+            if (evidence) commitRetry(p) { it.putBoolean("active", true) }
             else p.edit().remove("active").apply()
         } catch (_: Exception) { }
         evidence
@@ -1027,12 +1096,22 @@ object Store {
             val since = elapsedNow - safeLong(p, "ckpt_elapsed", 0)
             if (since in 0 until 60_000L) return
         }
-        val remaining = (endElapsed - elapsedNow).coerceAtLeast(0)
-        p.edit()
-            .putLong("ckpt_remaining", remaining)
-            .putLong("ckpt_elapsed", elapsedNow)
-            .putInt("ckpt_boot", boot)
-            .commit()
+        val total = validSessionTotal(ctx, p)
+        var remaining = (endElapsed - elapsedNow).coerceAtLeast(0)
+        if (total > 0) remaining = minOf(remaining, total)
+        val prevRem = safeLong(p, "ckpt_remaining", -1)
+        val prevElapsed = safeLong(p, "ckpt_elapsed", 0)
+        val prevBoot = safeInt(p, "ckpt_boot", -2)
+        val ok = commitRetry(p) { e ->
+            e.putLong("ckpt_remaining", remaining)
+                .putLong("ckpt_elapsed", elapsedNow)
+                .putInt("ckpt_boot", boot)
+        }
+        if (!ok) {
+            val e = p.edit()
+            if (prevRem >= 0) e.putLong("ckpt_remaining", prevRem) else e.remove("ckpt_remaining")
+            e.putLong("ckpt_elapsed", prevElapsed).putInt("ckpt_boot", prevBoot).apply()
+        }
     }
 
     /** Longest a session can ever be (startSession/extend cap): 15 days. */
@@ -1053,8 +1132,13 @@ object Store {
      */
     private fun validSessionTotal(ctx: Context, p: SharedPreferences): Long {
         val total = safeLong(p, "total", 0)
-        if (total in 10_000L..MAX_SESSION_MS) return total
         val derived = safeLong(p, "end", 0) - safeLong(p, "start", 0)
+        // Batch 3 edge: total corrupt-small while start/end agree on
+        // a longer sane duration - derived wins, else the small
+        // total cuts a legit lock short via the caps.
+        if (derived in 10_000L..MAX_SESSION_MS &&
+            (total !in 10_000L..MAX_SESSION_MS || derived > total + 120_000L)) return derived
+        if (total in 10_000L..MAX_SESSION_MS) return total
         if (derived in 10_000L..MAX_SESSION_MS) return derived
         // Same boot, the elapsed anchors are exact evidence too.
         if (!rebootedSinceStart(ctx)) {
@@ -1096,11 +1180,10 @@ object Store {
         val boot = currentBootCount(ctx)
         val anchorsSane = startElapsed in 1..elapsedNow &&
             endElapsed > startElapsed &&
-            (endElapsed - startElapsed) in 10_000L..MAX_SESSION_MS
-        // Fast path: sane anchors with time left need no repair and
-        // no further prefs/boot-count reads (sessionTimeLeft runs
-        // on the accessibility thread).
-        if (anchorsSane && endElapsed > elapsedNow) return
+            (endElapsed - startElapsed) in 1..MAX_SESSION_MS
+        // Batch 3 (item 15): sane-looking anchors cross-checked
+        // against total/checkpoint below; short anchors near expiry
+        // are sane so the last seconds do not commit-churn.
         val ckpt = validCheckpoint(p)
         val ckptElapsed = safeLong(p, "ckpt_elapsed", 0)
         // Exact remaining implied by a same-boot checkpoint stamp.
@@ -1123,7 +1206,7 @@ object Store {
         fun reanchor(remainingRaw: Long) {
             val remaining = remainingRaw.coerceIn(0, MAX_SESSION_MS)
             val effTotal = when {
-                total > 0 -> maxOf(total, remaining)
+                total > 0 -> total
                 remaining > 0 -> remaining
                 else -> CORRUPT_SESSION_FALLBACK_MS
             }.coerceAtMost(MAX_SESSION_MS)
@@ -1136,39 +1219,53 @@ object Store {
                 val bootWall = System.currentTimeMillis() - elapsedNow
                 if (startWall < bootWall) startWall = bootWall
             }
-            val e = p.edit()
-                .putLong("startElapsed", elapsedNow)
-                .putLong("endElapsed", elapsedNow + remaining)
-                .putInt("boot_count", boot)
-                .putLong("ckpt_remaining", remaining)
-                .putLong("ckpt_elapsed", elapsedNow)
-                .putInt("ckpt_boot", boot)
-                .putLong("total", effTotal)
-                .putLong("start", startWall)
-                .putLong("end", wallBase + remaining)
-            if (safeBool(p, "u_locked", true) &&
-                safeLong(p, "u_locked_since", 0) > 0) {
-                e.putLong("u_locked_since", System.currentTimeMillis())
+            val fStartElapsed = maxOf(1L, elapsedNow - (effTotal - remaining))
+            val fLockedSince = safeBool(p, "u_locked", true) &&
+                safeLong(p, "u_locked_since", 0) > 0
+            commitRetry(p) { ed ->
+                ed.putLong("startElapsed", fStartElapsed)
+                    .putLong("endElapsed", elapsedNow + remaining)
+                    .putInt("boot_count", boot)
+                    .putLong("ckpt_remaining", remaining)
+                    .putLong("ckpt_elapsed", elapsedNow)
+                    .putInt("ckpt_boot", boot)
+                    .putLong("total", effTotal)
+                    .putLong("start", startWall)
+                    .putLong("end", wallBase + remaining)
+                if (fLockedSince) ed.putLong("u_locked_since", System.currentTimeMillis())
             }
-            e.commit()
             Log.e(TAG, "corrupt session anchors repaired: remaining=$remaining")
         }
 
         if (anchorsSane) {
-            if (endElapsed - elapsedNow > 0) return
+            val remNow = endElapsed - elapsedNow
+            if (remNow > 0) {
+                var cap = MAX_SESSION_MS
+                if (total > 0) cap = minOf(cap, total)
+                val exp = ckptExpected
+                if (exp != null) cap = minOf(cap, exp + 120_000L)
+                if (remNow <= cap) return
+                // Anchor + wall agreeing corroborate each other: a
+                // corrupt-small checkpoint/total must not cut it.
+                if (wallSane && wallRemaining > 0 &&
+                    kotlin.math.abs(wallRemaining - remNow) <= 120_000L) return
+                reanchor(if (exp != null && cap == exp + 120_000L) maxOf(0L, exp) else maxOf(0L, cap))
+                return
+            }
             // Anchors say expired: only a checkpoint / wall end that
             // clearly disagrees proves corruption (a legit expiry
             // has both at ~0 too) — then fail closed on that proof.
             val expected = ckptExpected
             when {
                 expected != null && expected > 60_000L -> reanchor(expected)
-                expected == null && wallRemaining > 60_000L ->
+                wallRemaining > 60_000L &&
+                    (expected == null || realTimeTrusted(ctx)) ->
                     reanchor(minOf(wallRemaining, wallCap))
                 else -> Unit
             }
             return
         }
-        val remaining = when {
+        val remainingRaw = when {
             ckptExpected != null -> maxOf(0L, ckptExpected)
             ckpt >= 0 -> ckpt
             wallRemaining in 1..MAX_SESSION_MS ->
@@ -1181,7 +1278,7 @@ object Store {
             total > 0 -> total
             else -> CORRUPT_SESSION_FALLBACK_MS
         }
-        reanchor(remaining)
+        reanchor(if (total > 0) minOf(remainingRaw, total) else remainingRaw)
     }
 
     /**
@@ -1224,12 +1321,29 @@ object Store {
         val end = safeLong(p, "end", 0)
         val ntpOn = safeBool(settings(ctx), "ntp_on", true)
         val trusted = ntpOffset(ctx) != null && !safeBool(p, "start_untrusted", false)
+        // Batch 3 (item 15): a corrupt wall window (end=0, end<=start,
+        // absurd duration) must not open the lock - checkpoint/total
+        // fallback instead of trusting end.
+        val wallStart0 = safeLong(p, "start", 0)
+        val wallSane = wallStart0 > 0 && end > wallStart0 &&
+            (end - wallStart0) in 10_000L..MAX_SESSION_MS
         var rewriteWall = false
         var remaining: Long = when {
+            !wallSane -> {
+                rewriteWall = true
+                if (ckpt >= 0) ckpt else if (total > 0) total else CORRUPT_SESSION_FALLBACK_MS
+            }
             trusted -> end - realNow(ctx)
             !ntpOn -> {
                 val wallRemaining = end - System.currentTimeMillis()
-                if (ckpt >= 0 && wallRemaining > ckpt) {
+                if (ckpt >= 0 && wallRemaining < ckpt - 120_000L) {
+                    // Clock moved forward (or phone off past end):
+                    // fail closed on the checkpoint, like NTP-on.
+                    // Trade-off: a legit expiry while off re-serves
+                    // the last checkpoint instead of opening.
+                    rewriteWall = true
+                    ckpt
+                } else if (ckpt >= 0 && wallRemaining > ckpt) {
                     // Clock moved back: trust the checkpoint, not the
                     // stretched wall end (build 224, batch 2).
                     rewriteWall = true
@@ -1245,7 +1359,7 @@ object Store {
         }
         // Remaining can never exceed what the checkpoint / total say
         // was left, whichever clock produced the estimate above.
-        if (ckpt >= 0) remaining = minOf(remaining, ckpt)
+        if (ckpt >= 0 && !(trusted && wallSane)) remaining = minOf(remaining, ckpt)
         if (total > 0) remaining = minOf(remaining, total)
         if (total <= 0 && ckpt < 0 && remaining > CORRUPT_SESSION_FALLBACK_MS) {
             remaining = CORRUPT_SESSION_FALLBACK_MS
@@ -1279,7 +1393,15 @@ object Store {
                 e.putLong("u_locked_since", System.currentTimeMillis())
             }
         }
-        e.commit()
+        // Item 20: bounded retry; in-memory anchors already sane,
+        // a disk failure re-derives bounded on next boot.
+        val snap = HashMap<String, Any?>()
+        // Rebuild by replaying through a fresh editor is not possible
+        // from a spent editor, so commit the built one with retries
+        // on an empty editor (whole-map rewrite heals it).
+        if (!e.commit()) {
+            if (!p.edit().commit()) p.edit().commit()
+        }
         return true
     }
 
@@ -1326,7 +1448,17 @@ object Store {
         if (!rebootedSinceStart(ctx) && endElapsed > 0) {
             // Cap at total: if a reboot went undetected (no boot
             // count), a stale endElapsed must not extend past it.
-            val remaining = (endElapsed - elapsedNow).coerceAtMost(total)
+            var remaining = (endElapsed - elapsedNow).coerceAtMost(total)
+            // Batch 3 (item 15): corrupt endElapsed in the past must
+            // not open the lock when a same-boot checkpoint says
+            // time remains.
+            val ckE = safeLong(p, "ckpt_elapsed", 0)
+            if (remaining <= 60_000L && ckpt0 >= 0 &&
+                safeInt(p, "ckpt_boot", -2) == currentBootCount(ctx) &&
+                ckE in 1..elapsedNow) {
+                val exp = ckpt0 - (elapsedNow - ckE)
+                if (exp > 60_000L) remaining = minOf(exp, total)
+            }
             val e = p.edit().putBoolean("start_untrusted", false)
                 .putLong("total", total) // build 224: repaired total written back
             if (remaining > 0) {
@@ -1343,7 +1475,7 @@ object Store {
                     .putLong("ckpt_elapsed", elapsedNow)
                     .putInt("ckpt_boot", currentBootCount(ctx))
             }
-            e.apply()
+            if (!e.commit()) { if (!p.edit().commit()) p.edit().commit() }
             return
         }
         // Build 193 (audit A8): resume from the checkpoint, not from
@@ -1368,7 +1500,7 @@ object Store {
         if (safeBool(p, "u_locked", true) && safeLong(p, "u_locked_since", 0) > 0) {
             e.putLong("u_locked_since", System.currentTimeMillis())
         }
-        e.apply()
+        if (!e.commit()) { if (!p.edit().commit()) p.edit().commit() }
     }
 
     /** Real remaining time of the running session in ms — from the elapsed
@@ -1455,6 +1587,7 @@ object Store {
         // false and sessionTimeLeft judge by a corrupt end, opening
         // the lock at once instead of holding for network time.
         repairCorruptSession(ctx)
+        repairCorruptLocationSession(ctx) // batch 3 (item 16)
         val end = safeLong(p, "end", 0)
         // Build 111: after a reboot the wall clock is the fallback — but if
         // the clock was changed, it lies. Wait for the network time instead
@@ -1479,10 +1612,11 @@ object Store {
         // commit. Before, addSession committed first and the claim
         // second; dying between them left the session active and
         // expired, so the next finalize recorded it a second time.
-        addSession(ctx, session) { e ->
+        val claimed = addSession(ctx, session) { e ->
             e.putBoolean("active", false).putLong("lastDone", end)
             clearUnlock(e)
         }
+        if (!claimed) healLockPrefs(ctx)
         Scheduler.cancelSessionEnd(ctx)
         Dnd.restore(ctx) // lock over: notifications come back
         FocusSound.stop() // lock over: the focus sound stops
@@ -1501,14 +1635,108 @@ object Store {
     /** The running session's unlock destination, or null for a time-only session. */
     fun unlockTarget(ctx: Context): UnlockTarget? {
         val p = lock(ctx)
-        if (safeStringOr(p, "u_mode", UNLOCK_TIME) == UNLOCK_TIME) return null
-        if (!p.contains("u_lat")) return null
+        // Batch 3 (item 16): validate mode/coords without safe*
+        // deleting the evidence. Invalid = null target + corrupt
+        // repair (repairCorruptLocationSession), never silent
+        // time-only and never a NaN/ocean target.
+        val mode = p.all["u_mode"] as? String ?: return null
+        if (mode != UNLOCK_LOC && mode != UNLOCK_EITHER) return null
+        val latBits = p.all["u_lat"] as? Long ?: return null
+        val lngBits = p.all["u_lng"] as? Long ?: return null
+        val lat = Double.fromBits(latBits)
+        val lng = Double.fromBits(lngBits)
+        if (!lat.isFinite() || !lng.isFinite() ||
+            lat !in -90.0..90.0 || lng !in -180.0..180.0) return null
         return UnlockTarget(
-            Double.fromBits(safeLong(p, "u_lat", 0)),
-            Double.fromBits(safeLong(p, "u_lng", 0)),
-            safeInt(p, "u_radius", 200).coerceIn(50, 10_000), // build 202: corrupt radius cannot trap the lock
+            lat, lng,
+            safeInt(p, "u_radius", 200).coerceIn(50, 10_000),
             safeStringOr(p, "u_name", "") ?: ""
         )
+    }
+
+    /** Batch 3 (item 16): bounded repair of a corrupt location
+     * session. Inconsistent u_* evidence converts to a locked time
+     * session capped at 1 hour (either keeps its chosen remaining),
+     * instead of a 15-day trap or an instant open. */
+    @Synchronized
+    fun repairCorruptLocationSession(ctx: Context) {
+        val p = lock(ctx)
+        if (!activeFlag(p)) return
+        val modeRaw = p.all["u_mode"]
+        val mode = modeRaw as? String
+        val hasEvidence = p.contains("u_lat") || p.contains("u_lng") ||
+            p.contains("u_rule") || p.contains("u_locked") ||
+            p.contains("u_inside_start") || p.contains("u_locked_since") ||
+            p.contains("u_locked_total") || p.contains("u_radius")
+        if (mode == UNLOCK_TIME && !hasEvidence) return
+        if (mode == null && !hasEvidence) return // plain time session
+        val target = unlockTarget(ctx)
+        val ruleRaw = p.all["u_rule"] as? Int
+        val ruleOk = ruleRaw == PLACE_MODE_INSIDE || ruleRaw == PLACE_MODE_OUTSIDE
+        val lockedRaw = p.all["u_locked"] as? Boolean
+        if ((mode == UNLOCK_LOC || mode == UNLOCK_EITHER) && target != null &&
+            (mode == UNLOCK_EITHER || ruleOk)) {
+            // Valid session; only repair a missing/wrong-type
+            // u_locked from evidence (armed: since/total are 0).
+            if (lockedRaw == null && mode == UNLOCK_LOC) {
+                // Armed only when since/total are explicitly 0;
+                // corrupt/missing evidence fails closed to locked.
+                val sinceRaw = p.all["u_locked_since"] as? Long
+                val totalRaw = p.all["u_locked_total"] as? Long
+                val inferred = !(sinceRaw == 0L && totalRaw == 0L)
+                commitRetry(p) { it.putBoolean("u_locked", inferred) }
+            }
+            if (mode == UNLOCK_EITHER && p.all["u_inside_start"] !is Boolean) {
+                // Start side unknown: location exit cannot be
+                // trusted; keep the chosen timer only.
+                convertCorruptLocation(ctx, capHour = false)
+            }
+            return
+        }
+        convertCorruptLocation(ctx, capHour = mode != UNLOCK_EITHER)
+    }
+
+    private fun convertCorruptLocation(ctx: Context, capHour: Boolean) {
+        val p = lock(ctx)
+        val elapsedNow = SystemClock.elapsedRealtime()
+        val endElapsed = safeLong(p, "endElapsed", 0)
+        val ckpt = validCheckpoint(p)
+        // Checkpoint only as same-boot expected remaining, never a
+        // stale full value resurrecting an expired session.
+        val ckElapsed = safeLong(p, "ckpt_elapsed", 0)
+        val ckExpected = if (ckpt >= 0 && currentBootCount(ctx) >= 0 &&
+            safeInt(p, "ckpt_boot", -2) == currentBootCount(ctx) &&
+            ckElapsed in 1..elapsedNow) ckpt - (elapsedNow - ckElapsed) else -1L
+        var remaining = when {
+            endElapsed > elapsedNow -> endElapsed - elapsedNow
+            ckExpected > 0 -> ckExpected
+            else -> CORRUPT_SESSION_FALLBACK_MS
+        }
+        val saneTotal = validSessionTotal(ctx, p)
+        if (saneTotal > 0) remaining = minOf(remaining, saneTotal)
+        if (capHour) remaining = minOf(remaining, CORRUPT_SESSION_FALLBACK_MS)
+        remaining = remaining.coerceIn(0, MAX_SESSION_MS)
+        val total = maxOf(remaining, 10_000L).coerceAtMost(MAX_SESSION_MS)
+        val wallBase = realNow(ctx)
+        commitRetry(p) { e ->
+            e.putString("u_mode", UNLOCK_TIME)
+            clearUnlock(e)
+            e.putLong("startElapsed", maxOf(1L, elapsedNow - (total - remaining)))
+                .putLong("endElapsed", elapsedNow + remaining)
+                .putInt("boot_count", currentBootCount(ctx))
+                .putLong("ckpt_remaining", remaining)
+                .putLong("ckpt_elapsed", elapsedNow)
+                .putInt("ckpt_boot", currentBootCount(ctx))
+                .putLong("total", total)
+                .putLong("start", wallBase + remaining - total)
+                .putLong("end", wallBase + remaining)
+        }
+        Log.e(TAG, "corrupt location session converted: remaining=$remaining")
+        Scheduler.armSessionEnd(ctx)
+        Dnd.apply(ctx); FocusSound.sync(ctx); SiteBlockService.sync(ctx)
+        LockWidget.refresh(ctx)
+        PlaceWatcher.sync(ctx)
+        kickService(ctx)
     }
 
     /** Saves the picked unlock destination (for the next location lock).
@@ -1536,7 +1764,10 @@ object Store {
      * The session follows the rule for one cycle: it may start armed
      * (given but not yet locked), engages when the rule says lock,
      * and ends the first time it opens again (user rule 2026-12-11). */
-    fun sessionRule(ctx: Context): Int = safeInt(lock(ctx), "u_rule", PLACE_MODE_OUTSIDE)
+    fun sessionRule(ctx: Context): Int {
+        val r = lock(ctx).all["u_rule"] as? Int
+        return if (r == PLACE_MODE_INSIDE || r == PLACE_MODE_OUTSIDE) r else PLACE_MODE_OUTSIDE
+    }
 
     /** Build 167: side of the boundary the either-lock started on. */
     fun sessionStartInside(ctx: Context): Boolean = safeBool(lock(ctx), "u_inside_start", true)
@@ -1544,7 +1775,16 @@ object Store {
     /** Build 159: true while the running session is actually locking.
      * An armed location session (given at home, engages when away)
      * is active but not locked yet. Time sessions always lock. */
-    fun sessionLocked(ctx: Context): Boolean = safeBool(lock(ctx), "u_locked", true)
+    fun sessionLocked(ctx: Context): Boolean {
+        // Batch 3 (item 16): false only for a valid armed location
+        // session; time/either/corrupt always lock (fail-closed).
+        val p = lock(ctx)
+        if ((p.all["u_mode"] as? String) != UNLOCK_LOC) return true
+        if (unlockTarget(ctx) == null) return true
+        val ruleRaw = p.all["u_rule"] as? Int
+        if (ruleRaw != PLACE_MODE_INSIDE && ruleRaw != PLACE_MODE_OUTSIDE) return true
+        return (p.all["u_locked"] as? Boolean) ?: true
+    }
 
     fun isSessionProtecting(ctx: Context): Boolean = isActive(ctx) && sessionLocked(ctx)
 
@@ -1592,10 +1832,11 @@ object Store {
         // Build 159: history counts only the time actually locked —
         // an armed wait at home is not focus time.
         // Build 224: record + claim in one commit (see finalizeIfExpired).
-        addSession(ctx, Session(start, now, lockedTotalMs(ctx).coerceIn(0, MAX_SESSION_MS), true, src)) { e ->
+        val claimed = addSession(ctx, Session(start, now, lockedTotalMs(ctx).coerceIn(0, MAX_SESSION_MS), true, src)) { e ->
             e.putBoolean("active", false).putLong("lastDone", now).putLong("end", now)
             clearUnlock(e)
         }
+        if (!claimed) healLockPrefs(ctx)
         Scheduler.cancelSessionEnd(ctx)
         Dnd.restore(ctx) // lock over: notifications come back
         FocusSound.stop() // lock over: the focus sound stops
@@ -1606,7 +1847,7 @@ object Store {
         kickService(ctx) // refresh the notification: the lock is off now
         // Build 171: schedule catch-up, same as finalizeIfExpired
         try { Scheduler.onAlarm(ctx) } catch (e: Exception) { Log.e(TAG, "schedule catch-up failed", e) }
-        return true
+        return claimed
     }
 
     private fun clearUnlock(e: SharedPreferences.Editor) {
@@ -1631,7 +1872,7 @@ object Store {
     fun startSession(
         ctx: Context, durationMs: Long, src: String, unlock: UnlockTarget?, mode: String,
         rule: Int = PLACE_MODE_OUTSIDE, initiallyLocked: Boolean = true,
-        startInside: Boolean = true
+        startInside: Boolean = true, strictOverride: Boolean? = null
     ): Boolean {
         if (isActive(ctx)) return false
         // Build 227: isActive finalizes an expired session and its
@@ -1655,11 +1896,16 @@ object Store {
         if (unlock != null && mode != UNLOCK_TIME &&
             (!unlock.lat.isFinite() || !unlock.lng.isFinite() ||
              unlock.lat !in -90.0..90.0 || unlock.lng !in -180.0..180.0)) return false
+        // Batch 3 (item 16): mode/rule/combo validated at start.
+        if (mode != UNLOCK_TIME && mode != UNLOCK_LOC && mode != UNLOCK_EITHER) return false
+        if (mode != UNLOCK_TIME && unlock == null) return false
+        if (rule != PLACE_MODE_INSIDE && rule != PLACE_MODE_OUTSIDE) return false
+        val effLocked = if (mode == UNLOCK_EITHER) true else initiallyLocked
         val safeUnlock = unlock?.copy(radius = unlock.radius.coerceIn(50, 10_000))
         val now = realNow(ctx)
         val st = settings(ctx)
-        val e = lock(ctx).edit()
-            .putBoolean("s_strict", safeBool(st, "strict", false))
+        val started = commitRetryOnce(lock(ctx)) { e ->
+          e.putBoolean("s_strict", strictOverride ?: safeBool(st, "strict", false))
             .putBoolean("s_guard", safeBool(st, "guard", true))
             .putBoolean("active", true)
             // Build 190: remember whether start/end rest on untrusted
@@ -1675,11 +1921,6 @@ object Store {
             .putLong("startElapsed", SystemClock.elapsedRealtime())
             .putLong("endElapsed", SystemClock.elapsedRealtime() + safeDuration)
             .putInt("boot_count", currentBootCount(ctx))
-            // Build 193 (audit A8): first remaining-time checkpoint,
-            // refreshed about once a minute by the heartbeat.
-            .putLong("ckpt_remaining", safeDuration)
-            .putLong("ckpt_elapsed", SystemClock.elapsedRealtime())
-            .putInt("ckpt_boot", currentBootCount(ctx))
             .putLong("total", safeDuration)
             .putString("src", src)
             .putLong("lastDone", 0)
@@ -1698,13 +1939,27 @@ object Store {
                 .putString("u_name", safeUnlock.name)
                 .putInt("u_rule", rule)
                 .putBoolean("u_inside_start", startInside)
-                .putBoolean("u_locked", initiallyLocked)
-                .putLong("u_locked_since", if (initiallyLocked) now else 0)
+                .putBoolean("u_locked", effLocked)
+                .putLong("u_locked_since", if (effLocked) now else 0)
                 .putLong("u_locked_total", 0)
         } else {
             clearUnlock(e)
         }
-        e.commit() // build 202: a started lock must survive sudden power loss
+        // Batch 3 (item 15): checkpoint written AFTER clearUnlock -
+        // before, time-only starts deleted their own checkpoint.
+        e.putLong("ckpt_remaining", safeDuration)
+            .putLong("ckpt_elapsed", SystemClock.elapsedRealtime())
+            .putInt("ckpt_boot", currentBootCount(ctx))
+        }
+        if (!started) {
+            // Item 20: disk write failed - roll memory back, claim
+            // nothing. Schedule/routine callers retry on their ticks.
+            val rb = lock(ctx).edit().putBoolean("active", false)
+                .putLong("end", 0).putLong("total", 0)
+            clearUnlock(rb)
+            rb.apply()
+            return false
+        }
         Scheduler.armSessionEnd(ctx)
         // Build 149: warn when network time is off — the lock then rests on
         // the wall clock and moving it forward can end the lock early. Warn
@@ -1722,7 +1977,7 @@ object Store {
         NtpTime.sync(ctx) // fresh network-time offset for this lock (build 111)
         // Build 159: an armed session is not locking yet — DND, focus
         // sound and the site VPN start when the lock engages, not now.
-        if (safeUnlock == null || initiallyLocked) {
+        if (safeUnlock == null || effLocked) {
             Dnd.apply(ctx) // lock started: silence notifications if the user wants it
             FocusSound.sync(ctx) // lock started: play the chosen focus sound, if any
             SiteBlockService.sync(ctx) // lock started: start the site-block VPN, if enabled
@@ -1773,7 +2028,7 @@ object Store {
         // countdown in reverse).
         if (on && !was) e.putLong("loc_since", System.currentTimeMillis())
         if (!on) e.remove("loc_since")
-        e.commit() // build 202: power-loss safe
+        if (!e.commit()) { if (!p.edit().commit()) p.edit().commit() }
     }
 
     fun isLocProtecting(ctx: Context): Boolean = safeBool(lock(ctx), "loc_protecting", false)
@@ -1786,7 +2041,7 @@ object Store {
      * mode, because the lock follows presence. The manual Stop button never passes force.
      */
     @Synchronized
-    fun stopSession(ctx: Context, force: Boolean = false) {
+    fun stopSession(ctx: Context, force: Boolean = false): Boolean {
         // Build 227: identity guard. isActive finalizes an expired
         // session and schedule catch-up may start a NEW schedule
         // lock inside that call; without this, the stop aimed at
@@ -1798,12 +2053,12 @@ object Store {
         val beforeStart = safeLong(before, "start", 0)
         val beforeStartElapsed = safeLong(before, "startElapsed", 0)
         val beforeSrc = safeStringOr(before, "src", "manual") ?: "manual"
-        if (!isActive(ctx)) return
+        if (!isActive(ctx)) return false
         val after = lock(ctx)
         if (safeLong(after, "start", 0) != beforeStart ||
             safeLong(after, "startElapsed", 0) != beforeStartElapsed ||
-            (safeStringOr(after, "src", "manual") ?: "manual") != beforeSrc) return
-        if (!force && safeBool(lock(ctx), "s_strict", false)) return
+            (safeStringOr(after, "src", "manual") ?: "manual") != beforeSrc) return false
+        if (!force && safeBool(lock(ctx), "s_strict", false)) return false
         val p = lock(ctx)
         val now = System.currentTimeMillis()
         val start = safeLong(p, "start", now)
@@ -1815,15 +2070,25 @@ object Store {
         // schedule. Before, stopping ANY session (manual, routine,
         // location) inside a schedule window suppressed that window,
         // so the scheduled lock silently never started that day.
+        // Batch 3 (item 18): suppress only from a trusted schedule
+        // session - an untrusted-clock fake window must not poison
+        // the real window's suppress.
         val w = if (src == "schedule")
             Scheduler.activeWindowEnd(ctx, realNow(ctx)) else null
+        val suppressTrusted = realTimeTrusted(ctx) &&
+            safeBool(settings(ctx), "ntp_on", true) &&
+            !safeBool(p, "start_untrusted", false)
         // Build 224: record + claim in one commit (see finalizeIfExpired);
         // a stopped lock must not return after power loss (build 202).
-        addSession(ctx, Session(start, now, durMs, false, src)) { e ->
+        val claimed = addSession(ctx, Session(start, now, durMs, false, src)) { e ->
             e.putBoolean("active", false).putLong("end", now)
-            if (w != null) e.putLong("suppress", w)
+            if (w != null) {
+                e.putLong("suppress", w)
+                e.putString("suppress_basis", if (suppressTrusted) "trusted" else "wall")
+            }
             clearUnlock(e)
         }
+        if (!claimed) healLockPrefs(ctx)
         Scheduler.cancelSessionEnd(ctx)
         Dnd.restore(ctx) // lock over: notifications come back
         FocusSound.stop() // lock over: the focus sound stops
@@ -1832,6 +2097,7 @@ object Store {
         PlaceWatcher.sync(ctx) // no session left: stop watching unless the location lock needs it
         PlaceWatcher.checkNow(ctx) // build 157: location lock takes over at once if at a place
         kickService(ctx)
+        return claimed
     }
 
     fun kickService(ctx: Context) {
@@ -2089,7 +2355,7 @@ object Store {
     private fun addSession(
         ctx: Context, s: Session,
         claim: ((SharedPreferences.Editor) -> Unit)? = null
-    ) {
+    ): Boolean {
         val list = sessions(ctx).toMutableList()
         val duplicate = list.lastOrNull() == s
         if (!duplicate) list.add(s)
@@ -2104,7 +2370,7 @@ object Store {
             o.put("src", x.src)
             arr.put(o)
         }
-        val le = lock(ctx).edit()
+        val ok = commitRetryOnce(lock(ctx)) { le ->
         if (!duplicate) {
             le.putString("sessions", arr.toString())
             // Build 176: lifetime completed count - the 500-session trim
@@ -2118,9 +2384,10 @@ object Store {
             }
         }
         claim?.invoke(le)
-        le.commit()
-        if (!duplicate && s.ok) Badges.check(ctx)
-        if (!duplicate && s.ok) Garden.onLockCompleted(ctx)
+        }
+        if (ok && !duplicate && s.ok) Badges.check(ctx)
+        if (ok && !duplicate && s.ok) Garden.onLockCompleted(ctx)
+        return ok
     }
 
     /** The last completed lock's summary (duration + blocks fired in its window),
@@ -2420,9 +2687,13 @@ object Store {
             o.put("on", x.enabled)
             arr.put(o)
         }
-        // commit, not apply: the freeze decision and the write it
-        // approved must both survive sudden power loss together.
-        return settings(ctx).edit().putString("schedules", arr.toString()).commit()
+        val oldRaw = safeStringOr(settings(ctx), "schedules", "[]")
+        val ok = commitRetry(settings(ctx)) { it.putString("schedules", arr.toString()) }
+        if (!ok) {
+            // Item 20: memory must match disk truth again.
+            settings(ctx).edit().putString("schedules", oldRaw).apply()
+        }
+        return ok
     }
 }
 

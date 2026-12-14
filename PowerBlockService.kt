@@ -1212,7 +1212,7 @@ class PowerBlockService : AccessibilityService() {
         endElapsedAt = Store.safeLong(p, "endElapsed", 0)
         startElapsedAt = Store.safeLong(p, "startElapsed", 0)
         locProtecting = Store.safeBool(p, "loc_protecting", false)
-        sessionLocked = Store.safeBool(p, "u_locked", true)
+        sessionLocked = Store.sessionLocked(this)
         // the guard follows the session while one runs (locked at its start); otherwise it
         // follows the live "App settings protection" switch in Settings
         val sessionOn = active && sessionTimeLeft()
