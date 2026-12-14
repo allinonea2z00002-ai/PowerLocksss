@@ -2332,43 +2332,42 @@ class PowerBlockService : AccessibilityService() {
      * even if the app stays open; a block overlay whose app is gone
      * must not stay stuck on screen.
      */
-    private val limitTicker = object : Runnable {
-        override fun run() {
+    private val limitTicker: Runnable = Runnable {
             try {
                 val now = SystemClock.uptimeMillis()
                 val day = Store.dayKey(0)
-                if (day != this@PowerBlockService.usageDay) {
+                if (day != usageDay) {
                     // close the open slice into the old day first
-                    val prev = this@PowerBlockService.usagePkg
+                    val prev = usagePkg
                     if (prev != null) {
-                        val secs = (now - this@PowerBlockService.usageSince) / 1000
+                        val secs = (now - usageSince) / 1000
                         if (secs > 0) Extra.addUsage(this@PowerBlockService, prev, secs)
-                        this@PowerBlockService.usageSince = now
+                        usageSince = now
                     }
-                    this@PowerBlockService.usageDay = day
-                    this@PowerBlockService.usageToday.clear()
-                    this@PowerBlockService.usageToday.putAll(Extra.usageTodayAll(this@PowerBlockService))
+                    usageDay = day
+                    usageToday.clear()
+                    usageToday.putAll(Extra.usageTodayAll(this@PowerBlockService))
                 }
-                val pm = this@PowerBlockService.getSystemService(Context.POWER_SERVICE) as android.os.PowerManager
+                val pm = getSystemService(Context.POWER_SERVICE) as android.os.PowerManager
                 if (!pm.isInteractive) {
                     // screen off: close the slice, do not count the dark
-                    val prev = this@PowerBlockService.usagePkg
+                    val prev = usagePkg
                     if (prev != null) {
-                        val secs = (now - this@PowerBlockService.usageSince) / 1000
+                        val secs = (now - usageSince) / 1000
                         if (secs > 0) {
                             Extra.addUsage(this@PowerBlockService, prev, secs)
-                            this@PowerBlockService.usageToday[prev] = (this@PowerBlockService.usageToday[prev] ?: 0L) + secs
+                            usageToday[prev] = (usageToday[prev] ?: 0L) + secs
                         }
-                        this@PowerBlockService.usagePkg = null
-                        this@PowerBlockService.usageSince = now
+                        usagePkg = null
+                        usageSince = now
                     }
                 } else {
-                    val cur = this@PowerBlockService.usagePkg
-                    if (cur != null && this@PowerBlockService.limitMap.containsKey(cur) && this@PowerBlockService.limitReached(cur) &&
-                        !this@PowerBlockService.isBlockOverlayAttached()
+                    val cur = usagePkg
+                    if (cur != null && limitMap.containsKey(cur) && limitReached(cur) &&
+                        !isBlockOverlayAttached()
                     ) {
-                        this@PowerBlockService.limitBlockActive = true
-                        this@PowerBlockService.showBlockOverlay(
+                        limitBlockActive = true
+                        showBlockOverlay(
                             cur,
                             L.t("Daily limit reached — opens again tomorrow", "দৈনিক লিমিট শেষ — আগামীকাল আবার খুলবে")
                         )
@@ -2377,20 +2376,20 @@ class PowerBlockService : AccessibilityService() {
                 }
                 // stuck-overlay release: protection over and not a limit
                 // block, or the blocked app is no longer in front
-                if (this@PowerBlockService.isBlockOverlayAttached() && !this@PowerBlockService.protecting() && !this@PowerBlockService.limitBlockActive) {
-                    this@PowerBlockService.hideBlockOverlay()
-                } else if (this@PowerBlockService.isBlockOverlayAttached() && this@PowerBlockService.limitBlockActive &&
-                    this@PowerBlockService.blockedPkg != null && this@PowerBlockService.lastForegroundPkg != null &&
-                    this@PowerBlockService.lastForegroundPkg != this@PowerBlockService.blockedPkg && !this@PowerBlockService.protecting()
+                if (isBlockOverlayAttached() && !protecting() && !limitBlockActive) {
+                    hideBlockOverlay()
+                } else if (isBlockOverlayAttached() && limitBlockActive &&
+                    blockedPkg != null && lastForegroundPkg != null &&
+                    lastForegroundPkg != blockedPkg && !protecting()
                 ) {
                     // user already left the limited/uninstall app
-                    this@PowerBlockService.hideBlockOverlay()
-                    this@PowerBlockService.limitBlockActive = false
+                    hideBlockOverlay()
+                    limitBlockActive = false
                 }
             } catch (e: Exception) {
                 Log.e(TAG, "limit ticker failed", e)
             }
-            this@PowerBlockService.handler.postDelayed(this, 30_000)
+            handler.postDelayed(limitTicker, 30_000)
         }
     }
 
