@@ -2480,12 +2480,15 @@ class PowerBlockService : AccessibilityService() {
             // CATEGORY_DEFAULT (not normally openable by the user); an
             // exported MAIN+DEFAULT activity stays openable = blocked.
             val mains = packageManager.queryIntentActivities(
-                Intent(Intent.ACTION_MAIN).setPackage(pkg), 0
+                Intent(Intent.ACTION_MAIN).setPackage(pkg),
+                PackageManager.GET_INTENT_FILTERS
             )
             val openableMain = mains.any { ri ->
                 val exported = try { ri.activityInfo?.exported == true } catch (_: Exception) { false }
-                val cats = try { ri.filter?.categories } catch (_: Exception) { null }
-                exported && (cats == null || cats.contains(Intent.CATEGORY_DEFAULT))
+                val hasDefault = try {
+                    ri.filter?.hasCategory(Intent.CATEGORY_DEFAULT)
+                } catch (_: Exception) { null }
+                exported && (hasDefault == null || hasDefault)
             }
             isSystem && !resolveLaunchablePkgs().contains(pkg) && !openableMain
         } catch (e: Exception) { false }
