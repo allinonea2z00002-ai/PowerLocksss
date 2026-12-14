@@ -100,7 +100,7 @@ object Extra {
 
     /** Build number, bumped on every push — shown in Settings so the user can
      * confirm which build is installed. A String because L.num takes a String. */
-    const val BUILD_ID = "221"
+    const val BUILD_ID = "222"
 
     // ---------- extend time (never reduce) ----------
 
@@ -143,13 +143,24 @@ object Extra {
     // logAttempt/attempts/attemptsFull/clearAttempts methods.
     private var attemptsCacheRaw: String? = null
     private var attemptsCacheArr: JSONArray? = null
+    // Build 222 (A3): serialize + commit off the calling (main /
+    // accessibility) thread. One FIFO writer keeps log/clear order;
+    // the in-memory cache above is authoritative once set, so reads
+    // never wait for the disk write and a queued write cannot
+    // resurrect a cleared log (clear enqueues after pending writes).
+    private var attemptsTotalCache: Long = -1L
+    private val attemptsWriter: java.util.concurrent.ExecutorService =
+        java.util.concurrent.Executors.newSingleThreadExecutor { r ->
+            Thread(r, "attempts-writer").apply { isDaemon = true }
+        }
 
-    /** Parsed attempts array, from cache when the raw string matches. */
+    /** Parsed attempts array. Build 222: once the cache is set it is
+     * authoritative (the disk copy may lag one queued write behind);
+     * only a cold cache parses the stored string. */
     @Synchronized
     private fun attemptsArray(p: android.content.SharedPreferences): JSONArray {
+        attemptsCacheArr?.let { return it }
         val raw = Store.safeString(p, "attempts", "[]") ?: "[]"
-        val cached = attemptsCacheArr
-        if (cached != null && attemptsCacheRaw == raw) return cached
         val arr = try {
             JSONArray(raw)
         } catch (e: Exception) {
@@ -196,12 +207,28 @@ object Extra {
             o.put("d", detail)
             out.put(o)
             // lifetime block counter (the attempts list is capped at 1000): seeds once from the list
-            val total = if (p.contains("blocks_total")) p.getLong("blocks_total", 0) else old.length().toLong()
-            val outRaw = out.toString()
-            p.edit().putString("attempts", outRaw).putLong("blocks_total", total + 1).commit() // build 215: counter durable, already @Synchronized
-            attemptsCacheRaw = outRaw
+            // Build 222 (A3): counter kept in memory (the disk copy lags
+            // the queued write, so re-reading prefs would lose counts);
+            // serialize + commit run on the writer thread, not main.
+            if (attemptsTotalCache < 0L) {
+                attemptsTotalCache =
+                    if (p.contains("blocks_total")) p.getLong("blocks_total", 0) else old.length().toLong()
+            }
+            attemptsTotalCache += 1
+            val totalNow = attemptsTotalCache
             attemptsCacheArr = out
-            if (total + 1 == 1000L) Badges.award(ctx, "blocks_1000")
+            val appCtx = ctx.applicationContext
+            attemptsWriter.execute {
+                try {
+                    val outRaw = out.toString()
+                    Store.lock(appCtx).edit().putString("attempts", outRaw)
+                        .putLong("blocks_total", totalNow).commit()
+                    synchronized(Extra) { attemptsCacheRaw = outRaw }
+                } catch (e: Exception) {
+                    Log.e(TAG, "logAttempt write failed", e)
+                }
+            }
+            if (totalNow == 1000L) Badges.award(ctx, "blocks_1000")
         } catch (e: Exception) {
             Log.e(TAG, "logAttempt failed", e)
         }
@@ -250,9 +277,19 @@ object Extra {
     @Synchronized
     fun clearAttempts(ctx: Context) {
         try {
-            Store.lock(ctx).edit().remove("attempts").apply()
-            attemptsCacheRaw = null
-            attemptsCacheArr = null
+            // Build 222 (A3): cache clears at once (reads see empty);
+            // the disk remove queues after any pending log write, so a
+            // queued write cannot resurrect the cleared log.
+            attemptsCacheRaw = "[]"
+            attemptsCacheArr = JSONArray()
+            val appCtx = ctx.applicationContext
+            attemptsWriter.execute {
+                try {
+                    Store.lock(appCtx).edit().remove("attempts").commit()
+                } catch (e: Exception) {
+                    Log.e(TAG, "clearAttempts write failed", e)
+                }
+            }
         } catch (e: Exception) {
             Log.e(TAG, "clearAttempts failed", e)
         }

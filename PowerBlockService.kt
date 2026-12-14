@@ -237,6 +237,11 @@ class PowerBlockService : AccessibilityService() {
     private var lastInstallScan = 0L
     private var lastInstallBlock = 0L
     private var lastPlayStoreInstallScan = 0L
+    // Build 222 (A1): background Play Store session check throttle +
+    // per-session re-block spacing (abandon may be refused).
+    private var lastBgInstallCheck = 0L
+    private var lastBgBlockedSessionId = -1
+    private var lastBgBlockedAt = 0L
     // App-info guard (build 141): during a lock, the Settings App info
     // page for PowerLock itself must not be reachable — its Clear storage /
     // Clear cache / Force stop buttons would wipe the session or kill the
@@ -735,6 +740,11 @@ class PowerBlockService : AccessibilityService() {
             // 195: Play Store new installs are blocked too; updates to
             // other apps are allowed.
             onInstallGuard(e)
+            // Build 222 (A1): a new Play Store install can be staged in
+            // the background (web install, another device, auto-install)
+            // while the user is in another app - no Store event fires.
+            // Throttled session check on any event during a lock.
+            maybeCheckBackgroundInstallSessions()
             // App-info guard (build 141): lock-gated — during a lock the
             // Settings App info page for PowerLock itself is blocked, so
             // Clear storage / Clear cache / Force stop cannot end the lock.
@@ -1486,6 +1496,51 @@ class PowerBlockService : AccessibilityService() {
         return if (buttonFound && hitPkg != null) hitPkg else null
     }
 
+    /** Build 222: strict generic-confirm shape for OEM managers/stores:
+     * an exact clickable Uninstall button, an exact Cancel button and
+     * the "Uninstall this app?" phrase (or its Bengali form), found by
+     * targeted text search only - no 600-node collect on every system
+     * app event. */
+    private fun hasUninstallConfirmShape(root: AccessibilityNodeInfo): Boolean {
+        var uninstallBtn = false
+        var cancelBtn = false
+        var phrase = false
+        for (word in listOf("Uninstall", "আনইনস্টল", "Cancel", "বাতিল")) {
+            val nodes = try { root.findAccessibilityNodeInfosByText(word) } catch (_: Exception) { continue }
+            for (n in nodes) {
+                try {
+                    val text = n.text?.toString()?.trim() ?: ""
+                    val norm = normaliseName(text)
+                    if (norm.contains("uninstallthisapp")) phrase = true
+                    if (text.contains("আনইনস্টল") && text.contains("অ্যাপ") &&
+                        text != "আনইনস্টল" && text != "আনইনস্টল করুন" && text != "আনইনস্টল করো"
+                    ) phrase = true
+                    val exactUninstall = text.equals("Uninstall", ignoreCase = true) ||
+                        text == "আনইনস্টল" || text == "আনইনস্টল করুন" || text == "আনইনস্টল করো"
+                    val exactCancel = text.equals("Cancel", ignoreCase = true) || text == "বাতিল"
+                    if (exactUninstall || exactCancel) {
+                        var clickable = n.isClickable
+                        val cn = n.className?.toString()
+                        if (cn == "android.widget.Button" || cn == "android.widget.ImageButton") clickable = true
+                        if (!clickable) {
+                            val parent = n.parent
+                            if (parent != null) {
+                                if (parent.isClickable) clickable = true
+                                try { parent.recycle() } catch (_: Exception) { }
+                            }
+                        }
+                        if (clickable && exactUninstall) uninstallBtn = true
+                        if (clickable && exactCancel) cancelBtn = true
+                    }
+                } catch (_: Exception) {
+                } finally {
+                    try { n.recycle() } catch (_: Exception) { }
+                }
+            }
+        }
+        return uninstallBtn && cancelBtn && phrase
+    }
+
     /**
      * Uninstall protection (instant, no lock needed): the installer — or a
      * system screen such as App info — is showing an uninstall confirmation
@@ -1602,6 +1657,34 @@ class PowerBlockService : AccessibilityService() {
             if (hitPkg == null) {
                 hitPkg = findUninstallTarget(root, labels)
             }
+        } else if (!pkg.contains("systemui") && !pkg.contains("inputmethod") &&
+            !pkg.contains("keyboard") && !isBrowser(pkg) && isSystemApp(pkg) &&
+            (type == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED ||
+                listOf("appstore", "appmarket", "market", "store", "manager",
+                    "samsungapps", "mipicks", "securitycenter", "phonemanager")
+                    .any { pkg.contains(it) })
+        ) {
+            // Build 222: OEM app managers / stores (Vivo, Oppo/HeyTap,
+            // Xiaomi, Samsung, Huawei...) show the same generic confirm
+            // from their own package, which matched none of the branches
+            // above and was missed. Any SYSTEM app (never a browser or
+            // SystemUI) is checked, but only with targeted node searches
+            // and a strict shape - an exact Uninstall button, an exact
+            // Cancel button and the confirm phrase - plus a protected
+            // label (remembered Store page, a window behind the dialog,
+            // or this window's text). A help/article page quoting the
+            // words has no such button pair, so it cannot false-block,
+            // and a non-protected app's confirm names no protected label.
+            // Content events only for manager/store-like packages (the
+            // dialog itself arrives as a state change); keyboard and
+            // SystemUI events never pay the searches.
+            hitPkg = findUninstallTarget(root, labels)
+            if (hitPkg == null && hasUninstallConfirmShape(root)) {
+                val fresh = lastPlayStoreProtectedPkg != null &&
+                    now - lastPlayStoreProtectedAt < 60000
+                hitPkg = if (fresh) lastPlayStoreProtectedPkg
+                    else findProtectedLabelInAllWindows(labels)
+            }
         }
         val target = hitPkg ?: return
         // 200 ms dedup (was 1000 ms): a fast re-tap must be blocked too.
@@ -1716,6 +1799,10 @@ class PowerBlockService : AccessibilityService() {
         if (!userGuardOn) return
         val pkg = e.packageName?.toString() ?: return
         if (pkg == packageName) return
+        // Build 222 (A3): scope first - the Multiple users page lives in
+        // Settings and the user switcher in SystemUI. Every other app's
+        // events used to pay a 600-node text collect every 50 ms.
+        if (!pkg.contains("settings") && !pkg.contains("systemui")) return
         val type = e.eventType
         if (type != AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED &&
             type != AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED
@@ -1724,13 +1811,17 @@ class PowerBlockService : AccessibilityService() {
         if (type == AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED && now - lastUserScan < 50) return
         lastUserScan = now
         val root = eventWindowRoot(e) ?: return
-        val sb = StringBuilder()
-        collectVisibleText(root, sb)
-        if (sb.isEmpty()) return
-        val pageText = normaliseName(sb.toString())
-        val isUserPage = pageText.contains("multipleusers") &&
-            (pageText.contains("guest") || pageText.contains("adduser"))
-        if (!isUserPage) return
+        // Build 222 (A3): targeted node searches instead of collecting
+        // up to 600 nodes. State-changed still runs at once and content
+        // keeps the 50 ms throttle, so the block is no later than before.
+        // Bengali markers included (normalised comparison, like the
+        // install guard) so a Bengali Settings page is caught too.
+        val hasUsers = hasMarkerNode(root, listOf("Multiple users", "একাধিক ব্যবহারকারী"))
+        if (!hasUsers) return
+        val hasGuestOrAdd = hasMarkerNode(
+            root, listOf("Guest", "Add user", "অতিথি", "ব্যবহারকারী যোগ")
+        )
+        if (!hasGuestOrAdd) return
         if (now - lastUserBlock < 200) return
         lastUserBlock = now
         Extra.logAttempt(this, "user", pkg, "Guest user")
@@ -1746,6 +1837,31 @@ class PowerBlockService : AccessibilityService() {
         handler.postDelayed(userBack, 100)
         handler.removeCallbacks(uninstallOverlayHide)
         handler.postDelayed(uninstallOverlayHide, 3000)
+    }
+
+    /** Build 222 (A3): true when a node text/contentDescription contains
+     * one of [markers] (normalised, so Bengali vowel signs cannot break
+     * the match). Targeted search - no full-window collect. */
+    private fun hasMarkerNode(root: AccessibilityNodeInfo, markers: List<String>): Boolean {
+        for (marker in markers) {
+            val normMarker = normaliseName(marker)
+            if (normMarker.isEmpty()) continue
+            val nodes = try { root.findAccessibilityNodeInfosByText(marker) } catch (_: Exception) { continue }
+            var found = false
+            for (n in nodes) {
+                try {
+                    val t = normaliseName(
+                        (n.text?.toString() ?: "") + " " + (n.contentDescription?.toString() ?: "")
+                    )
+                    if (t.contains(normMarker)) found = true
+                } catch (_: Exception) {
+                } finally {
+                    try { n.recycle() } catch (_: Exception) { }
+                }
+            }
+            if (found) return true
+        }
+        return false
     }
 
     /**
@@ -1771,19 +1887,24 @@ class PowerBlockService : AccessibilityService() {
     private fun onPlayStoreInstall(e: AccessibilityEvent) {
         when (e.eventType) {
             AccessibilityEvent.TYPE_VIEW_CLICKED -> {
-                val clicked = normaliseName(
-                    (e.text.joinToString(" ") + " " + (e.contentDescription ?: "")).trim()
-                )
-                // Bengali literals go through normaliseName too: it
-                // strips vowel signs, so raw literals would never match.
-                val isInstallTap = (clicked.contains("install") ||
-                    clicked.contains(normaliseName("ইনস্টল"))) &&
-                    !clicked.contains("uninstall") &&
-                    !clicked.contains(normaliseName("আনইনস্টল")) &&
-                    !clicked.contains("update") &&
-                    !clicked.contains(normaliseName("আপডেট"))
-                if (!isInstallTap) return
-                blockInstall("com.android.vending", "New app (Play Store)")
+                // Build 222 (A1): exact / tightly-limited Install-button
+                // match only. The old contains("install") also fired on
+                // "Installed" and "1M+ installs" taps - a block + Back
+                // for merely touching those labels. Each text part is
+                // checked separately so text+description duplication
+                // cannot invent a match.
+                val parts = ArrayList<String>()
+                for (t in e.text) parts.add(normaliseName(t.toString()))
+                e.contentDescription?.let { parts.add(normaliseName(it.toString())) }
+                if (parts.none { isInstallButtonText(it) }) return
+                // Build 222 (A1): an allowlisted app's Install tap is not
+                // blocked. The tap itself names no package, so the page
+                // is checked for an allowlisted app's label; the staged
+                // session is still re-checked by package below, so a
+                // same-named different app is abandoned + blocked there.
+                if (!playStorePageNamesAllowlisted()) {
+                    blockInstall("com.android.vending", "New app (Play Store)")
+                }
                 // The session is staged after the tap: re-check as it
                 // appears so abandon gets its chance early.
                 for (delay in longArrayOf(300, 1000, 3000, 8000)) {
@@ -1800,8 +1921,84 @@ class PowerBlockService : AccessibilityService() {
         }
     }
 
-    /** Build 195: one pass over Store-staged install sessions. */
-    private fun checkPlayStoreSessions() {
+    /** Build 222 (A1): is this normalised label the real Install button?
+     * "install" / "Install app" / "Install now" / "Install <app name>"
+     * and the Bengali forms count; "Installed", "installs",
+     * "installing", "installation" and the Bengali "installed" form do
+     * not. Update/Uninstall never match (different words). */
+    private fun isInstallButtonText(norm: String): Boolean {
+        if (norm.isEmpty()) return false
+        if (norm == normaliseName("ইনস্টল") ||
+            norm == normaliseName("ইনস্টল করুন") ||
+            norm == normaliseName("ইনস্টল করো")
+        ) return true
+        if (!norm.startsWith("install")) return false
+        val rest = norm.substring("install".length)
+        if (rest.isEmpty()) return true
+        if (rest == "ed" || rest == "s" || rest == "ing" ||
+            rest == "ation" || rest == "er" || rest == "ers"
+        ) return false
+        return true
+    }
+
+    /** Build 222 (A1): does any window's text name an install-allowlisted
+     * app (remembered label, installed label, or package)? Used only to
+     * spare the Install TAP block; the session check by package remains
+     * the authority. PowerLock itself is never allowlisted here. */
+    private fun playStorePageNamesAllowlisted(): Boolean {
+        val allow = Extra.installAllowApps(this).filter { it != packageName }
+        if (allow.isEmpty()) return false
+        val needles = ArrayList<String>()
+        for (pkg in allow) {
+            Extra.installAllowLabel(this, pkg)?.let { needles.add(normaliseName(it)) }
+            try {
+                val ai = packageManager.getApplicationInfo(pkg, 0)
+                needles.add(normaliseName(packageManager.getApplicationLabel(ai).toString()))
+            } catch (_: Exception) { }
+            needles.add(normaliseName(pkg))
+        }
+        val valid = needles.filter { it.length >= 3 }
+        if (valid.isEmpty()) return false
+        val wins = try { windows } catch (_: Exception) { null } ?: return false
+        for (w in wins) {
+            val wr = try { w.root } catch (_: Exception) { null }
+            if (wr == null) {
+                try { w.recycle() } catch (_: Exception) { }
+                continue
+            }
+            try {
+                if (wr.packageName?.toString() != "com.android.vending") continue
+                val sb = StringBuilder()
+                collectVisibleText(wr, sb)
+                val pageText = normaliseName(sb.toString())
+                if (valid.any { pageText.contains(it) }) return true
+            } catch (_: Exception) {
+            } finally {
+                try { wr.recycle() } catch (_: Exception) { }
+                try { w.recycle() } catch (_: Exception) { }
+            }
+        }
+        return false
+    }
+
+    /** Build 222 (A1): background-staged Play Store installs. Called on
+     * accessibility events (any app) and from the 30 s ticker; throttled
+     * to once per 5 s, lock + install-guard gated, so battery cost is one
+     * small session-list IPC per 5 s only while a lock runs. */
+    private fun maybeCheckBackgroundInstallSessions() {
+        if (!installGuardOn) return
+        if (!protecting()) return
+        val now = SystemClock.uptimeMillis()
+        if (now - lastBgInstallCheck < 5000) return
+        lastBgInstallCheck = now
+        checkPlayStoreSessions(background = true)
+    }
+
+    /** Build 195: one pass over Store-staged install sessions. Build 222:
+     * [background] checks (user is in another app) abandon + overlay
+     * without pressing Back into that app, and re-overlay at most once
+     * per 30 s for the same session if abandon is refused. */
+    private fun checkPlayStoreSessions(background: Boolean = false) {
         for (session in installSessions()) {
             if (session.installerPackageName != "com.android.vending") continue
             val target = session.appPackageName ?: continue
@@ -1819,9 +2016,18 @@ class PowerBlockService : AccessibilityService() {
             } catch (ex: Exception) {
                 Log.e(TAG, "abandon Play Store session failed", ex)
             }
+            val now = SystemClock.uptimeMillis()
+            if (background && session.sessionId == lastBgBlockedSessionId &&
+                now - lastBgBlockedAt < 30000
+            ) return
+            if (background) {
+                lastBgBlockedSessionId = session.sessionId
+                lastBgBlockedAt = now
+            }
             blockInstall(
                 "com.android.vending",
-                session.appLabel?.toString()?.takeIf { it.isNotEmpty() } ?: target
+                session.appLabel?.toString()?.takeIf { it.isNotEmpty() } ?: target,
+                pressBack = !background
             )
             return
         }
@@ -2103,7 +2309,7 @@ class PowerBlockService : AccessibilityService() {
             buttons in 2..4 && lowButtons >= 2 && textNodes in 1..14
     }
 
-    private fun blockInstall(pkg: String, detail: String) {
+    private fun blockInstall(pkg: String, detail: String, pressBack: Boolean = true) {
         val now = SystemClock.uptimeMillis()
         if (now - lastInstallBlock < 200) return
         lastInstallBlock = now
@@ -2116,8 +2322,12 @@ class PowerBlockService : AccessibilityService() {
             try { performGlobalAction(GLOBAL_ACTION_BACK) } catch (_: Exception) { }
             return
         }
-        handler.removeCallbacks(installBack)
-        handler.postDelayed(installBack, 100)
+        // Build 222 (A1): background session blocks press no Back - the
+        // user is in another app and Back would hit that app.
+        if (pressBack) {
+            handler.removeCallbacks(installBack)
+            handler.postDelayed(installBack, 100)
+        }
         handler.removeCallbacks(uninstallOverlayHide)
         handler.postDelayed(uninstallOverlayHide, 3000)
     }
@@ -2259,15 +2469,25 @@ class PowerBlockService : AccessibilityService() {
         sysComponentCache[pkg]?.let { return it }
         val r = try {
             val ai = packageManager.getApplicationInfo(pkg, 0)
-            val isSystem = (ai.flags and ApplicationInfo.FLAG_SYSTEM) != 0
+            val isSystem = (ai.flags and ApplicationInfo.FLAG_SYSTEM) != 0 ||
+                (ai.flags and ApplicationInfo.FLAG_UPDATED_SYSTEM_APP) != 0
             // Build 205 (audit B): no longer every launcher-less system
-            // app. A true phone component (gestures, smart board) has
-            // no MAIN activity at all; a hidden-but-openable system app
-            // has one and is NOT whitelisted by this rule.
-            val hasMain = packageManager.queryIntentActivities(
+            // app - a hidden-but-openable system app is NOT whitelisted.
+            // Build 222: but a true phone component can still declare a
+            // MAIN activity (internal entry point) and was wrongly
+            // blocked. It counts as a component when it has no launcher
+            // icon and every MAIN activity is non-exported or lacks
+            // CATEGORY_DEFAULT (not normally openable by the user); an
+            // exported MAIN+DEFAULT activity stays openable = blocked.
+            val mains = packageManager.queryIntentActivities(
                 Intent(Intent.ACTION_MAIN).setPackage(pkg), 0
-            ).isNotEmpty()
-            isSystem && !resolveLaunchablePkgs().contains(pkg) && !hasMain
+            )
+            val openableMain = mains.any { ri ->
+                val exported = try { ri.activityInfo?.exported == true } catch (_: Exception) { false }
+                val cats = try { ri.filter?.categories } catch (_: Exception) { null }
+                exported && (cats == null || cats.contains(Intent.CATEGORY_DEFAULT))
+            }
+            isSystem && !resolveLaunchablePkgs().contains(pkg) && !openableMain
         } catch (e: Exception) { false }
         if (sysComponentCache.size > 300) sysComponentCache.clear()
         sysComponentCache[pkg] = r
@@ -2281,11 +2501,19 @@ class PowerBlockService : AccessibilityService() {
      * sideloaded app whose package name merely contains one of those words
      * can no longer slip through. Real launchers are still allowed by the
      * CATEGORY_HOME check, which runs before those rules. */
+    private val systemAppCache = HashMap<String, Boolean>()
     private fun isSystemApp(pkg: String): Boolean {
-        return try {
+        // Build 222: cached (the OEM uninstall branch asks on system-app
+        // events) and updated system apps count as system apps.
+        systemAppCache[pkg]?.let { return it }
+        val r = try {
             val ai = packageManager.getApplicationInfo(pkg, 0)
-            (ai.flags and ApplicationInfo.FLAG_SYSTEM) != 0
+            (ai.flags and ApplicationInfo.FLAG_SYSTEM) != 0 ||
+                (ai.flags and ApplicationInfo.FLAG_UPDATED_SYSTEM_APP) != 0
         } catch (e: Exception) { false }
+        if (systemAppCache.size > 300) systemAppCache.clear()
+        systemAppCache[pkg] = r
+        return r
     }
 
     /** The default dialer package (cached): calls must always work. */
@@ -2386,6 +2614,10 @@ class PowerBlockService : AccessibilityService() {
         try {
             val now = SystemClock.uptimeMillis()
             rollUsageDay(now)
+            // Build 222 (A1): even with no accessibility events (static
+            // screen), a background-staged Play Store install is checked
+            // on this 30 s ticker (throttled inside).
+            maybeCheckBackgroundInstallSessions()
             // Build 221: lower the daily-limit overlay once the limit
             // no longer applies (midnight reset, limit raised). Before
             // it stayed up while the user sat on the blocked app -
@@ -3699,77 +3931,121 @@ class PowerBlockService : AccessibilityService() {
         }
         if (!looksLikeSearch(e)) return
         // the keyboard must appear first: only act once the user types
-        if (!focusedSearchFieldHasText()) return
+        if (!focusedSearchFieldHasText(e)) return
         // in-chat / in-channel search shows a "1 of 5" match counter — allowed
-        if (isInChatSearch()) return
+        if (isInChatSearch(e)) return
         if (now - lastMsgAction < 500) return
         lastMsgAction = now
-        clearFocusedSearchField() // erase the query so the next search starts empty
+        clearFocusedSearchField(e) // erase the query so the next search starts empty
         Extra.logAttempt(this, "msgsearch", e.packageName?.toString() ?: "")
         performGlobalAction(GLOBAL_ACTION_BACK)
     }
 
-    /** Runs [block] with the focused search field (if any); the node is recycled after. */
-    private fun withFocusedSearchField(block: (AccessibilityNodeInfo) -> Unit) {
+    /** Build 222 (A2): roots of every window belonging to the event's
+     * package - the event window first, then the app's other panes /
+     * dialogs. rootInActiveWindow alone is the OTHER pane in split
+     * screen, so the in-chat exclusion and the focused-field check
+     * missed (or read the wrong app) there. Windows of other packages
+     * are never included, so another pane's chat cannot veto this
+     * pane's search block. Caller recycles every root. */
+    private fun eventPackageRoots(e: AccessibilityEvent): List<AccessibilityNodeInfo> {
+        val pkg = e.packageName?.toString()
+        val roots = ArrayList<AccessibilityNodeInfo>()
+        eventWindowRoot(e)?.let { roots.add(it) }
         try {
-            val root = rootInActiveWindow ?: return
-            try {
-                val focused = root.findFocus(AccessibilityNodeInfo.FOCUS_INPUT) ?: return
+            for (w in windows ?: emptyList()) {
+                val wr = try { w.root } catch (_: Exception) { null }
+                try {
+                    if (wr != null && pkg != null &&
+                        wr.packageName?.toString() == pkg
+                    ) roots.add(wr) else wr?.recycle()
+                } catch (_: Exception) {
+                    try { wr?.recycle() } catch (_: Exception) { }
+                } finally {
+                    try { w.recycle() } catch (_: Exception) { }
+                }
+            }
+        } catch (_: Exception) { }
+        return roots
+    }
+
+    private fun recycleRoots(roots: List<AccessibilityNodeInfo>) {
+        for (r in roots) {
+            try { r.recycle() } catch (_: Exception) { }
+        }
+    }
+
+    /** Runs [block] with the focused search field (if any) in any of the
+     * event package's windows; nodes are recycled after. */
+    private fun withFocusedSearchField(e: AccessibilityEvent, block: (AccessibilityNodeInfo) -> Unit) {
+        val roots = eventPackageRoots(e)
+        try {
+            for (root in roots) {
+                val focused = try {
+                    root.findFocus(AccessibilityNodeInfo.FOCUS_INPUT)
+                } catch (_: Exception) { null } ?: continue
                 try {
                     val isEdit = (focused.className?.toString() ?: "").contains("EditText")
                     val hint = focused.hintText?.toString() ?: ""
-                    if (!isEdit || !hint.lowercase().contains("search")) return
-                    block(focused)
+                    if (isEdit && hint.lowercase().contains("search")) {
+                        block(focused)
+                        return
+                    }
                 } finally {
                     try { focused.recycle() } catch (_: Exception) { }
                 }
-            } finally {
-                try { root.recycle() } catch (_: Exception) { }
             }
         } catch (ex: Exception) {
             Log.e(TAG, "focused search field failed", ex)
+        } finally {
+            recycleRoots(roots)
         }
     }
 
     /** True if the focused search field already has typed text in it. */
-    private fun focusedSearchFieldHasText(): Boolean {
+    private fun focusedSearchFieldHasText(e: AccessibilityEvent): Boolean {
         var hasText = false
-        withFocusedSearchField { hasText = !it.text.isNullOrEmpty() }
+        withFocusedSearchField(e) { hasText = !it.text.isNullOrEmpty() }
         return hasText
     }
 
     /** Clears the focused search field (if any) via ACTION_SET_TEXT with "". */
-    private fun clearFocusedSearchField() {
-        withFocusedSearchField {
+    private fun clearFocusedSearchField(e: AccessibilityEvent) {
+        withFocusedSearchField(e) {
             val args = Bundle()
             args.putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, "")
             it.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args)
         }
     }
 
-    /** True if the current search is inside a chat/channel: it shows a "1 of 5" match counter. */
-    private fun isInChatSearch(): Boolean {
-        return try {
-            val root = rootInActiveWindow ?: return false
-            try {
-                val nodes = root.findAccessibilityNodeInfosByText(" of ")
+    /** True if the current search is inside a chat/channel: it shows a
+     * "1 of 5" match counter. Build 222 (A2): checked in every window
+     * of the event's package, so the exclusion holds in either split
+     * pane and when the counter sits in a separate dialog window. */
+    private fun isInChatSearch(e: AccessibilityEvent): Boolean {
+        val roots = eventPackageRoots(e)
+        try {
+            val re = Regex("^\\d+ of \\d+$")
+            for (root in roots) {
+                val nodes = try {
+                    root.findAccessibilityNodeInfosByText(" of ")
+                } catch (_: Exception) { continue }
                 try {
-                    val re = Regex("^\\d+ of \\d+$")
                     for (n in nodes) {
                         val t = n.text?.toString()?.trim() ?: ""
                         if (re.matches(t)) return true
                     }
-                    false
                 } finally {
                     for (n in nodes) {
                         try { n.recycle() } catch (_: Exception) { }
                     }
                 }
-            } finally {
-                try { root.recycle() } catch (_: Exception) { }
             }
+            return false
         } catch (ex: Exception) {
-            false
+            return false
+        } finally {
+            recycleRoots(roots)
         }
     }
 
@@ -3786,23 +4062,10 @@ class PowerBlockService : AccessibilityService() {
             val cls = (e.className?.toString() ?: "").lowercase()
             if (cls.contains("search")) return true
         }
-        return try {
-            val root = rootInActiveWindow ?: return false
-            try {
-                val focused = root.findFocus(AccessibilityNodeInfo.FOCUS_INPUT) ?: return false
-                try {
-                    val isEdit = (focused.className?.toString() ?: "").contains("EditText")
-                    val hint = focused.hintText?.toString() ?: ""
-                    isEdit && hint.lowercase().contains("search")
-                } finally {
-                    try { focused.recycle() } catch (_: Exception) { }
-                }
-            } finally {
-                try { root.recycle() } catch (_: Exception) { }
-            }
-        } catch (ex: Exception) {
-            false
-        }
+        // Build 222 (A2): focused field in any window of this package.
+        var found = false
+        withFocusedSearchField(e) { found = true }
+        return found
     }
 
     /**
@@ -3811,37 +4074,39 @@ class PowerBlockService : AccessibilityService() {
      * inside messaging tabs (e.g. Facebook Lite's Messages tab with its notes
      * row), where a Back press would kick the user out of their chats.
      */
-    private fun isChatScreen(): Boolean {
-        return try {
-            val root = rootInActiveWindow ?: return false
+    private fun isChatScreen(e: AccessibilityEvent): Boolean {
+        // Build 222 (A2): the event package's windows, not only the
+        // active window - a chat pane beside another app still counts,
+        // and the other app's pane cannot fake the exclusion.
+        val roots = eventPackageRoots(e)
+        try {
             val screenH = resources.displayMetrics.heightPixels
-            var found = false
-            try {
+            for (root in roots) {
                 for (marker in listOf("Messages", "Chats")) {
-                    val nodes = root.findAccessibilityNodeInfosByText(marker)
-                    for (n in nodes) {
-                        try {
+                    val nodes = try {
+                        root.findAccessibilityNodeInfosByText(marker)
+                    } catch (_: Exception) { continue }
+                    try {
+                        for (n in nodes) {
                             val t = n.text?.toString()?.trim() ?: ""
                             if (t.equals(marker, ignoreCase = true)) {
                                 val r = Rect()
-                                n.getBoundsInScreen(r)
-                                if (r.top >= 0 && r.top < screenH * 0.20) {
-                                    found = true
-                                    break
-                                }
+                                try { n.getBoundsInScreen(r) } catch (_: Exception) { }
+                                if (r.top >= 0 && r.top < screenH * 0.20) return true
                             }
-                        } finally {
+                        }
+                    } finally {
+                        for (n in nodes) {
                             try { n.recycle() } catch (_: Exception) { }
                         }
                     }
-                    if (found) break
                 }
-            } finally {
-                try { root.recycle() } catch (_: Exception) { }
             }
-            found
+            return false
         } catch (ex: Exception) {
-            false
+            return false
+        } finally {
+            recycleRoots(roots)
         }
     }
 
@@ -3864,7 +4129,7 @@ class PowerBlockService : AccessibilityService() {
      * front: they are never a Reels feed.
      */
     private fun looksLikeReels(e: AccessibilityEvent): Boolean {
-        if (isChatScreen()) return false
+        if (isChatScreen(e)) return false
         val pkg = e.packageName?.toString() ?: ""
         val cls = (e.className?.toString() ?: "").lowercase()
         // a messaging screen is never a Reels feed (the event's own class —
