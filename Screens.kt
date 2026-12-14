@@ -3114,6 +3114,8 @@ class SettingsScreen(private val a: MainActivity) {
                 Store.settings(a).edit().putBoolean("vpn_consent_prev_site", Extra.siteOn(a)).apply()
                 try { Store.settings(a).edit().putBoolean("art_keep_once", true).apply()
                     a.startActivityForResult(pi, REQ_VPN_CONSENT) } catch (e: Exception) {
+                    // Build 221: clear the one-shot flag on failure
+                    Store.settings(a).edit().putBoolean("art_keep_once", false).apply()
                     a.toast(L.t("Could not open the VPN permission screen", "VPN অনুমতির স্ক্রিন খোলা যায়নি"))
                 }
             }

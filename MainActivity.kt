@@ -78,7 +78,14 @@ class MainActivity : Activity() {
         // must not leave it revealed on the next start
         try {
             Extra.setArtRevealed(this, false)
-            Store.settings(this).edit().putBoolean("art_changing", false).apply()
+            // Build 221: a stale art_keep_once (process death during
+            // the VPN consent dialog, or a failed launch) must not
+            // survive into this start - the first onPause would
+            // consume it and leave the secret section revealed.
+            Store.settings(this).edit()
+                .putBoolean("art_changing", false)
+                .putBoolean("art_keep_once", false)
+                .apply()
         } catch (_: Exception) { }
         L.load(this)
         C.load(this)
@@ -124,6 +131,9 @@ class MainActivity : Activity() {
     override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
         super.onActivityResult(requestCode, resultCode, data)
         if (requestCode == REQ_VPN_CONSENT) {
+            // Build 221: the consent round-trip is over; the one-shot
+            // flag must not linger into a later pause.
+            Store.settings(this).edit().putBoolean("art_keep_once", false).apply()
             if (resultCode == RESULT_OK) {
                 SiteBlockService.sync(this)
                 toast(L.t("Site block is ready — it starts with the next lock", "সাইট ব্লক প্রস্তুত — পরের লক থেকে চালু হবে"))

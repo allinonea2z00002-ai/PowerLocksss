@@ -158,6 +158,10 @@ class PowerBlockService : AccessibilityService() {
     private var imePkg: String? = null
     private var imeCheckedAt = 0L
     private var limitBlockActive = false // the overlay is up for a daily limit (no lock needed)
+    // Build 221: which package the DAILY-LIMIT overlay is up for
+    // (limitBlockActive is shared with other guards, so it alone
+    // cannot tell the midnight tick what may be lowered).
+    private var dailyLimitOverlayPkg: String? = null
     private var blockMsg = "" // the user's own message on the block screen
 
 
@@ -2347,20 +2351,52 @@ class PowerBlockService : AccessibilityService() {
      */
     private val limitTicker = Runnable { limitTick() }
 
+    /** Build 221 (serious batch 4): midnight roll-over. A foreground
+     * slice spanning midnight is SPLIT: seconds before midnight go
+     * to the old day, seconds after to the new day. Before, the
+     * whole slice was added to the new day, so yesterday evening's
+     * usage ate into today's daily limit. The live slice restarts
+     * at [now] (the after-midnight part is already persisted and
+     * reloaded into usageToday). */
+    private fun rollUsageDay(now: Long) {
+        val day = Store.dayKey(this, 0) // build 216
+        if (day == usageDay) return
+        val prev = usagePkg
+        if (prev != null && usageSince > 0) {
+            val totalSecs = (now - usageSince) / 1000
+            if (totalSecs > 0) {
+                val realNow = Store.realNow(this)
+                val midnight = Store.dayStart(realNow, 0)
+                val sliceStartReal = realNow - (now - usageSince)
+                val beforeSecs = ((midnight - sliceStartReal) / 1000)
+                    .coerceIn(0L, totalSecs)
+                val afterSecs = totalSecs - beforeSecs
+                if (beforeSecs > 0 && usageDay.isNotEmpty())
+                    Extra.addUsageForDay(this, prev, beforeSecs, usageDay)
+                if (afterSecs > 0) Extra.addUsage(this, prev, afterSecs)
+            }
+            usageSince = now
+        }
+        usageDay = day
+        usageToday.clear()
+        usageToday.putAll(Extra.usageTodayAll(this))
+    }
+
     private fun limitTick() {
         try {
             val now = SystemClock.uptimeMillis()
-            val day = Store.dayKey(this, 0) // build 216
-            if (day != usageDay) {
-                val prev = usagePkg
-                if (prev != null) {
-                    val secs = (now - usageSince) / 1000
-                    if (secs > 0) Extra.addUsage(this, prev, secs)
-                    usageSince = now
-                }
-                usageDay = day
-                usageToday.clear()
-                usageToday.putAll(Extra.usageTodayAll(this))
+            rollUsageDay(now)
+            // Build 221: lower the daily-limit overlay once the limit
+            // no longer applies (midnight reset, limit raised). Before
+            // it stayed up while the user sat on the blocked app -
+            // the hide branches required leaving the app first.
+            val dlPkg = dailyLimitOverlayPkg
+            if (dlPkg != null && isBlockOverlayAttached() && !protecting() &&
+                !limitReached(dlPkg)
+            ) {
+                hideBlockOverlay()
+                limitBlockActive = false
+                dailyLimitOverlayPkg = null
             }
             val pm = getSystemService(Context.POWER_SERVICE) as android.os.PowerManager
             if (!pm.isInteractive) {
@@ -2380,6 +2416,7 @@ class PowerBlockService : AccessibilityService() {
                     !isBlockOverlayAttached()
                 ) {
                     limitBlockActive = true
+                    dailyLimitOverlayPkg = cur
                     showBlockOverlay(
                         cur,
                         L.t("Daily limit reached — opens again tomorrow", "দৈনিক লিমিট শেষ — আগামীকাল আবার খুলবে")
@@ -2440,12 +2477,7 @@ class PowerBlockService : AccessibilityService() {
             if (pkg.contains("systemui") || pkg == packageName || pkg.contains("permissioncontroller")) return
             if (pkg == currentImePackage()) return
             val now = SystemClock.uptimeMillis()
-            val day = Store.dayKey(this, 0) // build 216
-            if (day != usageDay) {
-                usageDay = day
-                usageToday.clear()
-                usageToday.putAll(Extra.usageTodayAll(this))
-            }
+            rollUsageDay(now) // build 221: split a midnight-spanning slice
             val prev = usagePkg
             if (prev != null && prev != pkg) {
                 val secs = (now - usageSince) / 1000
@@ -2479,6 +2511,7 @@ class PowerBlockService : AccessibilityService() {
         lastBlockPkg = pkg
         lastBlockAt = now
         limitBlockActive = true
+        dailyLimitOverlayPkg = pkg // build 221
         showBlockOverlay(pkg, L.t("Daily limit reached — opens again tomorrow", "দৈনিক লিমিট শেষ — আগামীকাল আবার খুলবে"))
         Extra.logAttempt(this, "limit", pkg)
     }
@@ -2613,6 +2646,7 @@ class PowerBlockService : AccessibilityService() {
             blockOverlayAttached = false
             blockedPkg = null
             limitBlockActive = false
+            dailyLimitOverlayPkg = null // build 221
             resetSiteCheckDedup()
             return
         }
@@ -2634,6 +2668,7 @@ class PowerBlockService : AccessibilityService() {
             blockOverlayAttached = false
             blockedPkg = null
             limitBlockActive = false
+            dailyLimitOverlayPkg = null // build 221
             resetSiteCheckDedup()
         } catch (ex: Exception) {
             Log.e(TAG, "hideBlockOverlay failed", ex)

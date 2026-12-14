@@ -88,7 +88,8 @@ object Routine {
         if (!on && Store.realTimeTrusted(ctx)) {
             val yday = Store.realDayKey(ctx, 1)
             if (!settled(ctx).containsKey(yday)) {
-                val snap = snapshotFor(ctx, yday)
+                val existingIds = list(ctx).map { it.id }.toSet() // build 221
+                val snap = snapshotFor(ctx, yday)?.filter { it in existingIds }
                 val full = !snap.isNullOrEmpty() && snap.all { it in doneIds(ctx, yday) }
                 markSettled(ctx, yday, if (full) "full" else "off")
             }
@@ -266,7 +267,18 @@ object Routine {
         val now = Store.realNow(ctx)
         val cutoff = Store.dayStart(now, 0) + 20 * 60 * 60_000L
         val eligible = tasks.filter { it.createdAt <= 0L || it.createdAt < cutoff || Store.dayKeyFor(it.createdAt) < day }.map { it.id }
-        val ids = ((map[day] ?: emptyList()) + eligible).distinct()
+        // Build 221 (serious batch 4): a DELETED task must not trigger
+        // tomorrow's consequence. The union kept deleted ids in
+        // today's snapshot forever, so removing a task (allowed
+        // whenever no lock runs) still fired the lock next morning.
+        // Today's snapshot now keeps only ids that still exist;
+        // checkDayEnd likewise judges only still-existing tasks, so
+        // deleting next morning also forgives. Trade-off: deleting a
+        // missed task before the morning check evades that day's
+        // consequence - accepted, because a task the user removed
+        // must never punish them.
+        val existing = tasks.map { it.id }.toSet()
+        val ids = (((map[day] ?: emptyList()).filter { it in existing }) + eligible).distinct()
         if (map[day] == ids) return
         map[day] = ids.toMutableList()
         saveIdMap(ctx, KEY_SNAP, map)
@@ -341,6 +353,7 @@ object Routine {
             }
             val timeWasUnknown = Store.settings(ctx).getBoolean(KEY_TIME_UNKNOWN, false)
             val tasks = list(ctx)
+            val existingIds = tasks.map { it.id }.toSet() // build 221: deleted tasks never count
             snapshotToday(ctx, tasks)
             val now = Store.realNow(ctx)
             val morning = now - Store.dayStart(now, 0) <= FIRE_WINDOW_MS
@@ -351,7 +364,7 @@ object Routine {
             for (day in snapMap.keys.sorted()) {
                 if (day >= Store.realDayKey(ctx, 0) || settledMap.containsKey(day)) continue
                 if (day == Store.realDayKey(ctx, 1)) continue // handled below (may fire)
-                val snapOld = snapMap[day]
+                val snapOld = snapMap[day]?.filter { it in existingIds }
                 if (snapOld.isNullOrEmpty()) markSettled(ctx, day, "off")
                 else {
                     val doneOld = doneIds(ctx, day)
@@ -378,7 +391,7 @@ object Routine {
             if (settled(ctx).containsKey(yday)) return
             // No snapshot for yesterday means we cannot prove tasks existed
             // then (routine was off, or no tasks yet): never fire on a guess.
-            val snap = snapshotFor(ctx, yday)
+            val snap = snapshotFor(ctx, yday)?.filter { it in existingIds }
             if (snap.isNullOrEmpty()) {
                 // still settle after the window so accounting is not lost
                 if (!morning) markSettled(ctx, yday, "off")

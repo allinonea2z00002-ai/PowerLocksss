@@ -318,12 +318,16 @@ object FocusSound {
     }
 
     /** Halts every stream (audio-focus loss). Playback wishes are kept, so a
-     * focus regain can resume via [resumeAll]. */
-    private fun haltAll() {
+     * focus regain can resume via [resumeAll].
+     * Build 221 (serious batch 4): on a TRANSIENT loss (a phone call)
+     * the focus request must NOT be abandoned - abandoning it meant
+     * the system never sent AUDIOFOCUS_GAIN when the call ended, so
+     * the sound never resumed. Only a permanent loss abandons. */
+    private fun haltAll(abandonFocus: Boolean) {
         for ((_, st) in streams) st.halt()
         streams.clear()
         singleChoice = OFF
-        abandonFocusIfIdle()
+        if (abandonFocus) abandonFocusIfIdle()
     }
 
     /** Restarts whatever was playing before a focus loss: the mix first,
@@ -359,8 +363,14 @@ object FocusSound {
                 .setWillPauseWhenDucked(false)
                 .setOnAudioFocusChangeListener({ change ->
                     when (change) {
-                        AudioManager.AUDIOFOCUS_LOSS, AudioManager.AUDIOFOCUS_LOSS_TRANSIENT -> {
-                            synchronized(this) { haltAll() }
+                        AudioManager.AUDIOFOCUS_LOSS -> {
+                            synchronized(this) { haltAll(abandonFocus = true) }
+                        }
+                        AudioManager.AUDIOFOCUS_LOSS_TRANSIENT -> {
+                            // e.g. a call: keep the focus request so
+                            // AUDIOFOCUS_GAIN arrives afterwards and
+                            // resumeAll restarts the sound (build 221)
+                            synchronized(this) { haltAll(abandonFocus = false) }
                         }
                         // Another app wants the stage briefly: duck our
                         // own sound instead of stopping it.

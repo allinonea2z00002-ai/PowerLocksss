@@ -100,7 +100,7 @@ object Extra {
 
     /** Build number, bumped on every push — shown in Settings so the user can
      * confirm which build is installed. A String because L.num takes a String. */
-    const val BUILD_ID = "220"
+    const val BUILD_ID = "221"
 
     // ---------- extend time (never reduce) ----------
 
@@ -424,11 +424,16 @@ object Extra {
     private fun usagePrefs(ctx: Context) = ctx.getSharedPreferences("usage", Context.MODE_PRIVATE)
 
     /** Add foreground seconds for one app today (prunes days older than 30). */
-    fun addUsage(ctx: Context, pkg: String, seconds: Long) {
+    fun addUsage(ctx: Context, pkg: String, seconds: Long) =
+        addUsageForDay(ctx, pkg, seconds, Store.dayKey(ctx, 0))
+
+    /** Build 221 (serious batch 4): add usage to a SPECIFIC day, so a
+     * foreground slice spanning midnight can be split - the part
+     * before midnight belongs to yesterday, not today. */
+    fun addUsageForDay(ctx: Context, pkg: String, seconds: Long, day: String) {
         if (seconds <= 0) return
         try {
             val p = usagePrefs(ctx)
-            val day = Store.dayKey(ctx, 0) // build 216: real-time day
             val obj = JSONObject(p.getString("u_$day", "{}"))
             obj.put(pkg, obj.optLong(pkg, 0) + seconds)
             val e = p.edit().putString("u_$day", obj.toString())
@@ -1969,6 +1974,10 @@ fun MainActivity.siteBlockCard(): View {
                         startActivityForResult(pi, REQ_VPN_CONSENT)
                     } catch (e: Exception) {
                         Log.e(TAG, "vpn consent launch failed", e)
+                        // Build 221: clear the one-shot flag - left set,
+                        // the next onPause would consume it and NOT
+                        // re-hide the secret section.
+                        Store.settings(this).edit().putBoolean("art_keep_once", false).apply()
                         Extra.setSiteOn(this, false)
                         sw.setCheckedImmediate(false)
                         toast(L.t("Could not open the VPN permission screen", "VPN অনুমতির স্ক্রিন খোলা যায়নি"))
