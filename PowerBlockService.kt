@@ -1747,9 +1747,14 @@ class PowerBlockService : AccessibilityService() {
                 val clicked = normaliseName(
                     (e.text.joinToString(" ") + " " + (e.contentDescription ?: "")).trim()
                 )
-                val isInstallTap = (clicked.contains("install") || clicked.contains("ইনস্টল")) &&
-                    !clicked.contains("uninstall") && !clicked.contains("আনইনস্টল") &&
-                    !clicked.contains("update") && !clicked.contains("আপডেট")
+                // Bengali literals go through normaliseName too: it
+                // strips vowel signs, so raw literals would never match.
+                val isInstallTap = (clicked.contains("install") ||
+                    clicked.contains(normaliseName("ইনস্টল"))) &&
+                    !clicked.contains("uninstall") &&
+                    !clicked.contains(normaliseName("আনইনস্টল")) &&
+                    !clicked.contains("update") &&
+                    !clicked.contains(normaliseName("আপডেট"))
                 if (!isInstallTap) return
                 blockInstall("com.android.vending", "New app (Play Store)")
                 // The session is staged after the tap: re-check as it
