@@ -203,6 +203,8 @@ fun Context.section(t: String): TextView {
 
 fun Context.primaryBtn(label: String): TextView {
     val v = tv(label, 16f, C.onPrimary, 1)
+    v.contentDescription = label // build 203 (audit B): TalkBack
+    v.isClickable = true
     v.gravity = Gravity.CENTER
     val g = GradientDrawable(GradientDrawable.Orientation.LEFT_RIGHT, intArrayOf(C.primary, C.mint))
     g.cornerRadius = dp(16).toFloat()
@@ -213,6 +215,8 @@ fun Context.primaryBtn(label: String): TextView {
 
 fun Context.outlineBtn(label: String, color: Int): TextView {
     val v = tv(label, 15f, color, 1)
+    v.contentDescription = label
+    v.isClickable = true
     v.gravity = Gravity.CENTER
     v.background = withRipple(rounded(Color.TRANSPARENT, dp(16).toFloat(), color, dp(1)))
     v.pressFeedback()
@@ -234,6 +238,8 @@ fun Context.styleChip(v: TextView, selected: Boolean) {
 
 fun Context.chip(label: String, selected: Boolean): TextView {
     val v = tv(label, 15f, C.textSoft, 1)
+    v.contentDescription = label
+    v.isClickable = true
     v.gravity = Gravity.CENTER
     v.setPadding(dp(6), dp(14), dp(6), dp(14))
     styleChip(v, selected)
@@ -253,6 +259,7 @@ fun Context.bigButton(kind: Ic, label: String, fill: Int, fg: Int, stroke: Int =
     t.letterSpacing = 0.04f
     b.addView(t)
     b.isClickable = true
+    b.contentDescription = label // TalkBack: icon+label button
     b.pressFeedback()
     return b
 }
@@ -278,6 +285,8 @@ fun Context.row(title: String, sub: String? = null, trailing: View? = null, onCl
     if (onClick != null) {
         r.setOnClickListener { onClick() }
         r.background = withRipple(ColorDrawable(Color.TRANSPARENT))
+        r.contentDescription = title // TalkBack
+        r.isClickable = true
     }
     return r
 }
@@ -295,8 +304,42 @@ fun Context.edit(hint: String, number: Boolean): EditText {
     return e
 }
 
-fun Context.dlg(): AlertDialog.Builder =
-    AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert)
+/**
+ * Build 203 (audit B): double-tap used to stack the same dialog twice.
+ * A second show() within 700 ms while the first dialog is still up
+ * returns the first dialog instead of stacking another. Later,
+ * deliberate nested dialogs (confirm-over-editor) still work.
+ */
+class GuardedDialogBuilder(ctx: Context) :
+    AlertDialog.Builder(ctx, android.R.style.Theme_DeviceDefault_Dialog_Alert) {
+    override fun show(): AlertDialog {
+        val now = android.os.SystemClock.uptimeMillis()
+        val prev = lastDialog?.get()
+        if (prev != null && prev.isShowing && now - lastShowAt < 700) return prev
+        val d = super.show()
+        lastDialog = java.lang.ref.WeakReference(d)
+        lastShowAt = now
+        return d
+    }
+    companion object {
+        private var lastDialog: java.lang.ref.WeakReference<AlertDialog>? = null
+        private var lastShowAt = 0L
+    }
+}
+
+fun Context.dlg(): AlertDialog.Builder = GuardedDialogBuilder(this)
+
+/**
+ * Build 203 (audit B): typed-input dialogs used to close on a validation
+ * error, losing what the user typed. With this, the positive button
+ * runs [block] and the dialog only closes when it returns true.
+ * Usage: setPositiveButton(label, null), show(), then this.
+ */
+fun AlertDialog.onPositiveKeepOpen(block: () -> Boolean) {
+    getButton(AlertDialog.BUTTON_POSITIVE)?.setOnClickListener {
+        if (block()) dismiss()
+    }
+}
 
 fun Context.page(): Pair<ScrollView, LinearLayout> {
     val sv = ScrollView(this)
@@ -942,6 +985,8 @@ class PremiumSwitch(ctx: Context) : View(ctx) {
 
     init {
         isClickable = true
+        isFocusable = true
+        contentDescription = "Switch, off" // build 203: TalkBack state
         setOnClickListener { setChecked(!checked) }
     }
 
@@ -952,12 +997,14 @@ class PremiumSwitch(ctx: Context) : View(ctx) {
         anim = null
         checked = v
         f = if (v) 1f else 0f
+        contentDescription = if (v) "Switch, on" else "Switch, off"
         invalidate()
     }
 
     private fun setChecked(v: Boolean) {
         if (checked == v) return
         checked = v
+        contentDescription = if (v) "Switch, on" else "Switch, off"
         anim?.cancel()
         val an = ValueAnimator.ofFloat(f, if (v) 1f else 0f)
         an.duration = Motion.MED

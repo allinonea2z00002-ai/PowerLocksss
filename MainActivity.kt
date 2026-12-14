@@ -140,7 +140,7 @@ class MainActivity : Activity() {
                 Extra.setSiteOn(this, prev)
                 toast(L.t("Site block needs VPN permission", "সাইট ব্লকের জন্য VPN অনুমতি দরকার"))
             }
-            if (tab == 3) go(3, false)
+            go(tab, false) // build 203: redraw whichever tab asked, site section included
         }
         if (requestCode == REQ_PDF_ADD) {
             if (resultCode == RESULT_OK) {
@@ -212,7 +212,26 @@ class MainActivity : Activity() {
         super.onResume()
         Dnd.restoreIfPending(this) // back from system Settings: DND access may have just been re-granted
         handler.post(ticker)
-        if (tab == 3) go(3, false) // refresh permission status after returning from system settings
+        // Build 203 (audit B): returning from system Settings used to
+        // leave stale permission/lock state on most tabs. Refresh the
+        // stateful tabs (scroll position is preserved by go()).
+        if (tab == 1 || tab == 3 || tab == 4) go(tab, false)
+        home?.tick()
+    }
+
+    /** Build 203 (audit B): a just-granted permission resumes its work. */
+    override fun onRequestPermissionsResult(requestCode: Int, permissions: Array<out String>, grantResults: IntArray) {
+        super.onRequestPermissionsResult(requestCode, permissions, grantResults)
+        try {
+            if (Perm.locationOn(this)) {
+                PlaceWatcher.checkNow(this)
+                PlaceWatcher.checkUnlockNow(this)
+            }
+            if (tab == 1 || tab == 3 || tab == 4) go(tab, false)
+            home?.tick()
+        } catch (e: Exception) {
+            Log.e(TAG, "permission result handling failed", e)
+        }
     }
 
     override fun onPause() {
@@ -222,10 +241,17 @@ class MainActivity : Activity() {
         // person who opens Settings. (Also fires for the one-time VPN
         // consent dialog - redraw the art after granting it.)
         try {
-            Extra.setArtRevealed(this, false)
-            // an unfinished art change is cancelled too - otherwise the
-            // pad would stay in set-new-art mode for whoever opens it next
-            Store.settings(this).edit().putBoolean("art_changing", false).apply()
+            // Build 203 (audit B): the VPN-consent dialog also pauses us;
+            // that one pause must not re-hide the site-block section the
+            // user just opened. The consent launchers set art_keep_once.
+            if (Store.settings(this).getBoolean("art_keep_once", false)) {
+                Store.settings(this).edit().putBoolean("art_keep_once", false).apply()
+            } else {
+                Extra.setArtRevealed(this, false)
+                // an unfinished art change is cancelled too - otherwise the
+                // pad would stay in set-new-art mode for whoever opens it next
+                Store.settings(this).edit().putBoolean("art_changing", false).apply()
+            }
         } catch (_: Exception) { }
         handler.removeCallbacks(ticker)
         super.onPause()
@@ -391,6 +417,8 @@ class MainActivity : Activity() {
             val lb = tv(labels[i], 12f, C.muted, 1)
             lb.gravity = Gravity.CENTER
             item.addView(lb, lp(WRAP, WRAP, t = dp(4)))
+            item.contentDescription = labels[i] // build 203: TalkBack
+            item.isClickable = true
             item.setOnClickListener { if (tab != i) go(i) }
             item.pressFeedback()
             navItems.add(item)

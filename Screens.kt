@@ -2542,9 +2542,10 @@ class SettingsScreen(private val a: MainActivity) {
                     FocusSound.setChoice(a, ch)
                     if (ch == FocusSound.OFF) {
                         FocusSound.stop()
-                    } else if (Store.isSessionProtecting(a)) {
+                    } else if (Store.isSessionProtecting(a) || Store.isLocProtecting(a)) {
                         // explicit choice: start even on silent/vibrate;
-                        // armed waiting must stay silent
+                        // armed waiting must stay silent. Build 203: a
+                        // location lock counts too, not only a session.
                         FocusSound.startExplicit(a)
                     }
                     refreshMarkers()
@@ -2642,6 +2643,21 @@ class SettingsScreen(private val a: MainActivity) {
 
     fun build(): View {
         val (sv, col) = a.page()
+        // Build 203 (audit B): a refused background service start is
+        // shown here instead of failing silently.
+        val svcFail = Store.serviceStartFailAt(a)
+        if (svcFail > 0 && System.currentTimeMillis() - svcFail < 24 * 3600_000L) {
+            col.addView(
+                a.tv(
+                    L.t(
+                        "⚠ Android refused to start the protection service in the background. Opening the app restarts it; allowing autostart/battery for PowerLock 2 prevents this.",
+                        "⚠ Android পেছনে সুরক্ষা service চালু করতে দেয়নি। অ্যাপ খুললে আবার চালু হবে; PowerLock 2-এর autostart/battery অনুমতি দিলে এটা হবে না।"
+                    ),
+                    13f, C.warn
+                ),
+                lp(MATCH, WRAP, b = a.dp(12))
+            )
+        }
         col.addView(a.tv(L.t("Settings", "সেটিংস"), 24f, C.text, 1), lp(MATCH, WRAP, b = a.dp(14)))
 
         // language: card with two chips (বাংলা | English)
@@ -2988,7 +3004,8 @@ class SettingsScreen(private val a: MainActivity) {
             }
             Store.settings(a).edit().putBoolean("dnd_on", v).apply()
             // apply immediately if a lock is already protecting
-            if (Store.isSessionProtecting(a)) {
+            // (build 203: location lock included)
+            if (Store.isSessionProtecting(a) || Store.isLocProtecting(a)) {
                 if (v) Dnd.apply(a) else Dnd.restore(a)
             }
         }
@@ -3096,7 +3113,8 @@ class SettingsScreen(private val a: MainActivity) {
             val pi = SiteBlockService.prepareIntent(a)
             if (pi != null) {
                 Store.settings(a).edit().putBoolean("vpn_consent_prev_site", Extra.siteOn(a)).apply()
-                try { a.startActivityForResult(pi, REQ_VPN_CONSENT) } catch (e: Exception) {
+                try { Store.settings(a).edit().putBoolean("art_keep_once", true).apply()
+                    a.startActivityForResult(pi, REQ_VPN_CONSENT) } catch (e: Exception) {
                     a.toast(L.t("Could not open the VPN permission screen", "VPN অনুমতির স্ক্রিন খোলা যায়নি"))
                 }
             }

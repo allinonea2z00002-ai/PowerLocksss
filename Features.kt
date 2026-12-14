@@ -98,7 +98,7 @@ object Extra {
 
     /** Build number, bumped on every push — shown in Settings so the user can
      * confirm which build is installed. A String because L.num takes a String. */
-    const val BUILD_ID = "202"
+    const val BUILD_ID = "203"
 
     // ---------- extend time (never reduce) ----------
 
@@ -944,8 +944,24 @@ object Extra {
         return out
     }
 
-    /** All launchable apps (label + icon), loaded once per session: loading ~150 icons is slow. */
+    /** All launchable apps (label + icon): loading ~150 icons is slow,
+     *  so it is cached — but build 203 (audit B) the cache expires
+     *  after 5 minutes, so a newly installed app appears in pickers
+     *  without restarting PowerLock. */
     var appListCache: List<Triple<String, String, Drawable>>? = null
+        set(v) {
+            field = v
+            appListCacheAt = if (v == null) 0L else System.currentTimeMillis()
+        }
+    var appListCacheAt: Long = 0L
+    fun freshAppListCache(): List<Triple<String, String, Drawable>>? {
+        val c = appListCache ?: return null
+        if (System.currentTimeMillis() - appListCacheAt > 5 * 60_000L) {
+            appListCache = null
+            return null
+        }
+        return c
+    }
 
     /** Packages with a Reels / Shorts / Status feed — only these are offered for Reels block. */
     val reelsPackages = setOf(
@@ -1944,6 +1960,7 @@ fun MainActivity.siteBlockCard(): View {
                 if (pi != null) {
                     Store.settings(this).edit().putBoolean("vpn_consent_prev_site", false).apply()
                     try {
+                        Store.settings(this).edit().putBoolean("art_keep_once", true).apply()
                         startActivityForResult(pi, REQ_VPN_CONSENT)
                     } catch (e: Exception) {
                         Log.e(TAG, "vpn consent launch failed", e)
@@ -2908,27 +2925,37 @@ fun MainActivity.focusCard(): View {
 }
 
 private fun MainActivity.appPicker(done: () -> Unit) {
-    val pm = packageManager
-    val intent = Intent(Intent.ACTION_MAIN)
-    intent.addCategory(Intent.CATEGORY_LAUNCHER)
-    val skip = listOf("dialer", "incallui", "emergency", "telecom", "contacts")
-    val apps = ArrayList<Triple<String, String, Drawable>>()
-    val seen = HashSet<String>()
-    try {
-        for (ri in pm.queryIntentActivities(intent, 0)) {
-            val pkg = ri.activityInfo.packageName
-            if (pkg == packageName || !seen.add(pkg)) continue
-            if (skip.any { pkg.contains(it) }) continue
-            apps.add(Triple(pkg, ri.loadLabel(pm).toString(), ri.loadIcon(pm)))
-        }
-    } catch (e: Exception) {
-        Log.e(TAG, "app list failed", e)
-    }
-    apps.sortBy { it.second.lowercase() }
-    if (apps.isEmpty()) {
-        toast(L.t("No apps found", "কোনো অ্যাপ পাওয়া যায়নি"))
+    // Build 203 (audit B): this picker used to load ~150 app icons on
+    // the main thread (UI freeze). Reuse the cached background loader.
+    val cached = Extra.freshAppListCache()
+    if (cached == null) {
+        val loading = dlg()
+            .setTitle(L.t("Loading apps…", "অ্যাপ লোড হচ্ছে…"))
+            .setView(tv(L.t("Please wait…", "একটু অপেক্ষা করুন…"), 14f, C.muted).apply {
+                setPadding(dp(20), dp(16), dp(20), dp(16))
+            })
+            .setCancelable(false)
+            .show()
+        Thread {
+            val loaded = loadLaunchableApps()
+            runOnUiThread {
+                try { loading.dismiss() } catch (_: Exception) { }
+                if (loaded.isEmpty()) {
+                    toast(L.t("No apps found", "কোনো অ্যাপ পাওয়া যায়নি"))
+                } else {
+                    Extra.appListCache = loaded
+                    showFocusAppPicker(loaded, done)
+                }
+            }
+        }.start()
         return
     }
+    showFocusAppPicker(cached, done)
+}
+
+private fun MainActivity.showFocusAppPicker(
+    apps: List<Triple<String, String, Drawable>>, done: () -> Unit
+) {
     val chosen = HashSet<String>(Extra.focusApps(this))
     val list = LinearLayout(this)
     list.orientation = LinearLayout.VERTICAL
@@ -3166,8 +3193,8 @@ fun MainActivity.installAllowCard(): View {
     c.addView(section(L.t("Install allowlist", "ইনস্টল অনুমতি তালিকা")))
     c.addView(
         tv(
-            L.t("Packages listed here can be installed or updated even during a lock. Play Store installs are always allowed. PowerLock itself can never be added — updating it during a lock would remove the lock.",
-                "এখানে থাকা প্যাকেজগুলো লক চলাকালীনও ইনস্টল বা আপডেট করা যাবে। Play Store থেকে ইনস্টল সবসময় চালু থাকে। PowerLock নিজেকে এখানে অ্যাড করা যাবে না — লক চলাকালীন ওটা আপডেট করলে লকটাই শেষ হয়ে যাবে।"),
+            L.t("Packages listed here can be installed or updated even during a lock. New Play Store installs are blocked during a lock; updates are allowed. PowerLock itself can never be added — updating it during a lock would remove the lock.",
+                "এখানে থাকা প্যাকেজগুলো লক চলাকালীনও ইনস্টল বা আপডেট করা যাবে। লক চলাকালীন Play Store থেকে নতুন ইনস্টল আটকানো হয়, আপডেট চলবে। PowerLock নিজেকে এখানে অ্যাড করা যাবে না — লক চলাকালীন ওটা আপডেট করলে লকটাই শেষ হয়ে যাবে।"),
             12f, C.muted
         ),
         lp(MATCH, WRAP, t = dp(4))
@@ -3228,19 +3255,22 @@ fun MainActivity.installAllowCard(): View {
         dlg()
             .setTitle(L.t("Add package", "প্যাকেজ অ্যাড করুন"))
             .setView(body)
-            .setPositiveButton(L.t("Add", "যোগ করুন")) { _, _ ->
+            .setPositiveButton(L.t("Add", "যোগ করুন"), null)
+            .setNegativeButton(L.t("Cancel", "বাতিল করুন"), null)
+            .show()
+            .onPositiveKeepOpen {
                 // recheck at save: dialog may predate the lock
                 if (Store.isActive(this) || Store.isLocProtecting(this)) {
                     toast(L.t("Cannot change while a lock is running", "লক চলাকালীন বদলানো যাবে না"))
-                    return@setPositiveButton
+                    return@onPositiveKeepOpen false
                 }
                 val pkg = input.text.toString().trim().lowercase()
-                if (pkg.isEmpty()) { toast(L.t("Type a package name", "প্যাকেজ নাম লিখুন")); return@setPositiveButton }
+                if (pkg.isEmpty()) { toast(L.t("Type a package name", "প্যাকেজ নাম লিখুন")); return@onPositiveKeepOpen false }
                 if (!pkg.matches(Regex("^[a-z][a-z0-9_]*(\\.[a-z0-9_]+)+$"))) {
                     toast(L.t("Not a valid package name", "সঠিক প্যাকেজ নাম নয়"))
-                    return@setPositiveButton
+                    return@onPositiveKeepOpen false
                 }
-                if (pkg == packageName) { toast(L.t("PowerLock itself cannot be added", "PowerLock নিজেকে অ্যাড করা যাবে না")); return@setPositiveButton }
+                if (pkg == packageName) { toast(L.t("PowerLock itself cannot be added", "PowerLock নিজেকে অ্যাড করা যাবে না")); return@onPositiveKeepOpen false }
                 val newSet = Extra.installAllowApps(this).toMutableSet()
                 newSet.add(pkg)
                 Extra.setInstallAllowApps(this, newSet)
@@ -3258,9 +3288,8 @@ fun MainActivity.installAllowCard(): View {
                     toast(L.t("Added, but without the app name it may not be recognised — add the name too", "যোগ হয়েছে, কিন্তু অ্যাপের নাম ছাড়া চেনা নাও যেতে পারে — নামটাও দিন"))
                 }
                 go(4)
+                true
             }
-            .setNegativeButton(L.t("Cancel", "বাতিল করুন"), null)
-            .show()
     }
     c.addView(add, lp(MATCH, dp(48), t = dp(10)))
     return c
@@ -3281,15 +3310,18 @@ private fun MainActivity.addPackageDialog(mode: String, done: () -> Unit) {
     dlg()
         .setTitle(L.t("Add by package name", "প্যাকেজ নাম দিয়ে অ্যাড করুন"))
         .setView(body)
-        .setPositiveButton(L.t("Add", "যোগ করুন")) { _, _ ->
+        .setPositiveButton(L.t("Add", "যোগ করুন"), null)
+        .setNegativeButton(L.t("Cancel", "বাতিল"), null)
+        .show()
+        .onPositiveKeepOpen {
             val pkg = input.text.toString().trim().lowercase()
             if (pkg.isEmpty()) {
                 toast(L.t("Type a package name", "প্যাকেজ নাম লিখুন"))
-                return@setPositiveButton
+                return@onPositiveKeepOpen false
             }
             if (!pkg.matches(Regex("^[a-z][a-z0-9_]*(\\.[a-z0-9_]+)+$"))) {
                 toast(L.t("Not a valid package name", "সঠিক প্যাকেজ নাম নয়"))
-                return@setPositiveButton
+                return@onPositiveKeepOpen false
             }
             // an app can only be in one list: full block wins over reels block;
             // the search list is independent. While protecting, adding is
@@ -3304,7 +3336,7 @@ private fun MainActivity.addPackageDialog(mode: String, done: () -> Unit) {
                 else -> {
                     if (protecting && pkg in Extra.appBlockFull(this)) {
                         toast(L.t("This app is fully blocked — it cannot be downgraded while a lock runs", "এই অ্যাপ সম্পূর্ণ ব্লক করা — লক চলাকালীন হালকা করা যাবে না"))
-                        return@setPositiveButton
+                        return@onPositiveKeepOpen false
                     }
                     Extra.setAppBlockReels(this, Extra.appBlockReels(this) + pkg)
                     if (!protecting) Extra.setAppBlockFull(this, Extra.appBlockFull(this) - pkg)
@@ -3312,15 +3344,14 @@ private fun MainActivity.addPackageDialog(mode: String, done: () -> Unit) {
             }
             Extra.setManualPackages(this, Extra.manualPackages(this) + pkg)
             done()
+            true
         }
-        .setNegativeButton(L.t("Cancel", "বাতিল"), null)
-        .show()
 }
 
 private fun MainActivity.appBlockPicker(mode: String, addOnly: Boolean, done: () -> Unit) {
     // the app list (with icons) is loaded once per session on a background
     // thread: loading ~150 icons on the main thread froze the UI
-    val cached = Extra.appListCache
+    val cached = Extra.freshAppListCache()
     if (cached != null) {
         showAppBlockPicker(mode, cached, addOnly, done)
         return
@@ -3851,7 +3882,7 @@ fun MainActivity.dailyLimitsCard(): View {
 
 /** Pick an app, then choose its daily limit. Reuses the cached launchable-app list. */
 private fun MainActivity.dailyLimitPicker(done: () -> Unit) {
-    val cached = Extra.appListCache
+    val cached = Extra.freshAppListCache()
     if (cached != null) {
         showDailyLimitPicker(cached, done)
         return
@@ -4055,17 +4086,19 @@ private fun MainActivity.groupEditorDialog(existing: AppGroup?, done: () -> Unit
     val b = dlg()
         .setTitle(if (existing == null) L.t("New group", "নতুন গ্রুপ") else L.t("Edit group", "গ্রুপ সম্পাদনা"))
         .setView(box)
-        .setPositiveButton(L.t("Save", "সংরক্ষণ")) { _, _ ->
+        .setPositiveButton(L.t("Save", "সংরক্ষণ"), null)
+        .setNegativeButton(L.t("Cancel", "বাতিল"), null)
+    val saveBlock: () -> Boolean = {
             val name = nameEt.text.toString().trim()
             if (name.isEmpty()) {
                 toast(L.t("Give the group a name", "গ্রুপের একটা নাম দিন"))
-                return@setPositiveButton
+                return@saveBlock false
             }
             if (existing == null) Extra.addAppGroup(this, name, chosen.toList())
             else Extra.updateAppGroup(this, existing.id, name, chosen.toList())
             done()
+            true
         }
-        .setNegativeButton(L.t("Cancel", "বাতিল"), null)
     if (existing != null) {
         b.setNeutralButton(L.t("Delete", "মুছুন")) { _, _ ->
             dlg()
@@ -4080,12 +4113,12 @@ private fun MainActivity.groupEditorDialog(existing: AppGroup?, done: () -> Unit
                 .show()
         }
     }
-    b.show()
+    b.show().onPositiveKeepOpen(saveBlock)
 }
 
 /** Multi-select app picker for a group. Reuses the cached launchable-app list. */
 private fun MainActivity.groupAppPicker(initial: Set<String>, onSave: (Set<String>) -> Unit) {
-    val cached = Extra.appListCache
+    val cached = Extra.freshAppListCache()
     if (cached != null) {
         showGroupAppPicker(cached, initial, onSave)
         return
@@ -4648,7 +4681,8 @@ private fun MainActivity.appLabelFor(pkg: String): String {
     return try {
         packageManager.getApplicationLabel(packageManager.getApplicationInfo(pkg, 0)).toString()
     } catch (_: Exception) {
-        pkg
+        // build 203: the stored allowlist name is finally read back
+        Extra.installAllowLabel(this, pkg) ?: pkg
     }
 }
 
