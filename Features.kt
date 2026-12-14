@@ -100,7 +100,7 @@ object Extra {
 
     /** Build number, bumped on every push — shown in Settings so the user can
      * confirm which build is installed. A String because L.num takes a String. */
-    const val BUILD_ID = "217"
+    const val BUILD_ID = "218"
 
     // ---------- extend time (never reduce) ----------
 
@@ -547,7 +547,7 @@ object Extra {
         "youporn.com", "brazzers.com", "onlyfans.com", "chaturbate.com", "livejasmin.com"
     )
 
-    fun siteOn(ctx: Context): Boolean = Store.settings(ctx).getBoolean("site_on", false)
+    fun siteOn(ctx: Context): Boolean = Store.safeBool(Store.settings(ctx), "site_on", false)
 
     fun setSiteOn(ctx: Context, on: Boolean) {
         Store.settings(ctx).edit().putBoolean("site_on", on).apply()

@@ -66,6 +66,13 @@ class SiteBlockService : VpnService() {
         @Volatile private var backoffSessionStart = 0L
             private set
 
+        // Build 218: guards ONLY the start/stop decision below.
+        // Never held while calling into Store: Store.finalize holds
+        // the Store lock and calls stopIfRunning, so holding this
+        // lock across Store calls inverted the ordering and could
+        // deadlock lock-end against a heartbeat sync.
+        private val syncLock = Any()
+
         /** Virtual DNS server: the only address routed into the tunnel. */
         private const val DNS_IP = "10.0.0.1"
 
@@ -329,7 +336,9 @@ class SiteBlockService : VpnService() {
          */
         // Build 212 (audit B): start/stop decisions serialised so a
         // heartbeat sync and a lock-end stop cannot race.
-        @Synchronized
+        // Build 218: Store is consulted BEFORE taking syncLock and
+        // the lock is held only for the decision itself (see
+        // syncLock) — no lock-ordering inversion with Store.
         fun sync(ctx: Context, reload: Boolean = false) {
             try {
                 // Build 159: an armed session is not locking yet — no VPN until it engages.
@@ -337,23 +346,25 @@ class SiteBlockService : VpnService() {
                 // returns, the heartbeat sync starts us again. The lock
                 // itself is never touched here.
                 val want = Extra.siteOn(ctx) && Store.isSessionProtecting(ctx) && vpnGranted(ctx)
-                // a NEW lock never inherits the old lock's backoff
-                val sessStart = Store.lock(ctx).getLong("start", 0L)
-                if (sessStart != backoffSessionStart) {
-                    backoffSessionStart = sessStart
-                    failCount = 0; lastFailAt = 0L
-                }
-                // Permanent establish failure: back off heartbeat retries
-                // (max 1 per 5 min after 3 fails; reload/user action bypasses).
-                if (want && !reload && failCount >= 3 &&
-                    System.currentTimeMillis() - lastFailAt < 300_000L) return
-                if (want) {
-                    preloadBlocklist(ctx) // warm the list before the tunnel answers
-                    // only start when not already running: re-starting a
-                    // healthy tunnel every heartbeat could kill it
-                    if (!isRunning || reload) ctx.startForegroundService(Intent(ctx, SiteBlockService::class.java))
-                } else if (isRunning) {
-                    ctx.stopService(Intent(ctx, SiteBlockService::class.java))
+                val sessStart = Store.safeLong(Store.lock(ctx), "start", 0L)
+                if (want) preloadBlocklist(ctx) // warm the list before the tunnel answers
+                synchronized(syncLock) {
+                    // a NEW lock never inherits the old lock's backoff
+                    if (sessStart != backoffSessionStart) {
+                        backoffSessionStart = sessStart
+                        failCount = 0; lastFailAt = 0L
+                    }
+                    // Permanent establish failure: back off heartbeat retries
+                    // (max 1 per 5 min after 3 fails; reload/user action bypasses).
+                    if (want && !reload && failCount >= 3 &&
+                        System.currentTimeMillis() - lastFailAt < 300_000L) return
+                    if (want) {
+                        // only start when not already running: re-starting a
+                        // healthy tunnel every heartbeat could kill it
+                        if (!isRunning || reload) ctx.startForegroundService(Intent(ctx, SiteBlockService::class.java))
+                    } else if (isRunning) {
+                        ctx.stopService(Intent(ctx, SiteBlockService::class.java))
+                    }
                 }
             } catch (e: Exception) {
                 Log.e(TAG, "site block sync failed", e)
@@ -361,10 +372,11 @@ class SiteBlockService : VpnService() {
         }
 
         /** Stop the VPN if it is running. Harmless when it is not. */
-        @Synchronized
         fun stopIfRunning(ctx: Context) {
             try {
-                if (isRunning) ctx.stopService(Intent(ctx, SiteBlockService::class.java))
+                synchronized(syncLock) {
+                    if (isRunning) ctx.stopService(Intent(ctx, SiteBlockService::class.java))
+                }
             } catch (e: Exception) {
                 Log.e(TAG, "site block stop failed", e)
             }

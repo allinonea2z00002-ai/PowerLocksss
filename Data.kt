@@ -61,7 +61,13 @@ object L {
     var bn = true
 
     fun load(ctx: Context) {
-        bn = ctx.getSharedPreferences("settings", Context.MODE_PRIVATE).getString("lang", "bn") == "bn"
+        // Build 218: a corrupt lang value must not kill KeepAlive
+        // before startForeground (audit A9 remainder).
+        bn = try {
+            ctx.getSharedPreferences("settings", Context.MODE_PRIVATE).getString("lang", "bn") == "bn"
+        } catch (e: Exception) {
+            true
+        }
     }
 
     fun t(en: String, bnText: String): String = if (bn) bnText else en
@@ -270,7 +276,7 @@ fun fmtDate(ms: Long): String {
 
 fun statusOf(ctx: Context, active: Boolean, now: Long): PStatus {
     if (active) return PStatus.ACTIVE
-    val last = Store.lock(ctx).getLong("lastDone", 0)
+    val last = Store.safeLong(Store.lock(ctx), "lastDone", 0)
     if (last > 0 && now - last < 30 * 60_000L) return PStatus.COMPLETED
     if (Scheduler.nextStart(ctx, now) != null) return PStatus.SCHEDULED
     return PStatus.READY
@@ -339,7 +345,7 @@ object Dnd {
         }
     }
 
-    fun isOn(ctx: Context): Boolean = Store.settings(ctx).getBoolean("dnd_on", false)
+    fun isOn(ctx: Context): Boolean = Store.safeBool(Store.settings(ctx), "dnd_on", false)
 
     /** Called when a lock starts: silence notifications/calls (alarms still ring). */
     fun apply(ctx: Context) {
@@ -365,7 +371,7 @@ object Dnd {
         try {
             val p = Store.lock(ctx)
             if (!p.contains("dnd_prev")) return
-            val prev = p.getInt("dnd_prev", NotificationManager.INTERRUPTION_FILTER_ALL)
+            val prev = Store.safeInt(p, "dnd_prev", NotificationManager.INTERRUPTION_FILTER_ALL)
                 .coerceIn(NotificationManager.INTERRUPTION_FILTER_ALL, NotificationManager.INTERRUPTION_FILTER_ALARMS)
             val nm = ctx.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
             if (nm.isNotificationPolicyAccessGranted) {
@@ -402,7 +408,7 @@ object Dnd {
             synchronized(dndLock) {
                 // re-check with raw prefs only (no Store lock inside)
                 val p = Store.lock(ctx)
-                if (p.getBoolean("active", false) && p.getBoolean("u_locked", true)) return
+                if (Store.activeFlag(p) && Store.safeBool(p, "u_locked", true)) return
                 restore(ctx)
             }
         } catch (e: Exception) {
@@ -666,7 +672,39 @@ object Store {
         def
     }
 
-    fun soundVib(ctx: Context): Boolean = settings(ctx).getBoolean("sound", true)
+    fun safeInt(p: SharedPreferences, key: String, def: Int): Int = try {
+        p.getInt(key, def)
+    } catch (e: ClassCastException) {
+        Log.e(TAG, "prefs type mismatch: $key", e)
+        try { p.edit().remove(key).apply() } catch (_: Exception) { }
+        def
+    }
+
+    fun safeStringOr(p: SharedPreferences, key: String, def: String): String =
+        safeString(p, key, def) ?: def
+
+    /**
+     * Build 218 (audit A5 remainder): the session "active" flag,
+     * fail-closed. A corrupt (wrong-type) value used to read as
+     * false and silently open the lock. If the flag is corrupt but
+     * session evidence (end/total/checkpoint) exists, the session
+     * is treated as active and the flag is repaired; finalize will
+     * still end it normally if its time is really over.
+     */
+    fun activeFlag(p: SharedPreferences): Boolean = try {
+        p.getBoolean("active", false)
+    } catch (e: ClassCastException) {
+        Log.e(TAG, "prefs type mismatch: active", e)
+        val evidence = safeLong(p, "end", 0) > 0 || safeLong(p, "total", 0) > 0 ||
+            safeLong(p, "ckpt_remaining", -1) >= 0
+        try {
+            if (evidence) p.edit().putBoolean("active", true).commit()
+            else p.edit().remove("active").apply()
+        } catch (_: Exception) { }
+        evidence
+    }
+
+    fun soundVib(ctx: Context): Boolean = safeBool(settings(ctx), "sound", true)
 
     /** System boot count, -1 when unavailable. Exact reboot detector:
      * unlike elapsedRealtime it can never "catch up" to a stale anchor. */
@@ -689,38 +727,38 @@ object Store {
      * next sync stamps one (needsNtpCheck then holds a rebooted session
      * instead of trusting the wall clock). */
     fun ntpOffset(ctx: Context): Long? {
-        if (!settings(ctx).getBoolean("ntp_on", true)) return null
+        if (!safeBool(settings(ctx), "ntp_on", true)) return null
         val p = lock(ctx)
-        val atElapsed = p.getLong("ntp_elapsed", 0)
+        val atElapsed = safeLong(p, "ntp_elapsed", 0)
         if (atElapsed <= 0) return null
-        val savedBoot = p.getInt("ntp_boot", -1)
+        val savedBoot = safeInt(p, "ntp_boot", -1)
         val nowBoot = currentBootCount(ctx)
         if (savedBoot < 0 || nowBoot < 0 || savedBoot != nowBoot) return null
         // elapsed time went backwards since the check = a reboot happened
         if (SystemClock.elapsedRealtime() < atElapsed) return null
-        return p.getLong("ntp_offset", 0)
+        return safeLong(p, "ntp_offset", 0)
     }
 
     /** Wall-clock millis of the last successful NTP sync, 0 when never.
      * Only meaningful together with a valid [ntpOffset] (same boot). */
-    fun ntpLastSyncAt(ctx: Context): Long = lock(ctx).getLong("ntp_at", 0)
+    fun ntpLastSyncAt(ctx: Context): Long = safeLong(lock(ctx), "ntp_at", 0)
 
     /** Host that answered the last successful NTP sync, null when never. */
-    fun ntpLastHost(ctx: Context): String? = lock(ctx).getString("ntp_last_host", null)
+    fun ntpLastHost(ctx: Context): String? = safeString(lock(ctx), "ntp_last_host", null)
 
     /** The best estimate of the real wall-clock time: the phone's clock
      * corrected by the network-time offset, when one exists for this boot. */
     /** True when real time is anchored this boot (or NTP is off by
      * the user's own choice, so the wall clock is the chosen clock). */
     fun realTimeTrusted(ctx: Context): Boolean =
-        !settings(ctx).getBoolean("ntp_on", true) || ntpOffset(ctx) != null
+        !safeBool(settings(ctx), "ntp_on", true) || ntpOffset(ctx) != null
 
     fun realNow(ctx: Context): Long {
         val off = ntpOffset(ctx) ?: run {
             // No anchor this boot: real time never goes backwards, so
             // the last synced real time is a floor. A clock set back
             // before giving a lock cannot make its end lie in the past.
-            val floor = lock(ctx).getLong("real_floor", 0)
+            val floor = safeLong(lock(ctx), "real_floor", 0)
             return maxOf(System.currentTimeMillis(), floor)
         }
         // Anchor to elapsedRealtime at sync: real time then advances
@@ -728,8 +766,8 @@ object Store {
         // after sync (offline) cannot end a lock early. ntp_at is the
         // wall time at sync, so real-at-sync = ntp_at + offset.
         val p = lock(ctx)
-        val atWall = p.getLong("ntp_at", 0)
-        val atElapsed = p.getLong("ntp_elapsed", 0)
+        val atWall = safeLong(p, "ntp_at", 0)
+        val atElapsed = safeLong(p, "ntp_elapsed", 0)
         if (atWall > 0 && atElapsed > 0) {
             val delta = SystemClock.elapsedRealtime() - atElapsed
             if (delta >= 0) return atWall + off + delta
@@ -760,25 +798,25 @@ object Store {
      * sessions saved before this build. */
     fun rebootedSinceStart(ctx: Context): Boolean {
         val p = lock(ctx)
-        val savedBoot = p.getInt("boot_count", -1)
+        val savedBoot = safeInt(p, "boot_count", -1)
         if (savedBoot >= 0) {
             val nowBoot = currentBootCount(ctx)
             if (nowBoot >= 0) return nowBoot != savedBoot
         }
-        val startElapsed = p.getLong("startElapsed", 0)
+        val startElapsed = safeLong(p, "startElapsed", 0)
         if (startElapsed > 0 && SystemClock.elapsedRealtime() < startElapsed) return true
         // old-build session (no boot_count): if it started before this
         // boot began, a reboot happened even if elapsed anchors align
-        val startWall = p.getLong("start", 0)
+        val startWall = safeLong(p, "start", 0)
         val bootTime = System.currentTimeMillis() - SystemClock.elapsedRealtime()
         return startWall > 0 && startWall < bootTime - 60_000L
     }
 
     fun needsNtpCheck(ctx: Context): Boolean {
-        if (!settings(ctx).getBoolean("ntp_on", true)) return false
+        if (!safeBool(settings(ctx), "ntp_on", true)) return false
         val p = lock(ctx)
-        if (!p.getBoolean("active", false)) return false
-        val startElapsed = p.getLong("startElapsed", 0)
+        if (!activeFlag(p)) return false
+        val startElapsed = safeLong(p, "startElapsed", 0)
         if (startElapsed <= 0) return false
         // no reboot: the elapsed clock decides, NTP is irrelevant
         if (!rebootedSinceStart(ctx)) return false
@@ -803,20 +841,20 @@ object Store {
     @Synchronized
     fun checkpointSession(ctx: Context) {
         val p = lock(ctx)
-        if (!p.getBoolean("active", false)) return
+        if (!activeFlag(p)) return
         if (rebootedSinceStart(ctx)) {
             resumeAfterReboot(ctx)
             // Still rebooted = resume declined (waiting on NTP repair);
             // the stale endElapsed must not be checkpointed as truth.
             if (rebootedSinceStart(ctx)) return
         }
-        val endElapsed = p.getLong("endElapsed", 0)
+        val endElapsed = safeLong(p, "endElapsed", 0)
         if (endElapsed <= 0) return
         val elapsedNow = SystemClock.elapsedRealtime()
         val boot = currentBootCount(ctx)
         // Throttle: at most one write a minute on the same boot.
-        if (p.getInt("ckpt_boot", -2) == boot) {
-            val since = elapsedNow - p.getLong("ckpt_elapsed", 0)
+        if (safeInt(p, "ckpt_boot", -2) == boot) {
+            val since = elapsedNow - safeLong(p, "ckpt_elapsed", 0)
             if (since in 0 until 60_000L) return
         }
         val remaining = (endElapsed - elapsedNow).coerceAtLeast(0)
@@ -849,19 +887,19 @@ object Store {
     @Synchronized
     fun resumeAfterReboot(ctx: Context): Boolean {
         val p = lock(ctx)
-        if (!p.getBoolean("active", false)) return false
+        if (!activeFlag(p)) return false
         if (!rebootedSinceStart(ctx)) return false
-        val total = p.getLong("total", 0)
-        val end = p.getLong("end", 0)
-        val ntpOn = settings(ctx).getBoolean("ntp_on", true)
-        val trusted = ntpOffset(ctx) != null && !p.getBoolean("start_untrusted", false)
+        val total = safeLong(p, "total", 0)
+        val end = safeLong(p, "end", 0)
+        val ntpOn = safeBool(settings(ctx), "ntp_on", true)
+        val trusted = ntpOffset(ctx) != null && !safeBool(p, "start_untrusted", false)
         var rewriteWall = false
         val remaining: Long = when {
             trusted -> end - realNow(ctx)
             !ntpOn -> end - System.currentTimeMillis()
             else -> {
                 rewriteWall = true
-                val ckpt = p.getLong("ckpt_remaining", -1)
+                val ckpt = safeLong(p, "ckpt_remaining", -1)
                 if (ckpt >= 0) ckpt else total
             }
         }
@@ -876,7 +914,7 @@ object Store {
             .putLong("ckpt_elapsed", elapsedNow)
             .putInt("ckpt_boot", currentBootCount(ctx))
         if (rewriteWall) {
-            val wallBase = maxOf(System.currentTimeMillis(), p.getLong("real_floor", 0))
+            val wallBase = maxOf(System.currentTimeMillis(), safeLong(p, "real_floor", 0))
             e.putLong("end", wallBase + capped)
             if (total > 0) {
                 // Never before this boot began: with no boot count,
@@ -889,7 +927,7 @@ object Store {
             e.putBoolean("start_untrusted", true)
             // lockedTotalMs counts from u_locked_since on the wall
             // clock: re-base it so a moved clock cannot inflate it.
-            if (p.getBoolean("u_locked", true) && p.getLong("u_locked_since", 0) > 0) {
+            if (safeBool(p, "u_locked", true) && safeLong(p, "u_locked_since", 0) > 0) {
                 e.putLong("u_locked_since", System.currentTimeMillis())
             }
         }
@@ -924,15 +962,15 @@ object Store {
     @Synchronized
     fun repairSessionAfterSync(ctx: Context, realNow: Long) {
         val p = lock(ctx)
-        if (!p.getBoolean("active", false)) return
-        if (!p.getBoolean("start_untrusted", false)) return
-        val total = p.getLong("total", 0)
+        if (!activeFlag(p)) return
+        if (!safeBool(p, "start_untrusted", false)) return
+        val total = safeLong(p, "total", 0)
         if (total <= 0) {
             p.edit().putBoolean("start_untrusted", false).apply()
             return
         }
         val elapsedNow = SystemClock.elapsedRealtime()
-        val endElapsed = p.getLong("endElapsed", 0)
+        val endElapsed = safeLong(p, "endElapsed", 0)
         if (!rebootedSinceStart(ctx) && endElapsed > 0) {
             // Cap at total: if a reboot went undetected (no boot
             // count), a stale endElapsed must not extend past it.
@@ -950,7 +988,7 @@ object Store {
         }
         // Build 193 (audit A8): resume from the checkpoint, not from
         // the full duration. No checkpoint (legacy) = full duration.
-        val ckpt = p.getLong("ckpt_remaining", -1)
+        val ckpt = safeLong(p, "ckpt_remaining", -1)
         val remaining = if (ckpt >= 0) ckpt.coerceAtMost(total) else total
         val e = p.edit()
             .putBoolean("start_untrusted", false)
@@ -965,7 +1003,7 @@ object Store {
         // lockedTotalMs counts from u_locked_since on the WALL clock:
         // re-base it to the current wall time so a corrected clock
         // cannot inflate the locked total. Armed (not locked) keeps 0.
-        if (p.getBoolean("u_locked", true) && p.getLong("u_locked_since", 0) > 0) {
+        if (safeBool(p, "u_locked", true) && safeLong(p, "u_locked_since", 0) > 0) {
             e.putLong("u_locked_since", System.currentTimeMillis())
         }
         e.apply()
@@ -978,10 +1016,10 @@ object Store {
      * while the lock is still really on. */
     fun remainingMs(ctx: Context): Long {
         val p = lock(ctx)
-        if (!p.getBoolean("active", false)) return 0
+        if (!activeFlag(p)) return 0
         resumeAfterReboot(ctx) // build 193: re-anchor after a reboot first
-        val endElapsed = p.getLong("endElapsed", 0)
-        val startElapsed = p.getLong("startElapsed", 0)
+        val endElapsed = safeLong(p, "endElapsed", 0)
+        val startElapsed = safeLong(p, "startElapsed", 0)
         if (endElapsed > 0 && startElapsed > 0 && !rebootedSinceStart(ctx)) {
             val nowElapsed = SystemClock.elapsedRealtime()
             if (nowElapsed >= startElapsed) return (endElapsed - nowElapsed).coerceAtLeast(0)
@@ -991,7 +1029,7 @@ object Store {
         // sessionTimeLeft) — never show 00:00 while the lock is still on.
         // Floor the countdown at one minute until the real remaining time
         // is known again. needsNtpCheck() is exactly that held state.
-        val remaining = p.getLong("end", 0) - realNow(ctx)
+        val remaining = safeLong(p, "end", 0) - realNow(ctx)
         return if (needsNtpCheck(ctx)) maxOf(remaining, 60_000L) else remaining.coerceAtLeast(0)
     }
 
@@ -1011,10 +1049,10 @@ object Store {
      */
     fun sessionTimeLeft(ctx: Context): Boolean {
         val p = lock(ctx)
-        if (!p.getBoolean("active", false)) return false
+        if (!activeFlag(p)) return false
         resumeAfterReboot(ctx) // build 193: re-anchor after a reboot first
-        val endElapsed = p.getLong("endElapsed", 0)
-        val startElapsed = p.getLong("startElapsed", 0)
+        val endElapsed = safeLong(p, "endElapsed", 0)
+        val startElapsed = safeLong(p, "startElapsed", 0)
         if (endElapsed > 0 && startElapsed > 0) {
             val nowElapsed = SystemClock.elapsedRealtime()
             if (!rebootedSinceStart(ctx) && nowElapsed >= startElapsed) return nowElapsed < endElapsed
@@ -1034,21 +1072,21 @@ object Store {
                 return true
             }
         }
-        return realNow(ctx) < p.getLong("end", 0)
+        return realNow(ctx) < safeLong(p, "end", 0)
     }
 
     fun isActive(ctx: Context): Boolean {
         finalizeIfExpired(ctx)
-        return lock(ctx).getBoolean("active", false) && sessionTimeLeft(ctx)
+        return activeFlag(lock(ctx)) && sessionTimeLeft(ctx)
     }
 
     /** Records the session once when its time is over. Safe to call many times. */
     @Synchronized
     fun finalizeIfExpired(ctx: Context) {
         val p = lock(ctx)
-        if (!p.getBoolean("active", false)) return
+        if (!activeFlag(p)) return
         resumeAfterReboot(ctx) // build 193: re-anchor after a reboot first
-        val end = p.getLong("end", 0)
+        val end = safeLong(p, "end", 0)
         // Build 111: after a reboot the wall clock is the fallback — but if
         // the clock was changed, it lies. Wait for the network time instead
         // of ending the lock on a possibly-tampered clock.
@@ -1057,14 +1095,14 @@ object Store {
             return
         }
         if (sessionTimeLeft(ctx)) return
-        val src = p.getString("src", "manual") ?: "manual"
+        val src = safeStringOr(p, "src", "manual") ?: "manual"
         if (unlockMode(ctx) != UNLOCK_TIME) {
             // Build 159: a location session that never engaged (armed
             // wait, timer ran out) is not a completed lock.
             val lockedMs = lockedTotalMs(ctx)
-            addSession(ctx, Session(p.getLong("start", end), end, lockedMs, lockedMs > 0, src))
+            addSession(ctx, Session(safeLong(p, "start", end), end, lockedMs, lockedMs > 0, src))
         } else {
-            addSession(ctx, Session(p.getLong("start", end), end, p.getLong("total", 0), true, src))
+            addSession(ctx, Session(safeLong(p, "start", end), end, safeLong(p, "total", 0), true, src))
         }
         val e = p.edit().putBoolean("active", false).putLong("lastDone", end)
         clearUnlock(e)
@@ -1087,13 +1125,13 @@ object Store {
     /** The running session's unlock destination, or null for a time-only session. */
     fun unlockTarget(ctx: Context): UnlockTarget? {
         val p = lock(ctx)
-        if (p.getString("u_mode", UNLOCK_TIME) == UNLOCK_TIME) return null
+        if (safeStringOr(p, "u_mode", UNLOCK_TIME) == UNLOCK_TIME) return null
         if (!p.contains("u_lat")) return null
         return UnlockTarget(
-            Double.fromBits(p.getLong("u_lat", 0)),
-            Double.fromBits(p.getLong("u_lng", 0)),
-            p.getInt("u_radius", 200).coerceIn(50, 10_000), // build 202: corrupt radius cannot trap the lock
-            p.getString("u_name", "") ?: ""
+            Double.fromBits(safeLong(p, "u_lat", 0)),
+            Double.fromBits(safeLong(p, "u_lng", 0)),
+            safeInt(p, "u_radius", 200).coerceIn(50, 10_000), // build 202: corrupt radius cannot trap the lock
+            safeStringOr(p, "u_name", "") ?: ""
         )
     }
 
@@ -1114,7 +1152,7 @@ object Store {
     }
 
     /** The running session's unlock mode: "time", "loc" or "either". */
-    fun unlockMode(ctx: Context): String = lock(ctx).getString("u_mode", UNLOCK_TIME) ?: UNLOCK_TIME
+    fun unlockMode(ctx: Context): String = safeStringOr(lock(ctx), "u_mode", UNLOCK_TIME) ?: UNLOCK_TIME
 
     /** Build 159: the running location session's place rule —
      * PLACE_MODE_OUTSIDE locks while outside the place (home: free at
@@ -1122,24 +1160,24 @@ object Store {
      * The session follows the rule for one cycle: it may start armed
      * (given but not yet locked), engages when the rule says lock,
      * and ends the first time it opens again (user rule 2026-12-11). */
-    fun sessionRule(ctx: Context): Int = lock(ctx).getInt("u_rule", PLACE_MODE_OUTSIDE)
+    fun sessionRule(ctx: Context): Int = safeInt(lock(ctx), "u_rule", PLACE_MODE_OUTSIDE)
 
     /** Build 167: side of the boundary the either-lock started on. */
-    fun sessionStartInside(ctx: Context): Boolean = lock(ctx).getBoolean("u_inside_start", true)
+    fun sessionStartInside(ctx: Context): Boolean = safeBool(lock(ctx), "u_inside_start", true)
 
     /** Build 159: true while the running session is actually locking.
      * An armed location session (given at home, engages when away)
      * is active but not locked yet. Time sessions always lock. */
-    fun sessionLocked(ctx: Context): Boolean = lock(ctx).getBoolean("u_locked", true)
+    fun sessionLocked(ctx: Context): Boolean = safeBool(lock(ctx), "u_locked", true)
 
     fun isSessionProtecting(ctx: Context): Boolean = isActive(ctx) && sessionLocked(ctx)
 
     /** Total time the running location session has actually been locked. */
     fun lockedTotalMs(ctx: Context): Long {
         val p = lock(ctx)
-        var total = p.getLong("u_locked_total", 0)
-        val since = p.getLong("u_locked_since", 0)
-        if (p.getBoolean("u_locked", true) && since > 0) {
+        var total = safeLong(p, "u_locked_total", 0)
+        val since = safeLong(p, "u_locked_since", 0)
+        if (safeBool(p, "u_locked", true) && since > 0) {
             total += (System.currentTimeMillis() - since).coerceAtLeast(0)
         }
         return total
@@ -1153,9 +1191,9 @@ object Store {
         if (locked) {
             e.putLong("u_locked_since", now)
         } else {
-            val since = p.getLong("u_locked_since", 0)
+            val since = safeLong(p, "u_locked_since", 0)
             if (since > 0) {
-                e.putLong("u_locked_total", p.getLong("u_locked_total", 0) + (now - since).coerceAtLeast(0))
+                e.putLong("u_locked_total", safeLong(p, "u_locked_total", 0) + (now - since).coerceAtLeast(0))
             }
             e.putLong("u_locked_since", 0)
         }
@@ -1170,11 +1208,11 @@ object Store {
     @Synchronized
     fun finalizeByLocation(ctx: Context): Boolean {
         val p = lock(ctx)
-        if (!p.getBoolean("active", false)) return false
+        if (!activeFlag(p)) return false
         if (unlockTarget(ctx) == null) return false
         val now = System.currentTimeMillis()
-        val start = p.getLong("start", now)
-        val src = p.getString("src", "manual") ?: "manual"
+        val start = safeLong(p, "start", now)
+        val src = safeStringOr(p, "src", "manual") ?: "manual"
         // Build 159: history counts only the time actually locked —
         // an armed wait at home is not focus time.
         addSession(ctx, Session(start, now, lockedTotalMs(ctx), true, src))
@@ -1234,8 +1272,8 @@ object Store {
         val now = realNow(ctx)
         val st = settings(ctx)
         val e = lock(ctx).edit()
-            .putBoolean("s_strict", st.getBoolean("strict", false))
-            .putBoolean("s_guard", st.getBoolean("guard", true))
+            .putBoolean("s_strict", safeBool(st, "strict", false))
+            .putBoolean("s_guard", safeBool(st, "guard", true))
             .putBoolean("active", true)
             // Build 190: remember whether start/end rest on untrusted
             // time (no NTP anchor this boot; NTP off = user's chosen
@@ -1260,11 +1298,11 @@ object Store {
             .putLong("lastDone", 0)
             // Armed-freeze ratchet snapshot: strengthening after start
             // may be reverted to these values while armed, never below.
-            .putBoolean("snap_site_on", st.getBoolean("site_on", false))
-            .putBoolean("snap_site_url_on", st.getBoolean("site_url_on", false))
-            .putBoolean("snap_site_kw_on", st.getBoolean("site_kw_on", true))
-            .putString("snap_dl_limits", st.getString("dl_limits", "{}"))
-            .putString("snap_uninstall", st.getString("uninstall_protect_apps", ""))
+            .putBoolean("snap_site_on", safeBool(st, "site_on", false))
+            .putBoolean("snap_site_url_on", safeBool(st, "site_url_on", false))
+            .putBoolean("snap_site_kw_on", safeBool(st, "site_kw_on", true))
+            .putString("snap_dl_limits", safeStringOr(st, "dl_limits", "{}"))
+            .putString("snap_uninstall", safeStringOr(st, "uninstall_protect_apps", ""))
         if (safeUnlock != null && mode != UNLOCK_TIME) {
             e.putString("u_mode", mode)
                 .putLong("u_lat", safeUnlock.lat.toRawBits())
@@ -1285,7 +1323,7 @@ object Store {
         // the wall clock and moving it forward can end the lock early. Warn
         // only; the lock still starts. Posted to the main thread because
         // startSession is also called from scheduled/routine starts.
-        if (!st.getBoolean("ntp_on", true)) {
+        if (!safeBool(st, "ntp_on", true)) {
             val warn = L.t(
                 "Network time check is OFF — this lock relies on the phone clock; moving the clock forward can end it early.",
                 "নেটওয়ার্ক সময় যাচাই বন্ধ — এই লক ফোনের ঘড়ির ওপর চলবে; ঘড়ি এগিয়ে দিলে লক আগেই শেষ হয়ে যাবে।"
@@ -1308,18 +1346,18 @@ object Store {
     }
 
     /** True while a running session was started in strict mode (no early stop). */
-    fun isStrict(ctx: Context): Boolean = isActive(ctx) && lock(ctx).getBoolean("s_strict", false)
+    fun isStrict(ctx: Context): Boolean = isActive(ctx) && safeBool(lock(ctx), "s_strict", false)
 
     /** Session-start snapshot of a site toggle; null for old sessions. */
     fun armedSnapshotBool(ctx: Context, pref: String): Boolean? {
         val p = lock(ctx)
         val k = "snap_" + pref
-        return if (p.contains(k)) p.getBoolean(k, false) else null
+        return if (p.contains(k)) safeBool(p, k, false) else null
     }
 
     /** Session-start daily limit for [pkg] (0 = none); null = no snapshot. */
     fun armedSnapshotLimit(ctx: Context, pkg: String): Int? {
-        val raw = lock(ctx).getString("snap_dl_limits", null) ?: return null
+        val raw = safeString(lock(ctx), "snap_dl_limits", null) ?: return null
         return try { JSONObject(raw).optInt(pkg, 0) } catch (_: Exception) { null }
     }
 
@@ -1327,13 +1365,13 @@ object Store {
      * removal then stays frozen by the protecting check; armed old
      * sessions simply allow reverting additions). */
     fun armedSnapshotUninstall(ctx: Context): Set<String> {
-        val s = lock(ctx).getString("snap_uninstall", "") ?: ""
+        val s = safeStringOr(lock(ctx), "snap_uninstall", "") ?: ""
         return s.split(",").filter { it.isNotEmpty() }.toSet()
     }
 
     /** True when the running session was started by the location lock (only those may be auto-stopped). */
     fun isLocationSession(ctx: Context): Boolean =
-        isActive(ctx) && (lock(ctx).getString("src", "manual") ?: "manual") == "location"
+        isActive(ctx) && (safeStringOr(lock(ctx), "src", "manual") ?: "manual") == "location"
 
     /**
      * Location protection: the power menu is blocked while at a saved place, without any Home
@@ -1341,7 +1379,7 @@ object Store {
      */
     fun setLocProtecting(ctx: Context, on: Boolean) {
         val p = lock(ctx)
-        val was = p.getBoolean("loc_protecting", false)
+        val was = safeBool(p, "loc_protecting", false)
         val e = p.edit().putBoolean("loc_protecting", on)
         // Build 155: remember when location protection began, so Home can
         // show how long the lock has been running (count-up, the timer's
@@ -1351,10 +1389,10 @@ object Store {
         e.commit() // build 202: power-loss safe
     }
 
-    fun isLocProtecting(ctx: Context): Boolean = lock(ctx).getBoolean("loc_protecting", false)
+    fun isLocProtecting(ctx: Context): Boolean = safeBool(lock(ctx), "loc_protecting", false)
 
     /** When location protection began (0 = unknown / not protecting). */
-    fun locProtectingSince(ctx: Context): Long = lock(ctx).getLong("loc_since", 0)
+    fun locProtectingSince(ctx: Context): Long = safeLong(lock(ctx), "loc_since", 0)
 
     /**
      * [force] is only for the location lock: leaving/arriving ends the session even in strict
@@ -1363,11 +1401,11 @@ object Store {
     @Synchronized
     fun stopSession(ctx: Context, force: Boolean = false) {
         if (!isActive(ctx)) return
-        if (!force && lock(ctx).getBoolean("s_strict", false)) return
+        if (!force && safeBool(lock(ctx), "s_strict", false)) return
         val p = lock(ctx)
         val now = System.currentTimeMillis()
-        val start = p.getLong("start", now)
-        val src = p.getString("src", "manual") ?: "manual"
+        val start = safeLong(p, "start", now)
+        val src = safeStringOr(p, "src", "manual") ?: "manual"
         val durMs = if (unlockMode(ctx) != UNLOCK_TIME) lockedTotalMs(ctx) else now - start
         addSession(ctx, Session(start, now, durMs, false, src))
         val w = Scheduler.activeWindowEnd(ctx, realNow(ctx)) // build 202: same real-time basis as onAlarm
@@ -1405,7 +1443,7 @@ object Store {
     }
 
     /** When the last background service start was refused (0 = fine). */
-    fun serviceStartFailAt(ctx: Context): Long = lock(ctx).getLong("svc_start_fail", 0)
+    fun serviceStartFailAt(ctx: Context): Long = safeLong(lock(ctx), "svc_start_fail", 0)
 
     // ----- route (30 days) + entry/exit history (30 days) -----
 
@@ -1440,7 +1478,7 @@ object Store {
         val out = ArrayList<String>()
         var raw: String? = null
         try {
-            raw = locData(ctx).getString("route_days", "[]")
+            raw = safeStringOr(locData(ctx), "route_days", "[]")
             val arr = JSONArray(raw ?: "[]")
             for (i in 0 until arr.length()) try { out.add(arr.getString(i)) } catch (_: Exception) { }
         } catch (e: Exception) {
@@ -1457,10 +1495,10 @@ object Store {
         var srcKey = "route_$day"
         try {
             // one-time fallback: the first version kept only today under "route"
-            raw = locData(ctx).getString(srcKey, null)
+            raw = safeString(locData(ctx), srcKey, null)
             if (raw == null && day == todayKey()) {
                 srcKey = "route"
-                raw = locData(ctx).getString("route", null)
+                raw = safeString(locData(ctx), "route", null)
             }
             if (raw == null) return out
             val arr = JSONArray(raw)
@@ -1549,7 +1587,7 @@ object Store {
         val out = ArrayList<PlaceEvent>()
         var raw: String? = null
         try {
-            raw = locData(ctx).getString("events", "[]")
+            raw = safeStringOr(locData(ctx), "events", "[]")
             val arr = JSONArray(raw ?: "[]")
             for (i in 0 until arr.length()) {
                 // Build 176: one corrupt entry must not drop the rest
@@ -1608,7 +1646,7 @@ object Store {
         val out = ArrayList<Session>()
         var raw: String? = null
         try {
-            raw = lock(ctx).getString("sessions", "[]")
+            raw = safeStringOr(lock(ctx), "sessions", "[]")
             val arr = JSONArray(raw ?: "[]")
             for (i in 0 until arr.length()) {
                 // Build 176: one corrupt entry must not drop the rest
@@ -1645,7 +1683,7 @@ object Store {
         // Build 176: lifetime completed count - the 500-session trim
         // must not rewind garden/wheel progress
         if (s.ok) {
-            val cur = if (lock(ctx).contains("completed_total")) lock(ctx).getInt("completed_total", 0)
+            val cur = if (lock(ctx).contains("completed_total")) safeInt(lock(ctx), "completed_total", 0)
             else list.count { it.ok } - 1
             le.putInt("completed_total", cur + 1)
         }
@@ -1673,7 +1711,7 @@ object Store {
 
     fun lastSummary(ctx: Context): SessionSummary? {
         return try {
-            val raw = lock(ctx).getString("last_summary", null) ?: return null
+            val raw = safeString(lock(ctx), "last_summary", null) ?: return null
             val o = JSONObject(raw)
             SessionSummary(o.getLong("d"), o.getInt("b"), o.getLong("e"))
         } catch (e: Exception) {
@@ -1682,7 +1720,7 @@ object Store {
     }
 
     /** True when a fresh summary is waiting to be shown as a dialog. */
-    fun summaryPending(ctx: Context): Boolean = lock(ctx).getBoolean("sum_pending", false)
+    fun summaryPending(ctx: Context): Boolean = safeBool(lock(ctx), "sum_pending", false)
 
     fun clearSummaryPending(ctx: Context) {
         lock(ctx).edit().putBoolean("sum_pending", false).apply()
@@ -1736,7 +1774,7 @@ object Store {
             }
             for (k in drop) obj.remove(k)
             p.edit().putString("focus_days", obj.toString())
-                .putLong("focus_total_min", p.getLong("focus_total_min", 0) + min)
+                .putLong("focus_total_min", safeLong(p, "focus_total_min", 0) + min)
                 .commit()
         } catch (e: Exception) {
             Log.e(TAG, "focus record failed", e)
@@ -1764,7 +1802,7 @@ object Store {
                 p.edit().putString("focus_days", obj.toString()).putLong("focus_total_min", total).apply()
             } catch (e: Exception) {
                 Log.e(TAG, "focus backfill failed", e)
-                backupCorruptJson(p, "focus_days", p.getString("focus_days", null))
+                backupCorruptJson(p, "focus_days", safeString(p, "focus_days", null))
                 p.edit().putString("focus_days", "{}").apply()
             }
         }
@@ -1788,9 +1826,9 @@ object Store {
             }
         }
         val last7 = (6 downTo 0).map { obj.optInt(dayKey(ctx, it), 0) } // build 216
-        val completedTotal = if (p.contains("completed_total")) p.getInt("completed_total", 0)
+        val completedTotal = if (p.contains("completed_total")) safeInt(p, "completed_total", 0)
         else sessions(ctx).count { it.ok }
-        return FocusStats(streak, p.getLong("focus_total_min", 0), completedTotal, last7)
+        return FocusStats(streak, safeLong(p, "focus_total_min", 0), completedTotal, last7)
     }
 
     /** Focus minutes per day key (a day counts when a lock completed on it). */
@@ -1822,7 +1860,7 @@ object Store {
             if (!p.contains("blocks_total")) {
                 p.edit().putLong("blocks_total", Extra.attempts(ctx).size.toLong()).commit()
             }
-            return p.getLong("blocks_total", 0)
+            return safeLong(p, "blocks_total", 0)
         }
     }
 
@@ -1861,7 +1899,7 @@ object Store {
 
     fun schedules(ctx: Context): List<Schedule> {
         val out = ArrayList<Schedule>()
-        val raw = settings(ctx).getString("schedules", "[]")
+        val raw = safeStringOr(settings(ctx), "schedules", "[]")
         try {
             val arr = JSONArray(raw)
             for (i in 0 until arr.length()) {
@@ -1985,7 +2023,7 @@ object Badges {
 
     /** A freshly earned badge waiting for its one-time dialog, or null. */
     fun pending(ctx: Context): BadgeDef? {
-        val id = Store.lock(ctx).getString("badge_pending", null) ?: return null
+        val id = Store.safeString(Store.lock(ctx), "badge_pending", null) ?: return null
         return byId(id)
     }
 
