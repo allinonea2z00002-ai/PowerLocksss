@@ -64,9 +64,6 @@ class SiteBlockService : VpnService() {
         @Volatile var failCount = 0
         @Volatile var lastFailAt = 0L
         @Volatile private var backoffSessionStart = 0L
-        // Build 205 (audit B): serialises start/stop decisions so a
-        // heartbeat sync and a lock-end stop cannot race each other.
-        private val syncLock = Any()
             private set
 
         /** Virtual DNS server: the only address routed into the tunnel. */
@@ -331,7 +328,6 @@ class SiteBlockService : VpnService() {
          * Safe to call from anywhere, any number of times.
          */
         fun sync(ctx: Context, reload: Boolean = false) {
-            synchronized(syncLock) {
             try {
                 // Build 159: an armed session is not locking yet — no VPN until it engages.
                 // Permission revoked: want=false, we stop cleanly; when it
@@ -359,17 +355,14 @@ class SiteBlockService : VpnService() {
             } catch (e: Exception) {
                 Log.e(TAG, "site block sync failed", e)
             }
-            }
         }
 
         /** Stop the VPN if it is running. Harmless when it is not. */
         fun stopIfRunning(ctx: Context) {
-            synchronized(syncLock) {
-                try {
-                    if (isRunning) ctx.stopService(Intent(ctx, SiteBlockService::class.java))
-                } catch (e: Exception) {
-                    Log.e(TAG, "site block stop failed", e)
-                }
+            try {
+                ctx.stopService(Intent(ctx, SiteBlockService::class.java))
+            } catch (e: Exception) {
+                Log.e(TAG, "site block stop failed", e)
             }
         }
     }
