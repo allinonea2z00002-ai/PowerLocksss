@@ -153,6 +153,13 @@ class PowerBlockService : AccessibilityService() {
     private var limitMap: Map<String, Int> = emptyMap()
     private var usagePkg: String? = null
     private var usageSince = 0L
+    // App whose usage slice the screen-off tick closed. Returning to
+    // the same app after unlock often fires no window-state event
+    // (it was foreground all along), so trackUsage never reopened
+    // the slice: counting stopped for good and a static video ran
+    // past its daily limit. limitTick resumes this package when the
+    // screen is interactive again and it is still in front.
+    private var usagePausedPkg: String? = null
     private var usageDay = ""
     private val usageToday = HashMap<String, Long>()
     private var imePkg: String? = null
@@ -848,7 +855,13 @@ class PowerBlockService : AccessibilityService() {
             } else if (isBlockOverlayAttached() && e.eventType == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED &&
                 !pkg.contains("systemui") && pkg != packageName && pkg != blockedPkg
             ) {
-                if (pkg.contains("launcher")) {
+                if (!pkg.contains("launcher") && blockedPkgStillVisible()) {
+                    // Split-screen: the tap landed in the OTHER pane, but
+                    // the blocked app is still on screen in its own pane.
+                    // Hiding here uncovered it while it stayed open. Keep
+                    // the screen up; it hides once the blocked window is
+                    // really gone (event below, or the 30 s ticker check).
+                } else if (pkg.contains("launcher")) {
                     // Build 226: Recents is usually the launcher - an
                     // instant hide here dropped the block screen the
                     // moment Recents opened, and returning to the
@@ -861,7 +874,7 @@ class PowerBlockService : AccessibilityService() {
                     val forPkg = blockedPkg
                     handler.postDelayed({
                         if (blockOverlayGen == gen && blockedPkg == forPkg &&
-                            isBlockOverlayAttached() &&
+                            isBlockOverlayAttached() && !blockedPkgStillVisible() &&
                             (lastForegroundPkg?.contains("launcher") == true ||
                                 lastForegroundPkg?.contains("systemui") == true)
                         ) hideBlockOverlay()
@@ -1102,29 +1115,24 @@ class PowerBlockService : AccessibilityService() {
         val turnOffWord = text.contains("turnoff") || text.contains("disable") ||
             text.contains(normaliseName("বন্ধ করুন")) || text.contains(normaliseName("বন্ধ করো")) ||
             text.contains(normaliseName("बंद करें")) || text.contains(normaliseName("बंद करो"))
-        // Build 190: the event/root class can be a plain FrameLayout even
-        // when the window IS a dialog (a confirmation pre-opened before
-        // the lock engaged, rescanned by scanGuardNow, or a non-focused
-        // split-screen pane). When the class does not already say
-        // dialog/alert, look for dialog structure in the tree itself.
-        // Only consulted when a turn-off word is present, so normal
-        // Settings pages pay no extra walk. The search-screen exclusion
-        // above (search class, editable field) and the App info
-        // exclusion below still run first/unchanged.
-        var dialogClass = clsEarly.contains("dialog", ignoreCase = true) ||
-            clsEarly.contains("alert", ignoreCase = true)
-        if (!dialogClass && turnOffWord) {
-            dialogClass = dialogLikeClass(root) != null
-        }
+        // A bare "Disable / Turn off" dialog is NOT enough: Settings
+        // shows those for other apps and features too ("Disable this
+        // app?", "Turn off notifications?"), and the old gate kicked
+        // HOME for every one of them in a guarded package. Require a
+        // service signal as well - the real confirmation either names
+        // PowerLock, names Accessibility, or says "service" ("Turn off
+        // this service?"). Dialog shape alone proves nothing about
+        // WHAT is being turned off, so it no longer counts here.
+        val serviceWord = text.contains("service") ||
+            text.contains(normaliseName("সার্ভিস")) ||
+            text.contains(normaliseName("सेवा"))
         // A turn-off dialog for another feature (Bluetooth, Wi-Fi,
         // Location, hotspot...) is not the Accessibility service
         // confirmation: it names that feature and never PowerLock /
-        // Accessibility / "service". Do not kick Home for it.
+        // Accessibility. "Location service" still counts as the other
+        // feature, so the service word does not veto this exclusion.
         val otherFeatureDialog = !text.contains("powerlock") && !a11yWordEarly &&
             !clsEarly.contains("accessibility", ignoreCase = true) &&
-            !text.contains("service") &&
-            !text.contains(normaliseName("সার্ভিস")) &&
-            !text.contains(normaliseName("सेवा")) &&
             (text.contains("bluetooth") || text.contains("wifi") ||
                 text.contains("location") || text.contains("gps") ||
                 text.contains("hotspot") || text.contains("airplane") ||
@@ -1132,8 +1140,8 @@ class PowerBlockService : AccessibilityService() {
                 text.contains("flashlight") || text.contains("torch"))
         if (otherFeatureDialog) return
         if (!text.contains("powerlock")) {
-            if (!(turnOffWord && (a11yWordEarly || clsEarly.contains("accessibility", ignoreCase = true) ||
-                    dialogClass))) return
+            if (!(turnOffWord && (a11yWordEarly || serviceWord ||
+                    clsEarly.contains("accessibility", ignoreCase = true)))) return
         }
         // App info page, not the Accessibility page: it carries its own
         // dangerous-action words and must stay open when the guard is off.
@@ -1144,7 +1152,7 @@ class PowerBlockService : AccessibilityService() {
         val cls = e.className?.toString() ?: ""
         val a11yClass = cls.contains("accessibility", ignoreCase = true)
         if (!a11yWord && !a11yClass && !hasSwitchNode(root) &&
-            !(turnOffWord && (dialogClass || text.contains("powerlock")))) return
+            !(turnOffWord && (serviceWord || text.contains("powerlock")))) return
         if (now - lastA11yAction < 100) return
         lastA11yAction = now
         Extra.logAttempt(this, "accessibility", e.packageName?.toString() ?: "")
@@ -1461,8 +1469,18 @@ class PowerBlockService : AccessibilityService() {
      * could remember the page — is still caught. Returns the protected
      * package, or null when no window names one (then the dialog is
      * NOT blocked: a non-protected app must still uninstall normally).
+     * Only windows of the SAME package as the dialog ([dialogPkg])
+     * count: scanning every window meant a protected label anywhere
+     * behind it - a home-screen icon, a Recents card, the other
+     * split-screen pane - blocked another app's uninstall. The page
+     * behind a Store/OEM-manager confirm is that same app's window,
+     * so the fast-tap catch still works; a cross-package page (Store
+     * page behind a system-installer dialog) is covered by the
+     * remembered-page check and the title-named dialog instead.
      */
-    private fun findProtectedLabelInAllWindows(labels: Map<String, String>): String? {
+    private fun findProtectedLabelInAllWindows(
+        labels: Map<String, String>, dialogPkg: String
+    ): String? {
         val wins = try { windows } catch (_: Exception) { return null } ?: return null
         for (w in wins) {
             val wr = try { w.root } catch (_: Exception) { null }
@@ -1471,6 +1489,7 @@ class PowerBlockService : AccessibilityService() {
                 continue
             }
             try {
+                if (wr.packageName?.toString() != dialogPkg) continue
                 val sb = StringBuilder()
                 collectVisibleText(wr, sb)
                 if (sb.isNotEmpty()) {
@@ -1690,7 +1709,7 @@ class PowerBlockService : AccessibilityService() {
                                 // remembered the page, and the dialog names
                                 // no app. The Store page behind the dialog
                                 // still lists the protected label.
-                                ?: findProtectedLabelInAllWindows(labels)
+                                ?: findProtectedLabelInAllWindows(labels, pkg)
                     }
                 }
             }
@@ -1714,7 +1733,7 @@ class PowerBlockService : AccessibilityService() {
                     else playStorePagePkg(pageText, labels)
                         // Build 151: fast tap — the dialog names no app, so
                         // look for the label in the windows behind it.
-                        ?: findProtectedLabelInAllWindows(labels)
+                        ?: findProtectedLabelInAllWindows(labels, pkg)
             }
             // System uninstall dialog / App info: the dialog title names
             // the app (Uninstall "BlockP"?).
@@ -1747,7 +1766,7 @@ class PowerBlockService : AccessibilityService() {
                 val fresh = lastPlayStoreProtectedPkg != null &&
                     now - lastPlayStoreProtectedAt < 60000
                 hitPkg = if (fresh) lastPlayStoreProtectedPkg
-                    else findProtectedLabelInAllWindows(labels)
+                    else findProtectedLabelInAllWindows(labels, pkg)
             }
         }
         val target = hitPkg ?: return
@@ -2286,6 +2305,12 @@ class PowerBlockService : AccessibilityService() {
      * consulted at all. Ambiguous or unidentified = null (fail
      * closed in the caller). [pageText] is kept for signature
      * stability; the labelled list already encodes label-on-screen.
+     * A session must also be FRESH (see installSessionFresh): an old
+     * abandoned session for an installed app, whose label a brand-new
+     * app copies on its install screen, used to identify the target
+     * as that installed app - so the new app was waved through as an
+     * "update". A stale session now identifies nothing (null, fail
+     * closed), except a PowerLock target, which still blocks.
      */
     private fun installerTargetPackage(
         foregroundPkg: String,
@@ -2294,12 +2319,38 @@ class PowerBlockService : AccessibilityService() {
         labelled: List<PackageInstaller.SessionInfo>
     ): String? {
         if (labelled.any { it.appPackageName == packageName }) return packageName
-        if (labelled.size == 1) return labelled[0].appPackageName
+        val freshLabelled = labelled.filter { installSessionFresh(it) }
+        if (freshLabelled.size == 1 && labelled.size == 1) {
+            return freshLabelled[0].appPackageName
+        }
         if (labelled.isNotEmpty()) return null
         val own = sessions.filter { it.installerPackageName == foregroundPkg }
         if (own.any { it.appPackageName == packageName }) return packageName
-        if (own.size == 1) return own[0].appPackageName
+        val freshOwn = own.filter { installSessionFresh(it) }
+        if (freshOwn.size == 1 && own.size == 1) return freshOwn[0].appPackageName
         return null
+    }
+
+    /** True when the session was created/updated within the last
+     *  30 minutes (5 minutes of future clock skew allowed: session
+     *  timestamps are wall-clock, realNow may be NTP-corrected). An
+     *  old abandoned session is not evidence about the install
+     *  screen in front of the user. Unknown age (pre-API-29, or a
+     *  zero timestamp) is not fresh - fail closed. */
+    private fun installSessionFresh(s: PackageInstaller.SessionInfo): Boolean {
+        val ts = try {
+            when {
+                Build.VERSION.SDK_INT >= 30 ->
+                    maxOf(s.createdMillis, s.updatedMillis)
+                Build.VERSION.SDK_INT >= 29 -> s.updatedMillis
+                else -> 0L
+            }
+        } catch (_: Exception) {
+            0L
+        }
+        if (ts <= 0L) return false
+        val age = Store.realNow(this) - ts
+        return age in -300_000L..1_800_000L
     }
 
     /**
@@ -2700,10 +2751,31 @@ class PowerBlockService : AccessibilityService() {
                         Extra.addUsage(this, prev, secs)
                         usageToday[prev] = (usageToday[prev] ?: 0L) + secs
                     }
+                    usagePausedPkg = prev
                     usagePkg = null
                     usageSince = now
                 }
             } else {
+                // Screen back on: reopen the slice screen-off closed,
+                // if that app is still in front. Unlocking to the same
+                // app may fire no window event, so without this the
+                // counting (and the limit check below) never resumed.
+                // Keyguard/SystemUI in front: keep waiting. A different
+                // real app in front: the user moved on, drop the pause
+                // (trackUsage owns that app's slice).
+                val paused = usagePausedPkg
+                if (usagePkg == null && paused != null) {
+                    val fg = lastForegroundPkg
+                    if (fg == paused) {
+                        usagePkg = paused
+                        usageSince = now
+                        usagePausedPkg = null
+                    } else if (fg != null && fg != packageName &&
+                        !fg.contains("systemui")
+                    ) {
+                        usagePausedPkg = null
+                    }
+                }
                 val cur = usagePkg
                 if (cur != null && limitMap.containsKey(cur) && limitReached(cur) &&
                     !isBlockOverlayAttached()
@@ -2719,10 +2791,19 @@ class PowerBlockService : AccessibilityService() {
             }
             if (isBlockOverlayAttached() && !protecting() && !limitBlockActive) {
                 hideBlockOverlay()
-            } else if (isBlockOverlayAttached() && limitBlockActive &&
-                blockedPkg != null && lastForegroundPkg != null &&
-                lastForegroundPkg != blockedPkg && !protecting()
+            } else if (isBlockOverlayAttached() && blockedPkg != null &&
+                lastForegroundPkg != null && lastForegroundPkg != blockedPkg &&
+                lastForegroundPkg != packageName && !blockedPkgStillVisible()
             ) {
+                // The blocked window is really gone and another app (or
+                // Home/Recents) is in front, yet the screen is still up:
+                // a Recents restore re-attached it over Home, or a
+                // split-screen transition kept it past the other app's
+                // event. Without this it could sit over Home forever
+                // while a lock runs - no further event need ever fire.
+                // The split-screen case is safe: there the blocked
+                // window is still visible, so this never fires. Bounds
+                // a stuck screen to one ticker period (30 s).
                 hideBlockOverlay()
                 limitBlockActive = false
             }
@@ -2782,6 +2863,7 @@ class PowerBlockService : AccessibilityService() {
             if (prev != pkg) {
                 usagePkg = pkg
                 usageSince = now
+                usagePausedPkg = null // a live slice supersedes any pause
             }
         } catch (e: Exception) {
             Log.e(TAG, "trackUsage failed", e)
@@ -2871,6 +2953,32 @@ class PowerBlockService : AccessibilityService() {
     /** Same reconciliation for the power-menu shield. */
     private fun isShieldAttached(): Boolean =
         overlayAttached || (overlay?.isAttachedToWindow == true)
+
+    /** True when [blockedPkg] still has an application window on
+     *  screen (its split-screen pane, or PiP). A window-state event
+     *  from the other pane must not uncover it. Fail-safe: any error
+     *  or an empty window list returns false, which is exactly the
+     *  old hide behaviour - never worse than before. */
+    private fun blockedPkgStillVisible(): Boolean {
+        val target = blockedPkg ?: return false
+        val wins = try { windows } catch (_: Exception) { return false } ?: return false
+        var found = false
+        for (w in wins) {
+            var wr: AccessibilityNodeInfo? = null
+            try {
+                if (w.type == AccessibilityWindowInfo.TYPE_APPLICATION) {
+                    wr = try { w.root } catch (_: Exception) { null }
+                    if (wr?.packageName?.toString() == target) found = true
+                }
+            } catch (_: Exception) {
+            } finally {
+                try { wr?.recycle() } catch (_: Exception) { }
+                try { w.recycle() } catch (_: Exception) { }
+            }
+            if (found) break
+        }
+        return found
+    }
 
     private fun showBlockOverlay(pkg: String, sub: String? = null, titleOverride: String? = null) {
         // Build 226: this show supersedes every earlier auto-hide
