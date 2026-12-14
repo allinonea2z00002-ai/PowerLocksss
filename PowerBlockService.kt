@@ -893,7 +893,7 @@ class PowerBlockService : AccessibilityService() {
         if (cls.contains("search", ignoreCase = true)) return
         val root = rootOverride ?: eventWindowRoot(e) ?: return
         if (hasEditableNode(root)) return
-        val plNodes = try { root.findAccessibilityNodeInfosByText("PowerLock") } catch (_: Exception) { emptyList() }
+        val plNodes = try { root.findAccessibilityNodeInfosByText("PowerLock") } catch (_: Exception) { emptyList<AccessibilityNodeInfo>() }
         val plFound = plNodes.isNotEmpty()
         for (n in plNodes) { try { n.recycle() } catch (_: Exception) { } } // build 205: recycle
         if (plFound && now - lastAction >= 300) {
@@ -2337,38 +2337,38 @@ class PowerBlockService : AccessibilityService() {
             try {
                 val now = SystemClock.uptimeMillis()
                 val day = Store.dayKey(0)
-                if (day != usageDay) {
+                if (day != this@PowerBlockService.usageDay) {
                     // close the open slice into the old day first
-                    val prev = usagePkg
+                    val prev = this@PowerBlockService.usagePkg
                     if (prev != null) {
-                        val secs = (now - usageSince) / 1000
+                        val secs = (now - this@PowerBlockService.usageSince) / 1000
                         if (secs > 0) Extra.addUsage(this@PowerBlockService, prev, secs)
-                        usageSince = now
+                        this@PowerBlockService.usageSince = now
                     }
-                    usageDay = day
-                    usageToday.clear()
-                    usageToday.putAll(Extra.usageTodayAll(this@PowerBlockService))
+                    this@PowerBlockService.usageDay = day
+                    this@PowerBlockService.usageToday.clear()
+                    this@PowerBlockService.usageToday.putAll(Extra.usageTodayAll(this@PowerBlockService))
                 }
-                val pm = getSystemService(Context.POWER_SERVICE) as android.os.PowerManager
+                val pm = this@PowerBlockService.getSystemService(Context.POWER_SERVICE) as android.os.PowerManager
                 if (!pm.isInteractive) {
                     // screen off: close the slice, do not count the dark
-                    val prev = usagePkg
+                    val prev = this@PowerBlockService.usagePkg
                     if (prev != null) {
-                        val secs = (now - usageSince) / 1000
+                        val secs = (now - this@PowerBlockService.usageSince) / 1000
                         if (secs > 0) {
                             Extra.addUsage(this@PowerBlockService, prev, secs)
-                            usageToday[prev] = (usageToday[prev] ?: 0L) + secs
+                            this@PowerBlockService.usageToday[prev] = (this@PowerBlockService.usageToday[prev] ?: 0L) + secs
                         }
-                        usagePkg = null
-                        usageSince = now
+                        this@PowerBlockService.usagePkg = null
+                        this@PowerBlockService.usageSince = now
                     }
                 } else {
-                    val cur = usagePkg
-                    if (cur != null && limitMap.containsKey(cur) && limitReached(cur) &&
-                        !isBlockOverlayAttached()
+                    val cur = this@PowerBlockService.usagePkg
+                    if (cur != null && this@PowerBlockService.limitMap.containsKey(cur) && this@PowerBlockService.limitReached(cur) &&
+                        !this@PowerBlockService.isBlockOverlayAttached()
                     ) {
-                        limitBlockActive = true
-                        showBlockOverlay(
+                        this@PowerBlockService.limitBlockActive = true
+                        this@PowerBlockService.showBlockOverlay(
                             cur,
                             L.t("Daily limit reached — opens again tomorrow", "দৈনিক লিমিট শেষ — আগামীকাল আবার খুলবে")
                         )
@@ -2377,20 +2377,20 @@ class PowerBlockService : AccessibilityService() {
                 }
                 // stuck-overlay release: protection over and not a limit
                 // block, or the blocked app is no longer in front
-                if (isBlockOverlayAttached() && !protecting() && !limitBlockActive) {
-                    hideBlockOverlay()
-                } else if (isBlockOverlayAttached() && limitBlockActive &&
-                    blockedPkg != null && lastForegroundPkg != null &&
-                    lastForegroundPkg != blockedPkg && !protecting()
+                if (this@PowerBlockService.isBlockOverlayAttached() && !this@PowerBlockService.protecting() && !this@PowerBlockService.limitBlockActive) {
+                    this@PowerBlockService.hideBlockOverlay()
+                } else if (this@PowerBlockService.isBlockOverlayAttached() && this@PowerBlockService.limitBlockActive &&
+                    this@PowerBlockService.blockedPkg != null && this@PowerBlockService.lastForegroundPkg != null &&
+                    this@PowerBlockService.lastForegroundPkg != this@PowerBlockService.blockedPkg && !this@PowerBlockService.protecting()
                 ) {
                     // user already left the limited/uninstall app
-                    hideBlockOverlay()
-                    limitBlockActive = false
+                    this@PowerBlockService.hideBlockOverlay()
+                    this@PowerBlockService.limitBlockActive = false
                 }
             } catch (e: Exception) {
                 Log.e(TAG, "limit ticker failed", e)
             }
-            handler.postDelayed(this, 30_000)
+            this@PowerBlockService.handler.postDelayed(this, 30_000)
         }
     }
 
@@ -4088,7 +4088,7 @@ class PowerBlockService : AccessibilityService() {
         if (n == null) return false
         // build 205: recycle the found nodes (this runs on many events)
         for (word in listOf("to power off", "পাওয়ার বন্ধ")) {
-            val nodes = try { n.findAccessibilityNodeInfosByText(word) } catch (_: Exception) { emptyList() }
+            val nodes = try { n.findAccessibilityNodeInfosByText(word) } catch (_: Exception) { emptyList<AccessibilityNodeInfo>() }
             val hit = nodes.isNotEmpty()
             for (x in nodes) { try { x.recycle() } catch (_: Exception) { } }
             if (hit) return true
