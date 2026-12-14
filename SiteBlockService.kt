@@ -17,6 +17,9 @@ import java.io.FileOutputStream
 import java.net.DatagramPacket
 import java.net.DatagramSocket
 import java.net.InetAddress
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.Executors
+import java.util.concurrent.ExecutorService
 import java.util.concurrent.atomic.AtomicBoolean
 
 /** Request code for the system VPN-consent dialog (handled in MainActivity). */
@@ -69,7 +72,9 @@ class SiteBlockService : VpnService() {
         /** Upstream resolvers used to answer allowed queries. */
         private const val UPSTREAM_1 = "8.8.8.8"
         private const val UPSTREAM_2 = "1.1.1.1"
-        private const val UPSTREAM_TIMEOUT_MS = 3000
+        // Build 199 (audit A4): was 3000 ms x2 upstreams on ONE
+        // thread, so one slow query stalled all DNS for ~6 s.
+        private const val UPSTREAM_TIMEOUT_MS = 2000
 
         private const val NOTIF_ID = 3
         private const val CHANNEL_ID = "powerlock_vpn"
@@ -366,8 +371,27 @@ class SiteBlockService : VpnService() {
     private var tun: ParcelFileDescriptor? = null
     private var worker: Thread? = null
 
+    // Build 199 (audit A4): queries run on a bounded pool, each with
+    // its own upstream socket, instead of one thread + one shared
+    // socket serialising every lookup behind the slowest upstream.
     @Volatile
-    private var upstreamSock: DatagramSocket? = null
+    private var dnsPool: ExecutorService? = null
+
+    /** Serialises TUN writes so concurrent answers never interleave. */
+    private val outputLock = Any()
+
+    /** Guards ipId++ now that wrapResponse runs on pool threads. */
+    private val ipIdLock = Any()
+
+    /** One cached upstream answer (build 199): raw DNS bytes + expiry. */
+    private class DnsCacheEntry(val answer: ByteArray, val expiresAt: Long)
+
+    /**
+     * Short-TTL cache of upstream answers only (never blocked or
+     * SafeSearch answers — those are built locally and cheap, and
+     * caching a block could outlive a list edit). 60 s, capped size.
+     */
+    private val answerCache = ConcurrentHashMap<String, DnsCacheEntry>()
 
     /** Blocked domains, reloaded on every start (the user may have edited the list). */
     @Volatile
@@ -502,19 +526,10 @@ class SiteBlockService : VpnService() {
         // DNS over UDP can legally carry up to 64 KiB (EDNS); a 4 KiB buffer
         // would truncate large answers and break lookups.
         val buf = ByteArray(65535)
-        val sock = try {
-            DatagramSocket()
-        } catch (e: Exception) {
-            Log.e(TAG, "site block socket failed", e)
-            running.set(false); isRunning = false; stopSelf()
-            return
-        }
-        upstreamSock = sock
-        try {
-            sock.soTimeout = UPSTREAM_TIMEOUT_MS
-        } catch (e: Exception) {
-            Log.e(TAG, "site block timeout failed", e)
-        }
+        // Build 199 (audit A4): bounded pool; the reader thread only
+        // copies packets in, so a slow upstream never blocks reading.
+        val pool = Executors.newFixedThreadPool(8)
+        dnsPool = pool
         // Fail closed: never answer a query before the blocklist (and,
         // when on, the built-in keywords) are in memory. Queries queue
         // in the tunnel meanwhile and clients retry; a permanently
@@ -535,18 +550,31 @@ class SiteBlockService : VpnService() {
                 break
             }
             if (len <= 0) continue
+            // Copy: buf is reused by the next read while pool threads
+            // are still working on this packet.
+            val packet = buf.copyOf(len)
             try {
-                val resp = handlePacket(buf, len, sock)
-                if (resp != null) output.write(resp)
+                pool.execute {
+                    try {
+                        val resp = handlePacket(packet, packet.size)
+                        if (resp != null) {
+                            synchronized(outputLock) { output.write(resp) }
+                        }
+                    } catch (e: Exception) {
+                        Log.e(TAG, "site block packet failed", e)
+                    }
+                }
             } catch (e: Exception) {
-                Log.e(TAG, "site block packet failed", e)
+                // pool shutting down mid-stop: drop, client retries
+                Log.e(TAG, "site block pool rejected packet", e)
             }
         }
         try {
-            sock.close()
+            pool.shutdownNow()
         } catch (e: Exception) {
             // ignore: shutting down
         }
+        if (dnsPool === pool) dnsPool = null
         // tunnel died (read error / revoke): clear state so the
         // heartbeat sync can restart us instead of seeing "running"
         if (running.get()) {
@@ -563,7 +591,7 @@ class SiteBlockService : VpnService() {
     /** One DNS question: the asked name, its type, and where the question section ends. */
     private data class Question(val domain: String, val qtype: Int, val qEnd: Int)
 
-    private fun handlePacket(pkt: ByteArray, len: Int, sock: DatagramSocket): ByteArray? {
+    private fun handlePacket(pkt: ByteArray, len: Int): ByteArray? {
         if (len < 20) return null
         if ((pkt[0].toInt() shr 4) != 4) return null // IPv4 only
         val ihl = (pkt[0].toInt() and 0x0F) * 4
@@ -584,7 +612,7 @@ class SiteBlockService : VpnService() {
             // are ready - before that it could be a blocked name we
             // cannot read, so drop it (client retries).
             if (!blocklistReady()) return null
-            val ans = forwardUpstream(pkt, dnsOff, dnsLen, sock) ?: return null
+            val ans = forwardUpstream(pkt, dnsOff, dnsLen) ?: return null
             return wrapResponse(pkt, ihl, srcPort, dstPort, ans)
         }
         if (!blocklistReady() || (kwOn && !KeywordBlock.ready())) {
@@ -612,7 +640,32 @@ class SiteBlockService : VpnService() {
                     safeIp != null && q.qtype == 28 ->
                         // no IPv6 SafeSearch address: answer "no such record"
                         buildResponse(pkt, dnsOff, q, rcode = 0, answers = emptyList())
-                    else -> forwardUpstream(pkt, dnsOff, dnsLen, sock)
+                    else -> {
+                        // Build 199 (audit A4): 60 s cache for upstream
+                        // answers, keyed by name+type; the cached bytes
+                        // get this query's ID patched in. Blocked and
+                        // SafeSearch answers never enter the cache.
+                        val cacheKey = q.domain + "|" + q.qtype
+                        val hit = answerCache[cacheKey]
+                        if (hit != null && hit.expiresAt > SystemClock.uptimeMillis()) {
+                            val cached = hit.answer.copyOf()
+                            cached[0] = pkt[dnsOff]
+                            cached[1] = pkt[dnsOff + 1]
+                            cached
+                        } else {
+                            val fresh = forwardUpstream(pkt, dnsOff, dnsLen)
+                            if (fresh != null && fresh.size >= 12 &&
+                                (u16(fresh, 2) and 0x000F) == 0
+                            ) {
+                                if (answerCache.size > 512) answerCache.clear()
+                                answerCache[cacheKey] = DnsCacheEntry(
+                                    fresh.copyOf(),
+                                    SystemClock.uptimeMillis() + 60_000L
+                                )
+                            }
+                            fresh
+                        }
+                    }
                 }
             }
         }
@@ -620,6 +673,22 @@ class SiteBlockService : VpnService() {
             // upstream unreachable: SERVFAIL so the client can retry
             val fail = buildResponse(pkt, dnsOff, q, rcode = 2, answers = emptyList())
             return wrapResponse(pkt, ihl, srcPort, dstPort, fail)
+        }
+        // Build 199 (audit A4): an answer bigger than the tunnel MTU
+        // (1500 - IP/UDP headers) cannot be written as one packet.
+        // Send a proper truncated response (TC bit, question only)
+        // instead of an oversized packet the TUN drops silently.
+        // Honest limit: a client retrying over TCP still cannot be
+        // served — this tunnel has no TCP stack — but such answers
+        // were already being lost; now the failure is at least the
+        // standard signal, and EDNS keeps almost all answers small.
+        if (answer.size > 1472 && q.qEnd in 12..answer.size) {
+            val truncated = answer.copyOf(q.qEnd)
+            putU16(truncated, 2, u16(truncated, 2) or 0x0200) // TC
+            putU16(truncated, 6, 0) // ANCOUNT
+            putU16(truncated, 8, 0) // NSCOUNT
+            putU16(truncated, 10, 0) // ARCOUNT
+            return wrapResponse(pkt, ihl, srcPort, dstPort, truncated)
         }
         return wrapResponse(pkt, ihl, srcPort, dstPort, answer)
     }
@@ -635,9 +704,12 @@ class SiteBlockService : VpnService() {
     private fun onSiteBlocked(domain: String) {
         try {
             Extra.logAttempt(this, "site")
-            val now = SystemClock.uptimeMillis()
-            if (now - lastSiteBroadcastAt < 3000) return
-            lastSiteBroadcastAt = now
+            // Build 199: pool threads can hit this together.
+            synchronized(outputLock) {
+                val now = SystemClock.uptimeMillis()
+                if (now - lastSiteBroadcastAt < 3000) return
+                lastSiteBroadcastAt = now
+            }
             val i = Intent(ACTION_SITE_BLOCKED)
             i.setPackage(packageName)
             i.putExtra(EXTRA_BLOCKED_DOMAIN, domain)
@@ -754,13 +826,23 @@ class SiteBlockService : VpnService() {
         return Question(domain, qtype, pos + 4 - off)
     }
 
-    /** Sends the raw query to an upstream resolver and returns the raw answer, or null. */
-    private fun forwardUpstream(pkt: ByteArray, off: Int, len: Int, sock: DatagramSocket): ByteArray? {
+    /**
+     * Sends the raw query to an upstream resolver and returns the raw
+     * answer, or null. Build 199 (audit A4): each query gets its own
+     * socket (the old shared socket serialised every lookup and could
+     * hand one query's answer to another), protected so upstream
+     * traffic itself never enters the tunnel.
+     */
+    private fun forwardUpstream(pkt: ByteArray, off: Int, len: Int): ByteArray? {
         val query = pkt.copyOfRange(off, off + len)
         val recvBuf = ByteArray(65535)
         for (host in listOf(UPSTREAM_1, UPSTREAM_2)) {
+            var sock: DatagramSocket? = null
             try {
                 val addr = InetAddress.getByName(host)
+                sock = DatagramSocket()
+                try { protect(sock) } catch (_: Exception) { }
+                sock.soTimeout = UPSTREAM_TIMEOUT_MS
                 sock.send(DatagramPacket(query, query.size, addr, 53))
                 val recv = DatagramPacket(recvBuf, recvBuf.size)
                 sock.receive(recv)
@@ -768,6 +850,8 @@ class SiteBlockService : VpnService() {
             } catch (e: Exception) {
                 // timeout or network error: try the next upstream
                 Log.e(TAG, "site block upstream $host failed", e)
+            } finally {
+                try { sock?.close() } catch (_: Exception) { }
             }
         }
         return null
@@ -822,7 +906,8 @@ class SiteBlockService : VpnService() {
         out[0] = 0x45
         out[1] = 0
         putU16(out, 2, total)
-        putU16(out, 4, (ipId++ and 0xFFFF))
+        val id = synchronized(ipIdLock) { ipId++ }
+        putU16(out, 4, (id and 0xFFFF))
         putU16(out, 6, 0x4000) // don't fragment
         out[8] = 64 // TTL
         out[9] = 17 // UDP
@@ -909,11 +994,12 @@ class SiteBlockService : VpnService() {
         running.set(false)
         isRunning = false
         try {
-            upstreamSock?.close()
+            dnsPool?.shutdownNow()
         } catch (e: Exception) {
             // ignore: shutting down
         }
-        upstreamSock = null
+        dnsPool = null
+        answerCache.clear()
         try {
             tun?.close() // unblocks the reader thread
         } catch (e: Exception) {
