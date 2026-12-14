@@ -230,7 +230,7 @@ class PowerBlockService : AccessibilityService() {
     private var installGuardOn = true
     private var lastInstallScan = 0L
     private var lastInstallBlock = 0L
-    private var lastPlayStoreScan = 0L
+    private var lastPlayStoreInstallScan = 0L
     // App-info guard (build 141): during a lock, the Settings App info
     // page for PowerLock itself must not be reachable — its Clear storage /
     // Clear cache / Force stop buttons would wipe the session or kill the
@@ -1766,8 +1766,8 @@ class PowerBlockService : AccessibilityService() {
             AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED,
             AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED -> {
                 val now = SystemClock.uptimeMillis()
-                if (now - lastPlayStoreScan < 100) return
-                lastPlayStoreScan = now
+                if (now - lastPlayStoreInstallScan < 100) return
+                lastPlayStoreInstallScan = now
                 checkPlayStoreSessions()
             }
         }
