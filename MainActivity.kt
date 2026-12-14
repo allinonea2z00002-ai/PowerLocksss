@@ -220,7 +220,7 @@ class MainActivity : Activity() {
     }
 
     /** Build 203 (audit B): a just-granted permission resumes its work. */
-    override fun onRequestPermissionsResult(requestCode: Int, permissions: Array<out String>, grantResults: IntArray) {
+    override fun onRequestPermissionsResult(requestCode: Int, permissions: Array<String>, grantResults: IntArray) {
         super.onRequestPermissionsResult(requestCode, permissions, grantResults)
         try {
             if (Perm.locationOn(this)) {

@@ -98,7 +98,7 @@ object Extra {
 
     /** Build number, bumped on every push — shown in Settings so the user can
      * confirm which build is installed. A String because L.num takes a String. */
-    const val BUILD_ID = "203"
+    const val BUILD_ID = "204"
 
     // ---------- extend time (never reduce) ----------
 
@@ -4088,11 +4088,11 @@ private fun MainActivity.groupEditorDialog(existing: AppGroup?, done: () -> Unit
         .setView(box)
         .setPositiveButton(L.t("Save", "সংরক্ষণ"), null)
         .setNegativeButton(L.t("Cancel", "বাতিল"), null)
-    val saveBlock: () -> Boolean = {
+    val saveBlock: () -> Boolean = save@{
             val name = nameEt.text.toString().trim()
             if (name.isEmpty()) {
                 toast(L.t("Give the group a name", "গ্রুপের একটা নাম দিন"))
-                return@saveBlock false
+                return@save false
             }
             if (existing == null) Extra.addAppGroup(this, name, chosen.toList())
             else Extra.updateAppGroup(this, existing.id, name, chosen.toList())
