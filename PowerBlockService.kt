@@ -877,7 +877,7 @@ class PowerBlockService : AccessibilityService() {
         // "PowerLock" in results without opening any protected page
         val cls = e.className?.toString() ?: ""
         if (cls.contains("search", ignoreCase = true)) return
-        val root = rootOverride ?: rootInActiveWindow ?: return
+        val root = rootOverride ?: eventWindowRoot(e) ?: return
         if (hasEditableNode(root)) return
         if (root.findAccessibilityNodeInfosByText("PowerLock").isNotEmpty() && now - lastAction >= 300) {
             lastAction = now
@@ -1490,11 +1490,11 @@ class PowerBlockService : AccessibilityService() {
         val pkg = e.packageName?.toString() ?: return
         if (pkg == packageName) return
         val now = SystemClock.uptimeMillis()
-        if (type == AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED && now - lastUninstallScan < 5) return
+        if (type == AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED && now - lastUninstallScan < 50) return
         lastUninstallScan = now
         val labels = uninstallProtectLabels()
         if (labels.isEmpty()) return
-        val root = rootInActiveWindow ?: return
+        val root = eventWindowRoot(e) ?: return
         // Forget the Play Store page once the user has left the Store and
         // is not in an installer dialog.
         if (type == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED && pkg != "com.android.vending" &&
@@ -1639,9 +1639,9 @@ class PowerBlockService : AccessibilityService() {
         // after the state change, and 120 ms was enough time to tap the
         // DNS radio before the block fired). State-changed always runs
         // at once.
-        if (type == AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED && now - lastDnsScan < 10) return
+        if (type == AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED && now - lastDnsScan < 50) return
         lastDnsScan = now
-        val root = rootInActiveWindow ?: return
+        val root = eventWindowRoot(e) ?: return
         val sb = StringBuilder()
         collectVisibleText(root, sb)
         if (sb.isEmpty()) return
@@ -1694,9 +1694,9 @@ class PowerBlockService : AccessibilityService() {
             type != AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED
         ) return
         val now = SystemClock.uptimeMillis()
-        if (type == AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED && now - lastUserScan < 10) return
+        if (type == AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED && now - lastUserScan < 50) return
         lastUserScan = now
-        val root = rootInActiveWindow ?: return
+        val root = eventWindowRoot(e) ?: return
         val sb = StringBuilder()
         collectVisibleText(root, sb)
         if (sb.isEmpty()) return
@@ -1853,7 +1853,7 @@ class PowerBlockService : AccessibilityService() {
         val ownSession = sessions.filter { it.installerPackageName == pkg }
         if (!installerPkg && ownSession.isEmpty() &&
             type != AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED) return
-        val root = rootOverride ?: rootInActiveWindow ?: return
+        val root = rootOverride ?: eventWindowRoot(e) ?: return
         val sb = StringBuilder()
         collectVisibleText(root, sb)
         if (sb.isEmpty()) return
@@ -2115,9 +2115,9 @@ class PowerBlockService : AccessibilityService() {
             type != AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED
         ) return
         val now = SystemClock.uptimeMillis()
-        if (type == AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED && now - lastAppInfoScan < 10) return
+        if (type == AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED && now - lastAppInfoScan < 50) return
         lastAppInfoScan = now
-        val root = rootInActiveWindow ?: return
+        val root = eventWindowRoot(e) ?: return
         val sb = StringBuilder()
         collectVisibleText(root, sb)
         if (sb.isEmpty()) return
@@ -2632,17 +2632,48 @@ class PowerBlockService : AccessibilityService() {
      * URL-like text instead — browser updates rename IDs, and a missed
      * ID must not mean a missed block.
      */
+    /**
+     * Build 200 (audit A2): roots of every window belonging to [pkg],
+     * not just the active one — in split-screen the app can sit in
+     * the non-focused pane while rootInActiveWindow is the other app.
+     * Falls back to the active root when the windows list is empty.
+     * Caller recycles every returned root.
+     */
+    private fun windowRootsFor(pkg: String): List<AccessibilityNodeInfo> {
+        val roots = ArrayList<AccessibilityNodeInfo>()
+        try {
+            for (w in windows ?: emptyList()) {
+                try {
+                    val r = w.root ?: continue
+                    if (r.packageName?.toString() == pkg) roots.add(r)
+                    else try { r.recycle() } catch (_: Exception) { }
+                } catch (_: Exception) { }
+            }
+        } catch (_: Exception) { }
+        if (roots.isEmpty()) {
+            try {
+                val r = rootInActiveWindow
+                if (r != null && r.packageName?.toString() == pkg) roots.add(r)
+                else try { r?.recycle() } catch (_: Exception) { }
+            } catch (_: Exception) { }
+        }
+        return roots
+    }
+
     private fun onBrowserWindowChanged(pkg: String, force: Boolean = false) {
         val now = SystemClock.uptimeMillis()
         if (!force && now - lastBrowserScanAt < 2000) return
         lastBrowserScanAt = now
         try {
-            val root = rootInActiveWindow ?: return
+            // Build 200 (audit A2): scan every window of this browser
+            // (split-screen pane included), not only the active root.
+            // Only scan when a watched browser is actually present —
+            // the event package can be stale (e.g. the lock was just
+            // started from this app while the browser was behind it);
+            // windowRootsFor only returns roots of this package.
+            for (root in windowRootsFor(pkg)) {
             try {
-                // only scan when a watched browser is actually in front —
-                // the event package can be stale (e.g. the lock was just
-                // started from this app while the browser was behind it)
-                if (!isBrowser(root.packageName?.toString())) return
+                if (!isBrowser(root.packageName?.toString())) continue
                 var foundAddressBar = false
                 for (id in addressBarIds) {
                     val nodes = try {
@@ -2674,6 +2705,7 @@ class PowerBlockService : AccessibilityService() {
                 if (siteKwOn) scanTypedFields(root, pkg)
             } finally {
                 try { root.recycle() } catch (_: Exception) { }
+            }
             }
         } catch (ex: Exception) {
             Log.e(TAG, "browser window scan failed", ex)
@@ -3089,15 +3121,16 @@ class PowerBlockService : AccessibilityService() {
         if (!force && now - lastTypedScanAt < 2000) return
         lastTypedScanAt = now
         try {
-            val root = rootInActiveWindow ?: return
-            try {
-                // only scan when a real app is in front — never our own
-                // package (typing a keyword in Settings must not block)
-                val rootPkg = root.packageName?.toString() ?: return
-                if (rootPkg == packageName) return
-                scanTypedFields(root, pkg)
-            } finally {
-                try { root.recycle() } catch (_: Exception) { }
+            // Build 200 (audit A2): every window of this package
+            // (split-screen pane included); never our own package
+            // (typing a keyword in Settings must not block).
+            if (pkg == packageName) return
+            for (root in windowRootsFor(pkg)) {
+                try {
+                    scanTypedFields(root, pkg)
+                } finally {
+                    try { root.recycle() } catch (_: Exception) { }
+                }
             }
         } catch (ex: Exception) {
             Log.e(TAG, "foreground typed-field scan failed", ex)
@@ -3227,16 +3260,16 @@ class PowerBlockService : AccessibilityService() {
         if (attempt == 0 && now - lastVisibleTextScan < 2000) return
         lastVisibleTextScan = now
         try {
-            val root = rootInActiveWindow ?: return
+            if (pkg == packageName) return
+            // Build 200 (audit A2): collect from every window of this
+            // package — in split-screen the app may be the non-focused
+            // pane, and the other pane's text must not be attributed
+            // to this package (windowRootsFor filters by package).
+            val roots = windowRootsFor(pkg)
             try {
-                val rootPkg = root.packageName?.toString() ?: return
-                if (rootPkg == packageName) return
-                // Only scan the window the event/recheck is about: in
-                // split-screen the active root can be the other pane,
-                // and its text must not be attributed to this package.
-                if (rootPkg != pkg) return
+                if (roots.isEmpty()) return
                 val sb = StringBuilder()
-                collectVisibleText(root, sb)
+                for (root in roots) collectVisibleText(root, sb)
                 if (sb.isEmpty()) return
                 val kw = try {
                     KeywordBlock.findMatch(applicationContext, sb.toString(), Extra.siteKeywords(applicationContext))
@@ -3266,7 +3299,9 @@ class PowerBlockService : AccessibilityService() {
                     scheduleVisibleKwRecheck(pkg, attempt)
                 }
             } finally {
-                try { root.recycle() } catch (_: Exception) { }
+                for (root in roots) {
+                    try { root.recycle() } catch (_: Exception) { }
+                }
             }
         } catch (ex: Exception) {
             Log.e(TAG, "visible text keyword scan failed", ex)
@@ -3690,14 +3725,17 @@ class PowerBlockService : AccessibilityService() {
             ) return true
             if ((pkg == "com.whatsapp" || pkg == "com.whatsapp.w4b") && cls.contains("status")) return true
         }
-        if (reelsTabSelected()) return true
+        if (reelsTabSelected(e)) return true
         return reelsUiScan(pkg)
     }
 
-    /** A marker tab is selected or checked (node, parent or grandparent). */
-    private fun reelsTabSelected(): Boolean {
+    /** A marker tab is selected or checked (node, parent or grandparent).
+     *  Build 200 (audit A2): the event's own window, not the active
+     *  one — split-screen reels live in the non-focused pane. */
+    private fun reelsTabSelected(e: AccessibilityEvent): Boolean {
+        var root: AccessibilityNodeInfo? = null
         return try {
-            val root = rootInActiveWindow ?: return false
+            root = eventWindowRoot(e) ?: return false
             for (marker in reelsTabMarkers) {
                 val nodes = root.findAccessibilityNodeInfosByText(marker)
                 for (n in nodes) {
@@ -3722,6 +3760,8 @@ class PowerBlockService : AccessibilityService() {
             false
         } catch (ex: Exception) {
             false
+        } finally {
+            try { root?.recycle() } catch (_: Exception) { }
         }
     }
 

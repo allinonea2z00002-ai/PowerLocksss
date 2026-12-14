@@ -98,7 +98,7 @@ object Extra {
 
     /** Build number, bumped on every push — shown in Settings so the user can
      * confirm which build is installed. A String because L.num takes a String. */
-    const val BUILD_ID = "199"
+    const val BUILD_ID = "200"
 
     // ---------- extend time (never reduce) ----------
 
@@ -133,6 +133,31 @@ object Extra {
 
     private val lastLog = HashMap<String, Long>()
 
+    // Build 200 (audit A3): parsed attempts cache. logAttempt used to
+    // re-parse up to 1000 JSON entries on the accessibility thread for
+    // every block; now the parsed array is kept and reused while the
+    // stored string is unchanged. Guarded by @Synchronized on the
+    // logAttempt/attempts/attemptsFull/clearAttempts methods.
+    private var attemptsCacheRaw: String? = null
+    private var attemptsCacheArr: JSONArray? = null
+
+    /** Parsed attempts array, from cache when the raw string matches. */
+    @Synchronized
+    private fun attemptsArray(p: android.content.SharedPreferences): JSONArray {
+        val raw = Store.safeString(p, "attempts", "[]") ?: "[]"
+        val cached = attemptsCacheArr
+        if (cached != null && attemptsCacheRaw == raw) return cached
+        val arr = try {
+            JSONArray(raw)
+        } catch (e: Exception) {
+            backupCorruptJson(p, "attempts", raw)
+            JSONArray()
+        }
+        attemptsCacheRaw = raw
+        attemptsCacheArr = arr
+        return arr
+    }
+
     /** One diagnostics log entry: when, which check caught it, which app, what matched. */
     data class DiagEvent(val t: Long, val k: String, val p: String, val d: String)
 
@@ -152,13 +177,7 @@ object Extra {
             if (now - last < 3000L) return
             lastLog[kind] = now
             val p = Store.lock(ctx)
-            val rawAttempts = p.getString("attempts", "[]")
-            val old = try {
-                JSONArray(rawAttempts)
-            } catch (e: Exception) {
-                backupCorruptJson(p, "attempts", rawAttempts)
-                JSONArray()
-            }
+            val old = attemptsArray(p) // build 200: cached parse
             val out = JSONArray()
             val from = if (old.length() >= 1000) old.length() - 999 else 0
             for (i in from until old.length()) out.put(old.get(i))
@@ -170,18 +189,22 @@ object Extra {
             out.put(o)
             // lifetime block counter (the attempts list is capped at 1000): seeds once from the list
             val total = if (p.contains("blocks_total")) p.getLong("blocks_total", 0) else old.length().toLong()
-            p.edit().putString("attempts", out.toString()).putLong("blocks_total", total + 1).apply()
+            val outRaw = out.toString()
+            p.edit().putString("attempts", outRaw).putLong("blocks_total", total + 1).apply()
+            attemptsCacheRaw = outRaw
+            attemptsCacheArr = out
             if (total + 1 == 1000L) Badges.award(ctx, "blocks_1000")
         } catch (e: Exception) {
             Log.e(TAG, "logAttempt failed", e)
         }
     }
 
+    @Synchronized
     fun attempts(ctx: Context): List<Pair<Long, String>> {
         val out = ArrayList<Pair<Long, String>>()
-        val raw = Store.lock(ctx).getString("attempts", "[]")
+        val raw = Store.safeString(Store.lock(ctx), "attempts", "[]")
         try {
-            val arr = JSONArray(raw)
+            val arr = attemptsArray(Store.lock(ctx))
             for (i in 0 until arr.length()) {
                 try {
                     val o = arr.getJSONObject(i)
@@ -196,11 +219,12 @@ object Extra {
     }
 
     /** Full diagnostics rows (time, kind, app package, what matched). Old rows yield "" for p/d. */
+    @Synchronized
     fun attemptsFull(ctx: Context): List<DiagEvent> {
         val out = ArrayList<DiagEvent>()
-        val raw = Store.lock(ctx).getString("attempts", "[]")
+        val raw = Store.safeString(Store.lock(ctx), "attempts", "[]")
         try {
-            val arr = JSONArray(raw)
+            val arr = attemptsArray(Store.lock(ctx))
             for (i in 0 until arr.length()) {
                 try {
                     val o = arr.getJSONObject(i)
@@ -215,9 +239,12 @@ object Extra {
     }
 
     /** Wipes the diagnostics log (the lifetime blocks_total counter is kept). */
+    @Synchronized
     fun clearAttempts(ctx: Context) {
         try {
             Store.lock(ctx).edit().remove("attempts").apply()
+            attemptsCacheRaw = null
+            attemptsCacheArr = null
         } catch (e: Exception) {
             Log.e(TAG, "clearAttempts failed", e)
         }
