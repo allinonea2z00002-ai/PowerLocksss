@@ -88,6 +88,7 @@ object FocusSound {
      * synchronized finalize calls stop() here, so reading Store inside
      * would invert lock order and can deadlock with the Watchdog. */
     fun sync(ctx: Context) {
+        return // Build 236: sound option removed at user request
         val gen = generation
         val protecting = Store.isSessionProtecting(ctx) || Store.isLocProtecting(ctx)
         val ch = choice(ctx)
@@ -100,6 +101,7 @@ object FocusSound {
 
     /** Restore mixer sounds left on before a restart/process death. */
     fun restoreMix(ctx: Context) {
+        return // Build 236: sound option removed
         synchronized(this) {
             // Read the mix map under the lock: a stop landing between
             // the read and the lock must not be undone by stale data.
@@ -118,6 +120,7 @@ object FocusSound {
     /** The user picked a sound in Settings: start right away even on silent/vibrate. */
     @Synchronized
     fun startExplicit(ctx: Context) {
+        return // Build 236: sound option removed
         // Bump the token: a sync() that captured the old generation and
         // read "not protecting" before this preview must not kill it
         generation++
@@ -218,6 +221,7 @@ object FocusSound {
      * Returns false when audio focus could not be taken (nothing is left enabled then). */
     @Synchronized
     fun startMixSound(ctx: Context, ch: String, vol: Float): Boolean {
+        return false // Build 236: sound option removed
         if (ch !in SOUNDS) return false
         generation++ // explicit mixer start wins over any stale sync() still in flight
         val v = vol.coerceIn(0f, 1f)

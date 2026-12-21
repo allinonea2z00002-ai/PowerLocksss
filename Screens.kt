@@ -3044,20 +3044,6 @@ class SettingsScreen(private val a: MainActivity) {
                 a.tv("›", 22f, C.muted)
             ) { blockMessageDialog() }
         )
-        // focus sound during a lock (generated in code — no downloads)
-        val mixN = FocusSound.mixVolumes(a).size
-        val soundSub = if (mixN > 0) {
-            L.t("Mixer: ", "মিক্সার: ") + L.num(mixN.toString()) + L.t(" sounds playing", "টা সাউন্ড বাজছে")
-        } else {
-            FocusSound.label(FocusSound.choice(a)) + " · " + L.t("plays during a lock", "লক চলাকালীন বাজবে")
-        }
-        gen.addView(
-            a.row(
-                L.t("Focus sounds", "ফোকাস সাউন্ড"),
-                soundSub,
-                a.tv("›", 22f, C.muted)
-            ) { focusSoundDialog() }
-        )
         // home wallpaper: a gallery photo behind the Home screen
         gen.addView(
             a.row(
