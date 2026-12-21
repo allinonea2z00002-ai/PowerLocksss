@@ -306,6 +306,13 @@ class PowerBlockService : AccessibilityService() {
     // would remove the lock. Lock-gated (only fires while protecting()).
     private var installGuardOn = true
     private var lastInstallBlock = 0L
+    // Build 239: normalised installed-app label -> package, only
+    // when the label is unique. Lets a sideload UPDATE screen be
+    // recognised before any session exists (the session is only
+    // staged after the Install/Update tap commits, so the old
+    // session-only identification blocked every sideload update).
+    private var installedLabelPkgs: Map<String, String> = emptyMap()
+    private var installedLabelPkgsBuiltAt = 0L
     // Build 222 (A1): background Play Store session check throttle +
     // per-session re-block spacing (abandon may be refused).
     private var lastBgInstallCheck = 0L
@@ -3698,8 +3705,16 @@ class PowerBlockService : AccessibilityService() {
                 if (storeRoot != null &&
                     !installOverlayUp("com.android.vending")
                 ) {
-                    val btns = playStoreButtons(storeRoot)
-                    if (btns and 1 != 0 && btns and 2 == 0 &&
+                    // Build 239 (phone report): a list/search page
+                    // shows many Install buttons - browsing it must
+                    // stay free, so only a page with exactly ONE
+                    // Install button (a single app's page) and no
+                    // Update button is pre-blocked. An Install tap
+                    // on a list page is still caught by the click
+                    // backup above (honest limit: that download
+                    // may already have started).
+                    val btns = playStoreButtonCounts(storeRoot)
+                    if (btns.first == 1 && btns.second == 0 &&
                         !playStorePageNamesAllowlisted(
                             guardWindowId(e, null))
                     ) {
@@ -3739,12 +3754,17 @@ class PowerBlockService : AccessibilityService() {
         return true
     }
 
-    /** Build 237: bit 1 = visible exact Install button on this
-     *  Store screen, bit 2 = visible Update button. Bounded walk;
-     *  a button-sized node is required when bounds are known, so
-     *  a stray "Install" word in body text does not block. */
-    private fun playStoreButtons(root: AccessibilityNodeInfo): Int {
-        var flags = 0
+    /** Build 237/239: (visible exact Install buttons, visible
+     *  Update buttons) on this Store screen, counted per node so
+     *  a text+description duplicate on one button counts once.
+     *  Bounded walk; a button-sized node is required when bounds
+     *  are known, so a stray "Install" word in body text does
+     *  not block. */
+    private fun playStoreButtonCounts(
+        root: AccessibilityNodeInfo
+    ): Pair<Int, Int> {
+        var installCount = 0
+        var updateCount = 0
         var used = 0
         val stack = ArrayDeque<AccessibilityNodeInfo>()
         stack.add(root)
@@ -3757,26 +3777,25 @@ class PowerBlockService : AccessibilityService() {
                         val texts = listOfNotNull(
                             n.text?.toString(),
                             n.contentDescription?.toString())
-                        for (t in texts) {
-                            val norm = normaliseName(t)
-                            val isBtn = isInstallButtonText(norm) ||
-                                norm == "update" ||
-                                norm == normaliseName("আপডেট") ||
-                                norm == normaliseName("अपडेट") ||
-                                norm == normaliseName("تحديث")
-                            if (isBtn) {
-                                val r = Rect()
-                                try { n.getBoundsInScreen(r) }
-                                catch (_: Exception) { }
-                                val sized = r.width() == 0 ||
-                                    (r.width() >= 70 && r.height() >= 30)
-                                if (sized) {
-                                    if (isInstallButtonText(norm)) {
-                                        flags = flags or 1
-                                    } else {
-                                        flags = flags or 2
-                                    }
-                                }
+                        val norms = texts.map { normaliseName(it) }
+                        val nodeInstall = norms.any {
+                            isInstallButtonText(it)
+                        }
+                        val nodeUpdate = !nodeInstall && norms.any {
+                            it == "update" ||
+                                it == normaliseName("আপডেট") ||
+                                it == normaliseName("अपडेट") ||
+                                it == normaliseName("تحديث")
+                        }
+                        if (nodeInstall || nodeUpdate) {
+                            val r = Rect()
+                            try { n.getBoundsInScreen(r) }
+                            catch (_: Exception) { }
+                            val sized = r.width() == 0 ||
+                                (r.width() >= 70 && r.height() >= 30)
+                            if (sized) {
+                                if (nodeInstall) installCount++
+                                else updateCount++
                             }
                         }
                     }
@@ -3800,7 +3819,7 @@ class PowerBlockService : AccessibilityService() {
                 }
             }
         }
-        return flags
+        return installCount to updateCount
     }
 
     /** Build 237: an install guard overlay for [pkg] is already
@@ -4079,7 +4098,19 @@ class PowerBlockService : AccessibilityService() {
                 if (parts.any { isInstallButtonText(it) } &&
                     !installOverlayUp(pkg)
                 ) {
-                    blockInstall(pkg, "New app")
+                    // Build 239: some installers label an UPDATE
+                    // button "Install". If this screen is positively
+                    // an installed app's update, let the tap run.
+                    val clickRoot = eventWindowRoot(e)
+                    val clickUpdate = if (clickRoot == null) null else {
+                        val csb = StringBuilder()
+                        collectVisibleText(clickRoot, csb)
+                        installerUpdateTarget(
+                            clickRoot, normaliseName(csb.toString()))
+                    }
+                    if (clickUpdate == null) {
+                        blockInstall(pkg, "New app")
+                    }
                 }
             }
             return
@@ -4283,7 +4314,97 @@ class PowerBlockService : AccessibilityService() {
             } catch (_: Exception) { false }
             if (alreadyInstalled) return
         }
+        // Build 239 (phone report: updates could not install at
+        // all): a sideload confirmation has NO session yet, so
+        // targetPkg is null for a genuine update too and the old
+        // fail-closed blocked it. Identify the update from the
+        // screen itself: title-zone label exactly matching ONE
+        // installed app (or an allowlisted label), plus update
+        // wording or the small confirmation-dialog shape. A
+        // session-identified new app above still blocks; only
+        // the unidentified case can be spared this way.
+        if (targetPkg == null && installerPkg) {
+            val updPkg = installerUpdateTarget(root, pageText)
+            if (updPkg != null && updPkg != packageName) return
+        }
         blockInstall(pkg, if (isUpdateWord) "Update" else "New app")
+    }
+
+    /** Build 239: normalised label -> package for installed
+     *  apps whose label is unique (ambiguous labels dropped, so
+     *  a same-named copy cannot borrow another app's identity).
+     *  Cached 60 s; built only when an installer screen needs
+     *  identifying. Own package excluded - its update blocks. */
+    private fun installedLabelMap(): Map<String, String> {
+        val now = SystemClock.uptimeMillis()
+        if (installedLabelPkgs.isNotEmpty() &&
+            now - installedLabelPkgsBuiltAt < 60000
+        ) return installedLabelPkgs
+        val map = HashMap<String, String>()
+        val ambiguous = HashSet<String>()
+        try {
+            for (ai in packageManager.getInstalledApplications(0)) {
+                if (ai.packageName == packageName) continue
+                val label = try {
+                    packageManager.getApplicationLabel(ai).toString()
+                } catch (_: Exception) { "" }
+                val norm = normaliseName(label)
+                if (norm.length < 3) continue
+                if (map.containsKey(norm)) ambiguous.add(norm)
+                else map[norm] = ai.packageName
+            }
+        } catch (_: Exception) { }
+        for (a in ambiguous) map.remove(a)
+        installedLabelPkgs = map
+        installedLabelPkgsBuiltAt = now
+        return map
+    }
+
+    /** Build 239: package this installer screen is updating, or
+     *  null. Requires ALL of: a title-zone node exactly matching
+     *  one installed app's label (or an install-allowlisted
+     *  app's remembered label), exactly one such match, and
+     *  either update wording on screen or the small installer
+     *  confirmation-dialog shape - a big store/detail page or a
+     *  chat mentioning the app never qualifies. Honest limit: a
+     *  new app deliberately copying an installed app's exact
+     *  label and showing a confirmation dialog would be spared
+     *  as an "update"; that is the price of letting real
+     *  sideload updates through before any session exists. */
+    private fun installerUpdateTarget(
+        root: AccessibilityNodeInfo, pageText: String
+    ): String? {
+        val shape = pageShape(root)
+        val titleTexts = HashSet<String>()
+        for (i in shape.nodeTextsNorm.indices) {
+            val top = shape.nodeTextTops.getOrElse(i) { shape.rootTop }
+            val inTitleZone = shape.rootHeight <= 0 ||
+                top - shape.rootTop < shape.rootHeight / 2
+            if (inTitleZone) titleTexts.add(shape.nodeTextsNorm[i])
+        }
+        if (titleTexts.isEmpty()) return null
+        val labels = installedLabelMap()
+        val matches = HashSet<String>()
+        for (t in titleTexts) labels[t]?.let { matches.add(it) }
+        for (pkg in Extra.installAllowApps(this)) {
+            if (pkg == packageName) continue
+            val remembered = Extra.installAllowLabel(this, pkg)
+            if (remembered != null &&
+                normaliseName(remembered) in titleTexts
+            ) matches.add(pkg)
+        }
+        if (matches.size != 1) return null
+        val stripped = pageText.replace("uninstall", " ")
+            .replace(normaliseName("আনইনস্টল"), " ")
+            .replace(normaliseName("अनइंस्टॉल"), " ")
+            .replace(normaliseName("إلغاء التثبيت"), " ")
+            .replace(normaliseName("إلغاء تثبيت"), " ")
+        val updateWord = stripped.contains("update") ||
+            stripped.contains(normaliseName("আপডেট")) ||
+            stripped.contains(normaliseName("अपडेट")) ||
+            stripped.contains(normaliseName("تحديث"))
+        if (!updateWord && !installerConfirmationLike(root)) return null
+        return matches.first()
     }
 
     /** All staged install sessions, whoever staged them (system
