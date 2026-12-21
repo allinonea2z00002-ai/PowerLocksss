@@ -157,7 +157,10 @@ object FocusSound {
         appCtx = ctx.applicationContext
         wantsPlay = true
         stopSingle()
-        if (!ensureFocus(ctx)) {
+        // Build 235: an explicit choice plays even when the focus
+        // request is refused (see startMixSound); auto-play still
+        // respects a refusal, e.g. during a call.
+        if (!ensureFocus(ctx) && !explicit) {
             wantsPlay = false
             return
         }
@@ -231,13 +234,12 @@ object FocusSound {
             }
             return true
         }
-        if (!ensureFocus(ctx)) {
-            // focus denied: roll the sound back out so the UI stays honest
-            val rolled = mixVolumes(ctx).toMutableMap()
-            rolled.remove(ch)
-            saveMix(ctx, rolled)
-            return false
-        }
+        // Build 235 (phone test 2026-12-21): on the user's phone the
+        // focus request is refused even with nothing else playing, and
+        // the mixer then never started. This is an explicit user tap,
+        // so play anyway without focus — focus is a courtesy to other
+        // apps, not a permission to make sound.
+        ensureFocus(ctx)
         if (!startStream(ch, v)) {
             // stream failed to start: roll the sound back out
             val rolled = mixVolumes(ctx).toMutableMap()
@@ -277,11 +279,18 @@ object FocusSound {
     // ---------- streams + audio focus (shared by both modes) ----------
 
     private fun startStream(ch: String, vol: Float): Boolean {
+        // Build 235: if the 22050 Hz path is dead on this device,
+        // retry once at 44100 Hz before giving up.
+        if (startStreamAt(ch, vol, RATE)) return true
+        return startStreamAt(ch, vol, 44100)
+    }
+
+    private fun startStreamAt(ch: String, vol: Float, rate: Int): Boolean {
         var tr: AudioTrack? = null
         try {
-            val minBuf = AudioTrack.getMinBufferSize(RATE, AudioFormat.CHANNEL_OUT_MONO, AudioFormat.ENCODING_PCM_16BIT)
+            val minBuf = AudioTrack.getMinBufferSize(rate, AudioFormat.CHANNEL_OUT_MONO, AudioFormat.ENCODING_PCM_16BIT)
             if (minBuf <= 0) return false // build 234: dead audio path, do not start a zombie
-            val bufSize = (minBuf * 2).coerceAtLeast(RATE / 2)
+            val bufSize = (minBuf * 2).coerceAtLeast(rate / 2)
             tr = AudioTrack.Builder()
                 .setAudioAttributes(
                     AudioAttributes.Builder()
@@ -291,7 +300,7 @@ object FocusSound {
                 )
                 .setAudioFormat(
                     AudioFormat.Builder()
-                        .setSampleRate(RATE)
+                        .setSampleRate(rate)
                         .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
                         .setChannelMask(AudioFormat.CHANNEL_OUT_MONO)
                         .build()
