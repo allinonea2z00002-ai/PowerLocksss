@@ -271,7 +271,7 @@ object PdfBooks {
             .sortedByDescending { it.addedAt }
     }
 
-    private fun save(ctx: Context, list: List<PdfBook>) {
+    private fun save(ctx: Context, list: List<PdfBook>): Boolean {
         try {
             val arr = JSONArray()
             for (b in list) {
@@ -286,9 +286,13 @@ object PdfBooks {
             }
             // Build 225: commit, not apply - the list is tiny, and a
             // process death right after adding a book must not lose it.
-            Store.settings(ctx).edit().putString(KEY, arr.toString()).commit()
+            // Build 238: report commit failure instead of a
+            // false "saved" toast in the UI.
+            return Store.settings(ctx).edit()
+                .putString(KEY, arr.toString()).commit()
         } catch (e: Exception) {
             Log.e(TAG, "pdf books save failed", e)
+            return false
         }
     }
 
@@ -318,6 +322,19 @@ object PdfBooks {
                 raw ?: Store.settings(ctx).all[FOLDERS_KEY]?.toString())
             Log.e(TAG, "pdf folders load failed", e)
         }
+        // Build 238: self-healing - a book whose folder name is
+        // missing from the folder list (corrupt JSON, rename
+        // interrupted) used to be invisible everywhere. Union
+        // the books' folder names back into the list.
+        try {
+            for (b in all(ctx)) {
+                val f = b.folder.trim()
+                if (f.isNotEmpty() && f != ALL_FOLDER && f !in out) {
+                    out.add(f)
+                }
+            }
+        } catch (_: Exception) {
+        }
         return out
     }
 
@@ -331,21 +348,23 @@ object PdfBooks {
             val arr = JSONArray()
             for (f in list) if (f != ALL_FOLDER) arr.put(f)
             arr.put(n)
-            Store.settings(ctx).edit().putString(FOLDERS_KEY, arr.toString()).commit()
-            return true
+            return Store.settings(ctx).edit()
+                .putString(FOLDERS_KEY, arr.toString()).commit()
         } catch (e: Exception) {
             Log.e(TAG, "pdf folder save failed", e)
             return false
         }
     }
 
-    private fun saveFolders(ctx: Context, list: List<String>) {
-        try {
+    private fun saveFolders(ctx: Context, list: List<String>): Boolean {
+        return try {
             val arr = JSONArray()
             for (f in list) if (f != ALL_FOLDER) arr.put(f)
-            Store.settings(ctx).edit().putString(FOLDERS_KEY, arr.toString()).commit()
+            Store.settings(ctx).edit()
+                .putString(FOLDERS_KEY, arr.toString()).commit()
         } catch (e: Exception) {
             Log.e(TAG, "pdf folders save failed", e)
+            false
         }
     }
 
@@ -357,9 +376,11 @@ object PdfBooks {
         val list = folders(ctx)
         if (old !in list || (n != old && n in list)) return false
         if (n == old) return true
-        saveFolders(ctx, list.map { if (it == old) n else it })
-        save(ctx, all(ctx).map { if (it.folder == old) it.copy(folder = n) else it })
-        return true
+        val booksOk = save(ctx, all(ctx).map {
+            if (it.folder == old) it.copy(folder = n) else it
+        })
+        val foldersOk = saveFolders(ctx, list.map { if (it == old) n else it })
+        return booksOk && foldersOk
     }
 
     /** Build 216 (audit C): delete a user folder. With [deleteBooks]
@@ -375,8 +396,20 @@ object PdfBooks {
         } else if (inside.isNotEmpty()) {
             save(ctx, all(ctx).map { if (it.folder == name) it.copy(folder = ALL_FOLDER) else it })
         }
-        saveFolders(ctx, list.filter { it != name })
-        return true
+        return saveFolders(ctx, list.filter { it != name })
+    }
+
+    /** Build 238: move one book to another folder (ALL_FOLDER =
+     *  no folder). Bookmarks/progress are kept - only the folder
+     *  name on the entry changes. */
+    fun moveBook(ctx: Context, id: String, folder: String): Boolean {
+        val list = all(ctx)
+        if (list.none { it.id == id }) return false
+        return save(ctx, list.map {
+            if (it.id == id) {
+                it.copy(folder = folder.ifBlank { ALL_FOLDER })
+            } else it
+        })
     }
 
     fun add(ctx: Context, title: String, fileName: String, folder: String, pageCount: Int): PdfBook {
@@ -655,6 +688,11 @@ object PdfBooks {
     }
 }
 
+// Build 238: folder the add flow was started from (preselected
+// in the choice dialog) and folder to open after a book is added.
+private var pdfPreferredFolder: String? = null
+private var pdfOpenFolderRequest: String? = null
+
 /** The "আমার বই" tab (build 132): one simple screen, exactly like the
  * approved demo — "PDF যোগ করো", "ফোল্ডার বানাও", and a plain list of
  * folders; tapping a folder shows only its PDFs. No search, no goal,
@@ -684,6 +722,11 @@ fun MainActivity.buildPdfLibraryScreen(): View {
     col.orientation = LinearLayout.VERTICAL
     sv.addView(col, lp(MATCH, WRAP))
     fun rebuild() {
+        // Build 238: after adding, open the folder the book went to.
+        pdfOpenFolderRequest?.let {
+            openFolder = it
+            pdfOpenFolderRequest = null
+        }
         col.removeAllViews()
         // Build 213 (audit B): dead entries (file gone) are pruned.
         val pruned = PdfBooks.pruneMissing(this)
@@ -703,8 +746,13 @@ fun MainActivity.buildPdfLibraryScreen(): View {
                 rebuild()
             }, lp(MATCH, WRAP))
         } else {
+            // Build 238: "সব বই" is a true all-books view now -
+            // foldered books no longer vanish from it. (Books
+            // with no folder still store ALL_FOLDER as before.)
+            val shown = if (folder == PdfBooks.ALL_FOLDER) books
+                else books.filter { it.folder == folder }
             col.addView(
-                buildPdfFolderView(folder, books.filter { it.folder == folder }) {
+                buildPdfFolderView(folder, shown) {
                     openFolder = null
                     rebuild()
                 },
@@ -723,9 +771,12 @@ fun MainActivity.buildPdfLibraryScreen(): View {
  * time), and being at a saved place (location protection) does NOT block
  * adding — it lasts all day at home, and adding a book cannot bypass
  * any protection; reading during a lock is allowed anyway. */
-private fun MainActivity.buildPdfAddButton(): View {
+private fun MainActivity.buildPdfAddButton(
+    preferredFolder: String? = null
+): View {
     val addBtn = primaryBtn(L.t("Add book", "PDF যোগ করো"))
     addBtn.setOnClickListener {
+        pdfPreferredFolder = preferredFolder
         if (Store.isActive(this)) {
             toast(
                 L.t(
@@ -811,7 +862,8 @@ private fun MainActivity.buildPdfLibraryHome(
         if (allFolders.size <= 1) return c
     }
     for (folder in allFolders) {
-        val count = books.count { it.folder == folder }
+        val count = if (folder == PdfBooks.ALL_FOLDER) books.size
+            else books.count { it.folder == folder }
         val r = LinearLayout(this)
         r.gravity = Gravity.CENTER_VERTICAL
         r.setPadding(0, dp(10), 0, dp(10))
@@ -856,7 +908,7 @@ private fun MainActivity.buildPdfFolderView(
     back.setOnClickListener { onBack() }
     c.addView(back, lp(MATCH, WRAP))
     c.addView(section(folder))
-    c.addView(buildPdfAddButton(), lp(MATCH, dp(48), t = dp(8)))
+    c.addView(buildPdfAddButton(folder), lp(MATCH, dp(48), t = dp(8)))
     if (books.isEmpty()) {
         c.addView(
             tv(
@@ -897,25 +949,75 @@ private fun MainActivity.buildPdfBookRow(book: PdfBook): View {
         )
     }
     r.addView(col, lp(0, WRAP, weight = 1f))
-    val del = tv("✕", 16f, C.danger, 1)
-    del.setPadding(dp(8), dp(8), dp(8), dp(8))
-    del.setOnClickListener {
-        if (pdfChangeBlocked()) return@setOnClickListener // build 216
-        dlg().setTitle(book.title)
-            .setMessage(L.t("Delete this book?", "এই বইটি মুছবেন?"))
-            .setPositiveButton(L.t("Delete", "মুছুন")) { _, _ ->
-                if (pdfChangeBlocked()) return@setPositiveButton // build 216
-                PdfBooks.remove(this, book.id)
-                toast(L.t("Book deleted", "বইটি মোছা হয়েছে"))
-                pdfLibraryRefresh?.invoke()
-            }
-            .setNegativeButton(L.t("Cancel", "বাতিল"), null)
-            .show()
-    }
-    r.addView(del)
+    // Build 238: ⋮ menu - move to another folder, or delete.
+    // (Before, a book in the wrong folder could only be deleted
+    // and re-added, losing bookmarks/progress.)
+    val opts = tv("⋮", 20f, C.muted, 1)
+    opts.setPadding(dp(10), dp(6), dp(10), dp(6))
+    opts.setOnClickListener { showPdfBookOptions(book) }
+    r.addView(opts)
     r.pressFeedback()
     r.setOnClickListener { openPdfReader(book) }
+    r.setOnLongClickListener { showPdfBookOptions(book); true }
     return r
+}
+
+/** Build 238: move/delete options for one book. */
+private fun MainActivity.showPdfBookOptions(book: PdfBook) {
+    if (pdfChangeBlocked()) return
+    val items: Array<CharSequence> = arrayOf(
+        L.t("Move to folder", "ফোল্ডারে সরাও"),
+        L.t("Delete book", "বই মুছো")
+    )
+    dlg().setTitle(book.title)
+        .setItems(items) { _, which ->
+            if (pdfChangeBlocked()) return@setItems
+            if (which == 0) {
+                showPdfMoveBookDialog(book)
+            } else {
+                dlg().setTitle(book.title)
+                    .setMessage(L.t("Delete this book?", "এই বইটি মুছবেন?"))
+                    .setPositiveButton(L.t("Delete", "মুছুন")) { _, _ ->
+                        if (pdfChangeBlocked()) {
+                            return@setPositiveButton
+                        }
+                        PdfBooks.remove(this, book.id)
+                        toast(L.t("Book deleted", "বইটি মোছা হয়েছে"))
+                        pdfLibraryRefresh?.invoke()
+                    }
+                    .setNegativeButton(L.t("Cancel", "বাতিল"), null)
+                    .show()
+            }
+        }
+        .setNegativeButton(L.t("Cancel", "বাতিল"), null)
+        .show()
+}
+
+/** Build 238: pick the destination folder for [book]. */
+private fun MainActivity.showPdfMoveBookDialog(book: PdfBook) {
+    val folders = PdfBooks.folders(this)
+    val items: Array<CharSequence> = folders.map {
+        (if (it == book.folder) "✓ " else "") + it
+    }.map { it as CharSequence }.toTypedArray()
+    dlg().setTitle(L.t("Move to folder", "ফোল্ডারে সরাও"))
+        .setItems(items) { _, which ->
+            if (pdfChangeBlocked()) return@setItems
+            val dest = folders[which]
+            if (dest == book.folder) return@setItems
+            if (PdfBooks.moveBook(this, book.id, dest)) {
+                toast(L.t(
+                    "Book moved to $dest",
+                    "বইটি \"$dest\"-তে সরানো হয়েছে"))
+                pdfOpenFolderRequest = dest
+            } else {
+                toast(L.t(
+                    "Could not move the book - try again",
+                    "বইটি সরানো যায়নি — আবার চেষ্টা করুন"))
+            }
+            pdfLibraryRefresh?.invoke()
+        }
+        .setNegativeButton(L.t("Cancel", "বাতিল"), null)
+        .show()
 }
 
 /** Build 216 (audit C): rename or delete one user folder. */
@@ -1034,7 +1136,13 @@ fun MainActivity.showPdfNewFolderDialog(
 
 /** After picking a PDF, ask which folder it goes into (or make a new one). */
 fun MainActivity.showPdfFolderDialog(pending: PendingPdf) {
-    val folders = PdfBooks.folders(this)
+    // Build 238: the folder the add started from comes first.
+    val pref = pdfPreferredFolder
+    val folders = PdfBooks.folders(this).let { list ->
+        if (pref != null && pref in list) {
+            listOf(pref) + list.filter { it != pref }
+        } else list
+    }
     // NB: setItems needs Array<CharSequence> — a plain toTypedArray() gives
     // Array<String>, which Kotlin will not pass (arrays are invariant).
     val items: Array<CharSequence> = (folders + L.t("New folder…", "নতুন ফোল্ডার…"))
@@ -1056,7 +1164,9 @@ fun MainActivity.showPdfFolderDialog(pending: PendingPdf) {
             if (which == folders.size) {
                 showPdfNewFolderDialog(
                     onCreated = { name -> finishAddBook(pending, name) },
-                    onCancel = { deletePending() }
+                    // Build 238: Cancel returns to the folder
+                    // choice instead of discarding the book.
+                    onCancel = { showPdfFolderDialog(pending) }
                 )
             } else {
                 finishAddBook(pending, folders[which])
@@ -1079,7 +1189,19 @@ private fun MainActivity.finishAddBook(pending: PendingPdf, folder: String) {
     if (PdfBooks.all(this).none { it.fileName == pending.fileName }) {
         PdfBooks.add(this, pending.title, pending.fileName, folder, pending.pageCount)
     }
+    if (PdfBooks.all(this).none { it.fileName == pending.fileName }) {
+        // Build 238: save failed - say so, keep the pending
+        // book so the choice dialog can retry.
+        toast(L.t(
+            "Could not add this PDF - try again",
+            "এই পিডিএফটি যোগ করা যায়নি — আবার চেষ্টা করুন"))
+        return
+    }
     PdfBooks.clearPendingBook(this, pending.fileName)
+    pdfPreferredFolder = null
+    // Build 238: land in the folder the book went into, so it
+    // is visible at once instead of "added but nowhere to see".
+    pdfOpenFolderRequest = folder
     toast(L.t("Book added", "বই যোগ হয়েছে"))
     pdfLibraryRefresh?.invoke()
 }
