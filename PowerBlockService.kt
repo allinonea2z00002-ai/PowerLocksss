@@ -306,6 +306,13 @@ class PowerBlockService : AccessibilityService() {
     // would remove the lock. Lock-gated (only fires while protecting()).
     private var installGuardOn = true
     private var lastInstallBlock = 0L
+    // Build 242: first-seen time of an unidentified installer
+    // window while the install allowlist is non-empty. The
+    // fail-closed block waits out a short grace (rescans at
+    // ~200/500/1000 ms) so an allowlisted app's title can load
+    // and be recognised before the block + Back closes the
+    // installer (NetSpeed still blocked on Build 241).
+    private val installGraceFirstSeen = HashMap<String, Long>()
     // Build 239: normalised installed-app label -> package, only
     // when the label is unique. Lets a sideload UPDATE screen be
     // recognised before any session exists (the session is only
@@ -4141,7 +4148,8 @@ class PowerBlockService : AccessibilityService() {
                     val clickUpdate = if (clickRoot == null) null else {
                         val csb = StringBuilder()
                         collectVisibleText(clickRoot, csb)
-                        installerAllowlistTarget(clickRoot)
+                        installerAllowlistTarget(
+                            clickRoot, normaliseName(csb.toString()))
                             ?: installerUpdateTarget(
                                 clickRoot,
                                 normaliseName(csb.toString()))
@@ -4181,9 +4189,12 @@ class PowerBlockService : AccessibilityService() {
         val root = rootOverride ?: eventWindowRoot(e)
         if (root == null) {
             // Build 237: window event beat the tree - recheck
-            // once instead of losing this screen forever.
-            if (!force && installerPkg) {
-                scheduleGuardRecheck("install", pkg, wid, 150,
+            // instead of losing this screen forever. Build 242:
+            // keep rechecking through the allowlist grace window
+            // (a forced recheck that still finds no tree used to
+            // give up, and the title never got recognised).
+            if (installerPkg && (!force || installGraceActive(pkg, wid))) {
+                scheduleGuardRecheck("install", pkg, wid, 200,
                     e.className?.toString() ?: "")
             }
             return
@@ -4191,8 +4202,8 @@ class PowerBlockService : AccessibilityService() {
         val sb = StringBuilder()
         collectVisibleText(root, sb)
         if (sb.isEmpty()) {
-            if (!force && installerPkg) {
-                scheduleGuardRecheck("install", pkg, wid, 150,
+            if (installerPkg && (!force || installGraceActive(pkg, wid))) {
+                scheduleGuardRecheck("install", pkg, wid, 200,
                     e.className?.toString() ?: "")
             }
             return
@@ -4340,8 +4351,24 @@ class PowerBlockService : AccessibilityService() {
             blockInstall(pkg, "PowerLock")
             return
         }
-        // Allowlist by package only, never by on-screen label.
-        if (targetPkg != null && targetPkg in Extra.installAllowApps(this)) return
+        // Allowlist by package from a labelled session.
+        if (targetPkg != null && targetPkg in Extra.installAllowApps(this)) {
+            installGraceFirstSeen.remove("$pkg|$wid")
+            return
+        }
+        // Build 242 (NetSpeed still blocked on 241): explicit
+        // allowlist recognised from the screen itself, checked
+        // BEFORE the session target can block - a stale/mislabelled
+        // session proving a different package must not override
+        // the user's own allowlist entry whose exact name is on
+        // this installer screen. Own package already blocked
+        // above and never qualifies in the matcher.
+        if (installerPkg &&
+            installerAllowlistTarget(root, pageText) != null
+        ) {
+            installGraceFirstSeen.remove("$pkg|$wid")
+            return
+        }
         // Update vs new install by reality, not wording: an update
         // target is already installed. Positively identified other
         // package + already installed = allowed update. Everything
@@ -4350,7 +4377,10 @@ class PowerBlockService : AccessibilityService() {
             val alreadyInstalled = try {
                 packageManager.getApplicationInfo(targetPkg, 0); true
             } catch (_: Exception) { false }
-            if (alreadyInstalled) return
+            if (alreadyInstalled) {
+                installGraceFirstSeen.remove("$pkg|$wid")
+                return
+            }
         }
         // Build 239 (phone report: updates could not install at
         // all): a sideload confirmation has NO session yet, so
@@ -4362,11 +4392,26 @@ class PowerBlockService : AccessibilityService() {
         // session-identified new app above still blocks; only
         // the unidentified case can be spared this way.
         if (targetPkg == null && installerPkg) {
-            // Build 241: explicit allowlist first - remembered
-            // label alone allows, no update proof needed.
-            if (installerAllowlistTarget(root) != null) return
             val updPkg = installerUpdateTarget(root, pageText)
-            if (updPkg != null && updPkg != packageName) return
+            if (updPkg != null && updPkg != packageName) {
+                installGraceFirstSeen.remove("$pkg|$wid")
+                return
+            }
+            // Build 242 grace: target not yet identified and the
+            // allowlist is non-empty - the installer title may
+            // not have loaded when this first scan ran, and the
+            // old instant block + Back closed the installer
+            // before any rescan could recognise the allowlisted
+            // app. Wait out ~1.2 s of rescans (200 ms steps);
+            // an Install tap inside the grace still hits the
+            // click backup above, which by then sees the loaded
+            // title. After the grace, still-unknown blocks.
+            if (installGraceActive(pkg, wid)) {
+                scheduleGuardRecheck("install", pkg, wid, 200,
+                    e.className?.toString() ?: "")
+                return
+            }
+            installGraceFirstSeen.remove("$pkg|$wid")
         }
         blockInstall(pkg, if (isUpdateWord) "Update" else "New app")
     }
@@ -4402,49 +4447,78 @@ class PowerBlockService : AccessibilityService() {
     }
 
 
+    /** Build 242: true while an unidentified installer window
+     *  is inside its allowlist grace (~1.2 s from first sight,
+     *  rescanned every 200 ms by the caller). Only when the
+     *  install allowlist is non-empty: with no allowlist there
+     *  is nothing to recognise late, so the fail-closed block
+     *  stays instant. Starts the clock on first call; a stale
+     *  entry (>5 s, a previous screen on a reused window id)
+     *  restarts it. */
+    private fun installGraceActive(pkg: String, wid: Int): Boolean {
+        if (Extra.installAllowApps(this).none { it != packageName }) {
+            return false
+        }
+        val key = "$pkg|$wid"
+        val now = SystemClock.uptimeMillis()
+        val first = installGraceFirstSeen[key]
+        if (first == null || now - first > 5000) {
+            if (installGraceFirstSeen.size > 64) {
+                installGraceFirstSeen.clear()
+            }
+            installGraceFirstSeen[key] = now
+            return true
+        }
+        return now - first < 1200
+    }
+
     /** Build 241 (phone video: allowlisted NetSpeed Indicator
      *  APK still blocked as "New app"): package this installer
      *  screen may install because the user EXPLICITLY put it on
-     *  the install allowlist before the lock. A title-zone node
-     *  exactly matching the remembered label (or the installed
-     *  label, or the package name itself) is enough - the
-     *  Build 239 update-wording / confirmation-shape proof is
-     *  for recognising updates, and must not gate an explicit
-     *  allowlist entry (a NEW allowlisted app's screen says
-     *  "Install", not "Update", and a long permission list
-     *  fails the small-dialog shape - that was the miss).
-     *  Only called when no labelled session identified a
-     *  different target, so a session-proven other app still
-     *  blocks. Own package never qualifies. */
+     *  the install allowlist before the lock. The remembered
+     *  label (or the installed label, or the package name
+     *  itself) is enough - the Build 239 update-wording /
+     *  confirmation-shape proof is for recognising updates, and
+     *  must not gate an explicit allowlist entry (a NEW
+     *  allowlisted app's screen says "Install", not "Update",
+     *  and a long permission list fails the small-dialog shape
+     *  - that was the 241 miss's first half).
+     *  Build 242 (still blocked on 241): the match is no longer
+     *  confined to the window's top half. An installer
+     *  confirmation is often a bottom sheet / lower-half dialog,
+     *  so its title node sits below the old title zone and the
+     *  exact label never matched. Now an exact normalised node
+     *  ANYWHERE in the installer window counts, and so does the
+     *  exact normalised label/package inside the whole-window
+     *  text (covers a title node merged with version text).
+     *  Normalisation already folds case, spaces and
+     *  punctuation. Own package never qualifies. */
     private fun installerAllowlistTarget(
-        root: AccessibilityNodeInfo
+        root: AccessibilityNodeInfo, pageText: String = ""
     ): String? {
         val allow = Extra.installAllowApps(this)
             .filter { it != packageName }
         if (allow.isEmpty()) return null
-        val shape = pageShape(root)
-        val titleTexts = HashSet<String>()
-        for (i in shape.nodeTextsNorm.indices) {
-            val top = shape.nodeTextTops.getOrElse(i) { shape.rootTop }
-            val inTitleZone = shape.rootHeight <= 0 ||
-                top - shape.rootTop < shape.rootHeight / 2
-            if (inTitleZone) titleTexts.add(shape.nodeTextsNorm[i])
-        }
-        if (titleTexts.isEmpty()) return null
+        val nodeTexts = HashSet(pageShape(root).nodeTextsNorm)
         for (pkg in allow) {
-            if (normaliseName(pkg) in titleTexts) return pkg
-            val remembered = Extra.installAllowLabel(this, pkg)
-            if (remembered != null &&
-                normaliseName(remembered) in titleTexts
-            ) return pkg
-            val installedLabel = try {
-                packageManager.getApplicationLabel(
-                    packageManager.getApplicationInfo(pkg, 0)
-                ).toString()
-            } catch (_: Exception) { null }
-            if (installedLabel != null &&
-                normaliseName(installedLabel) in titleTexts
-            ) return pkg
+            val needles = ArrayList<String>()
+            needles.add(normaliseName(pkg))
+            Extra.installAllowLabel(this, pkg)?.let {
+                needles.add(normaliseName(it))
+            }
+            try {
+                needles.add(normaliseName(
+                    packageManager.getApplicationLabel(
+                        packageManager.getApplicationInfo(pkg, 0)
+                    ).toString()))
+            } catch (_: Exception) { }
+            for (needle in needles) {
+                if (needle.length < 3) continue
+                if (needle in nodeTexts) return pkg
+                if (pageText.isNotEmpty() && pageText.contains(needle)) {
+                    return pkg
+                }
+            }
         }
         return null
     }
