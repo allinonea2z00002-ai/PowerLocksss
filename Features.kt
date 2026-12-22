@@ -100,7 +100,7 @@ object Extra {
 
     /** Build number, bumped on every push — shown in Settings so the user can
      * confirm which build is installed. A String because L.num takes a String. */
-    const val BUILD_ID = "242"
+    const val BUILD_ID = "243"
 
     // ---------- extend time (never reduce) ----------
 
@@ -3513,6 +3513,18 @@ fun MainActivity.installAllowCard(): View {
             }
     }
     c.addView(add, lp(MATCH, dp(48), t = dp(10)))
+    // Build 243: pick the APK file itself - package name + app name are
+    // read from the file, nothing to type or look up.
+    val pickApk = outlineBtn(L.t("Pick APK file to allow", "APK ফাইল বেছে অনুমতি দাও"), C.primary)
+    if (locked) pickApk.isEnabled = false
+    pickApk.setOnClickListener {
+        if (Store.isActive(this) || Store.isLocProtecting(this)) {
+            toast(L.t("Cannot change while a lock is running", "লক চলাকালীন বদলানো যাবে না"))
+            return@setOnClickListener
+        }
+        pickApkForAllow()
+    }
+    c.addView(pickApk, lp(MATCH, dp(48), t = dp(10)))
     return c
 }
 

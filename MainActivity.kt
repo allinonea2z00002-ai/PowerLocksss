@@ -23,6 +23,7 @@ import android.widget.Toast
 
 const val REQ_WALLPAPER = 1002
 const val REQ_PDF_ADD = 1003
+const val REQ_APK_ALLOW = 1004
 
 class MainActivity : Activity() {
 
@@ -214,6 +215,98 @@ class MainActivity : Activity() {
             }
             if (tab == 3) go(3, false)
         }
+        if (requestCode == REQ_APK_ALLOW) {
+            if (resultCode == RESULT_OK) {
+                val uri = data?.data
+                if (uri != null) addAllowFromApk(uri)
+            }
+        }
+    }
+
+    /** Build 243: pick an APK file; its package name + app name are read
+     * from the file itself and added to the install allowlist, so the
+     * user never has to type (or find) a package name. */
+    fun pickApkForAllow() {
+        try {
+            val intent = Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
+                addCategory(Intent.CATEGORY_OPENABLE)
+                type = "application/vnd.android.package-archive"
+                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            }
+            startActivityForResult(intent, REQ_APK_ALLOW)
+        } catch (e: Exception) {
+            Log.e(TAG, "apk picker failed", e)
+            toast(L.t("Could not open the file picker", "ফাইল বাছাই খোলা যায়নি"))
+        }
+    }
+
+    private fun addAllowFromApk(uri: android.net.Uri) {
+        toast(L.t("Reading the APK…", "APK পড়া হচ্ছে…"))
+        val appCtx = applicationContext
+        Thread {
+            var tmp: java.io.File? = null
+            var pkg: String? = null
+            var label: String? = null
+            try {
+                tmp = java.io.File.createTempFile("allow_pick", ".apk", appCtx.cacheDir)
+                var total = 0L
+                val maxBytes = 1024L * 1024L * 1024L // 1 GB sanity cap
+                appCtx.contentResolver.openInputStream(uri)?.use { input ->
+                    java.io.FileOutputStream(tmp).use { out ->
+                        val buf = ByteArray(64 * 1024)
+                        while (true) {
+                            val n = input.read(buf)
+                            if (n <= 0) break
+                            total += n
+                            if (total > maxBytes) throw IllegalStateException("apk too large")
+                            out.write(buf, 0, n)
+                        }
+                    }
+                } ?: throw IllegalStateException("cannot open apk")
+                val info = appCtx.packageManager.getPackageArchiveInfo(tmp.absolutePath, 0)
+                if (info != null) {
+                    pkg = info.packageName
+                    val ai = info.applicationInfo
+                    if (ai != null) {
+                        ai.sourceDir = tmp.absolutePath
+                        ai.publicSourceDir = tmp.absolutePath
+                        label = try { ai.loadLabel(appCtx.packageManager)?.toString()?.trim() } catch (_: Exception) { null }
+                    }
+                }
+            } catch (e: Exception) {
+                Log.e(TAG, "apk allow read failed", e)
+            } finally {
+                try { tmp?.delete() } catch (_: Exception) { }
+            }
+            val fPkg = pkg
+            val fLabel = label
+            handler.post {
+                if (isFinishing || isDestroyed) return@post
+                if (fPkg.isNullOrBlank()) {
+                    toast(L.t("That is not a valid APK file", "এটা সঠিক APK ফাইল নয়"))
+                    return@post
+                }
+                // recheck at save: a lock may have started while reading
+                if (Store.isActive(this) || Store.isLocProtecting(this)) {
+                    toast(L.t("Cannot change while a lock is running", "লক চলাকালীন বদলানো যাবে না"))
+                    return@post
+                }
+                if (fPkg == packageName) {
+                    toast(L.t("PowerLock itself cannot be added", "PowerLock নিজেকে অ্যাড করা যাবে না"))
+                    return@post
+                }
+                val current = Extra.installAllowApps(this)
+                val name = if (!fLabel.isNullOrBlank()) fLabel else fPkg
+                if (fPkg in current) {
+                    toast(L.t("Already in the list: ", "আগেই তালিকায় আছে: ") + name + " (" + fPkg + ")")
+                    return@post
+                }
+                Extra.setInstallAllowApps(this, current + fPkg)
+                if (!fLabel.isNullOrBlank()) Extra.setInstallAllowLabel(this, fPkg, fLabel)
+                toast(L.t("Allowed: ", "অনুমতি দেওয়া হয়েছে: ") + name + " (" + fPkg + ")")
+                go(4, false)
+            }
+        }.apply { isDaemon = true }.start()
     }
 
     /** Opens the system document picker for a PDF book (Storage Access Framework — no storage permission needed). */
