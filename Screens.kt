@@ -2945,7 +2945,7 @@ class SettingsScreen(private val a: MainActivity) {
         strictCard.addView(
             glowOption(
                 L.t("New app install block", "নতুন অ্যাপ ইনস্টল ব্লক"),
-                L.t("No new app can be installed and PowerLock cannot be updated during a lock.", "লক চলাকালীন নতুন অ্যাপ ইনস্টল করা যাবে না, PowerLock আপডেট করা যাবে না।"),
+                L.t("No new app can be installed from an APK and PowerLock cannot be updated from an APK during a lock. Play Store stays free.", "লক চলাকালীন APK থেকে নতুন অ্যাপ ইনস্টল করা যাবে না, APK থেকে PowerLock আপডেট করা যাবে না। Play Store খোলা থাকবে।"),
                 prefs.getBoolean("install_guard", true),
                 locked
             ) { v -> prefs.edit().putBoolean("install_guard", v).apply() },

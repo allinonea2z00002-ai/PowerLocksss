@@ -100,7 +100,7 @@ object Extra {
 
     /** Build number, bumped on every push — shown in Settings so the user can
      * confirm which build is installed. A String because L.num takes a String. */
-    const val BUILD_ID = "240"
+    const val BUILD_ID = "241"
 
     // ---------- extend time (never reduce) ----------
 
@@ -3414,8 +3414,8 @@ fun MainActivity.installAllowCard(): View {
     c.addView(section(L.t("Install allowlist", "ইনস্টল অনুমতি তালিকা")))
     c.addView(
         tv(
-            L.t("Packages listed here can be installed or updated even during a lock. New Play Store installs are blocked during a lock; updates are allowed. PowerLock itself can never be added — updating it during a lock would remove the lock.",
-                "এখানে থাকা প্যাকেজগুলো লক চলাকালীনও ইনস্টল বা আপডেট করা যাবে। লক চলাকালীন Play Store থেকে নতুন ইনস্টল আটকানো হয়, আপডেট চলবে। PowerLock নিজেকে এখানে অ্যাড করা যাবে না — লক চলাকালীন ওটা আপডেট করলে লকটাই শেষ হয়ে যাবে।"),
+            L.t("Packages listed here can be installed or updated from an APK even during a lock. Play Store is always free; a new APK install is blocked during a lock, updates are allowed. PowerLock itself can never be added — updating it during a lock would remove the lock.",
+                "এখানে থাকা প্যাকেজগুলো লক চলাকালীনও APK থেকে ইনস্টল বা আপডেট করা যাবে। Play Store সবসময় খোলা; লক চলাকালীন নতুন APK ইনস্টল আটকানো হয়, আপডেট চলবে। PowerLock নিজেকে এখানে অ্যাড করা যাবে না — লক চলাকালীন ওটা আপডেট করলে লকটাই শেষ হয়ে যাবে।"),
             12f, C.muted
         ),
         lp(MATCH, WRAP, t = dp(4))

@@ -3643,6 +3643,11 @@ class PowerBlockService : AccessibilityService() {
      * outright would be. Browsing the Store is never blocked.
      */
     private fun onPlayStoreInstall(e: AccessibilityEvent, force: Boolean = false) {
+        // Build 241 (user order): ALL Play Store install blocking
+        // removed - browse/list/app page/Install/update are free
+        // during a lock. Only the sideload (third-party APK)
+        // guard below remains. Body kept unreachable.
+        return
         if (!installGuardOn || !protectingOrArmed()) return
         when (e.eventType) {
             AccessibilityEvent.TYPE_VIEW_CLICKED -> {
@@ -3924,6 +3929,8 @@ class PowerBlockService : AccessibilityService() {
      * to once per 5 s, lock + install-guard gated, so battery cost is one
      * small session-list IPC per 5 s only while a lock runs. */
     private fun maybeCheckBackgroundInstallSessions() {
+        // Build 241: no background Play Store session checks.
+        return
         if (!installGuardOn) return
         if (!protectingOrArmed()) return
         val now = SystemClock.uptimeMillis()
@@ -4042,6 +4049,8 @@ class PowerBlockService : AccessibilityService() {
      *  its own session overlay already up leaves it - and its
      *  checked-hide timer - exactly as it is. */
     private fun checkPlayStoreSessions(background: Boolean = false) {
+        // Build 241: Play Store sessions are never blocked/abandoned.
+        return
         if (!installGuardOn || !protectingOrArmed()) return
         // Abandon ALL abandonable sessions in one pass (even
         // stale-suppressed ones); only blockable ones overlay.
@@ -4099,7 +4108,7 @@ class PowerBlockService : AccessibilityService() {
         // The Google package installer (com.google.android.
         // packageinstaller) is NOT the Play Store and stays guarded below.
         if (pkg == "com.android.vending") {
-            onPlayStoreInstall(e, force)
+            // Build 241 (user order): Play Store fully free.
             return
         }
         // Not only the system installer: Aurora/F-Droid-style stores
@@ -4132,8 +4141,10 @@ class PowerBlockService : AccessibilityService() {
                     val clickUpdate = if (clickRoot == null) null else {
                         val csb = StringBuilder()
                         collectVisibleText(clickRoot, csb)
-                        installerUpdateTarget(
-                            clickRoot, normaliseName(csb.toString()))
+                        installerAllowlistTarget(clickRoot)
+                            ?: installerUpdateTarget(
+                                clickRoot,
+                                normaliseName(csb.toString()))
                     }
                     if (clickUpdate == null) {
                         blockInstall(pkg, "New app")
@@ -4351,6 +4362,9 @@ class PowerBlockService : AccessibilityService() {
         // session-identified new app above still blocks; only
         // the unidentified case can be spared this way.
         if (targetPkg == null && installerPkg) {
+            // Build 241: explicit allowlist first - remembered
+            // label alone allows, no update proof needed.
+            if (installerAllowlistTarget(root) != null) return
             val updPkg = installerUpdateTarget(root, pageText)
             if (updPkg != null && updPkg != packageName) return
         }
@@ -4385,6 +4399,54 @@ class PowerBlockService : AccessibilityService() {
         installedLabelPkgs = map
         installedLabelPkgsBuiltAt = now
         return map
+    }
+
+
+    /** Build 241 (phone video: allowlisted NetSpeed Indicator
+     *  APK still blocked as "New app"): package this installer
+     *  screen may install because the user EXPLICITLY put it on
+     *  the install allowlist before the lock. A title-zone node
+     *  exactly matching the remembered label (or the installed
+     *  label, or the package name itself) is enough - the
+     *  Build 239 update-wording / confirmation-shape proof is
+     *  for recognising updates, and must not gate an explicit
+     *  allowlist entry (a NEW allowlisted app's screen says
+     *  "Install", not "Update", and a long permission list
+     *  fails the small-dialog shape - that was the miss).
+     *  Only called when no labelled session identified a
+     *  different target, so a session-proven other app still
+     *  blocks. Own package never qualifies. */
+    private fun installerAllowlistTarget(
+        root: AccessibilityNodeInfo
+    ): String? {
+        val allow = Extra.installAllowApps(this)
+            .filter { it != packageName }
+        if (allow.isEmpty()) return null
+        val shape = pageShape(root)
+        val titleTexts = HashSet<String>()
+        for (i in shape.nodeTextsNorm.indices) {
+            val top = shape.nodeTextTops.getOrElse(i) { shape.rootTop }
+            val inTitleZone = shape.rootHeight <= 0 ||
+                top - shape.rootTop < shape.rootHeight / 2
+            if (inTitleZone) titleTexts.add(shape.nodeTextsNorm[i])
+        }
+        if (titleTexts.isEmpty()) return null
+        for (pkg in allow) {
+            if (normaliseName(pkg) in titleTexts) return pkg
+            val remembered = Extra.installAllowLabel(this, pkg)
+            if (remembered != null &&
+                normaliseName(remembered) in titleTexts
+            ) return pkg
+            val installedLabel = try {
+                packageManager.getApplicationLabel(
+                    packageManager.getApplicationInfo(pkg, 0)
+                ).toString()
+            } catch (_: Exception) { null }
+            if (installedLabel != null &&
+                normaliseName(installedLabel) in titleTexts
+            ) return pkg
+        }
+        return null
     }
 
     /** Build 239: package this installer screen is updating, or
