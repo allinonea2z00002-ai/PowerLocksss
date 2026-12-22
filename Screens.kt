@@ -248,9 +248,8 @@ class HomeScreen(private val a: MainActivity) {
         // daily routine: task checklist + consequence lock
         col.addView(a.routineCard(), lp(MATCH, WRAP, t = a.dp(14)))
 
-        // Build 176: pet + lucky wheel were built but unreachable
-        col.addView(a.petCard(), lp(MATCH, WRAP, t = a.dp(14)))
-        col.addView(a.wheelCard(), lp(MATCH, WRAP, t = a.dp(14)))
+        // Build 244: Mimi pet + lucky wheel removed from UI by user order
+        // (underlying data/code kept harmless, no visible entry).
 
         refreshChips()
         refreshModeChips()
@@ -1587,14 +1586,12 @@ class StatsScreen(private val a: MainActivity) {
         val logTodaySec = Extra.usageDayTotal(a, Store.dayKey(a, 0)) // build 216
         val treeStage = FocusTree.stageFor(fs.totalMin)
         val gardenSize = Garden.sync(a).size
-        val storyUnlocked = Story.unlockedCount(a)
-        val storyRead = Story.readIds(a).size
         val badgesEarned = Badges.earned(a).size
         val lockedDays = Store.focusDayMap(a).size
         val focus7Min = fs.last7.sum()
         val blocksToday = Extra.attempts(a).count { it.first >= today }
         // নতুন আইকন কার্ডগুলোর সারাংশের মান (ফোকাস স্কোর, চার্টের সেরা দিন,
-        // এই সপ্তাহের ফোকাস, যাত্রার কিমি)।
+        // এই সপ্তাহের ফোকাস)।
         val scoreToday = Extra.focusScore(a)
         val thisWeekFocus = Store.sumRange(all, Store.dayStart(now, -6), end)
         var bestDayVal = 0L
@@ -1610,10 +1607,8 @@ class StatsScreen(private val a: MainActivity) {
                 bestDayLab = L.dayLong(dayIdx(cal))
             }
         }
-        val journeyKm = Journey.totalKm(a)
         // কুইক কার্ডগুলোর এক লাইনের সারাংশ (সাজানোর সময়ও একই থাকে)।
         qSummaries["session"] = L.num(all.size.toString()) + L.t(" sessions · ", "টি সেশন · ") + L.num(completed.toString()) + L.t(" completed", "টি সম্পন্ন")
-        qSummaries["story"] = L.num(storyUnlocked.toString()) + "/" + L.num(Story.TOTAL.toString()) + L.t(" chapters · ", " অধ্যায় · ") + L.num(storyRead.toString()) + L.t(" read", "টি পড়া")
         qSummaries["tree"] = L.t(treeStage.nameEn, treeStage.nameBn) + " · " + L.num(gardenSize.toString()) + L.t(" plants", "টি গাছ")
         qSummaries["usageLog"] = L.t("Today: ", "আজ মোট ") + fmtDur(logTodaySec * 1000L)
         qSummaries["appUsage"] = fmtDur(usageTodaySec * 1000L) + " · " + L.num(usageToday.size.toString()) + L.t(" apps", "টি অ্যাপ")
@@ -1625,7 +1620,6 @@ class StatsScreen(private val a: MainActivity) {
         qSummaries["score"] = L.num(scoreToday.score.toString()) + " / " + L.num("100")
         qSummaries["chart"] = L.t("Best: ", "সেরা: ") + bestDayLab + " · " + fmtDur(bestDayVal)
         qSummaries["week"] = L.t("This week: ", "এই সপ্তাহ: ") + fmtDur(thisWeekFocus)
-        qSummaries["journey"] = L.num(String.format(Locale.US, "%.1f", Journey.displayKm(journeyKm))) + " / " + L.num(Journey.TOTAL_KM.toString()) + L.t(" km", " কিমি")
         qSummaries["games"] = L.num("3") + L.t(" games", "টি গেম")
         // build 213: count only, no story text loaded; build 225: the
         // "টি গল্প" suffix was inside the comment and never showed.
@@ -1681,9 +1675,6 @@ class StatsScreen(private val a: MainActivity) {
             "session" -> iconCard(key, Ic.LIST, C.primary, L.t("Session history", "সেশন ইতিহাস"), s) {
                 a.showSectionDialog(L.t("Session history", "সেশন ইতিহাস"), buildHistoryBody(Store.sessions(a)))
             }
-            "story" -> iconCard(key, Ic.BOOK, C.warn, L.t("Story — The Quiet Garden", "গল্প — শান্ত বাগান"), s) {
-                a.showSectionDialog(L.t("Story — The Quiet Garden", "গল্প — শান্ত বাগান"), a.storyCard())
-            }
             "tree" -> iconCard(key, Ic.LEAF, C.mint, L.t("Focus tree & garden", "ফোকাস গাছ ও বাগান"), s) {
                 a.showSectionDialog(L.t("Focus tree & garden", "ফোকাস গাছ ও বাগান"), a.treeGardenCard())
             }
@@ -1721,9 +1712,6 @@ class StatsScreen(private val a: MainActivity) {
             "week" -> iconCard(key, Ic.CAL, C.primary, L.t("This week vs last week", "এই সপ্তাহ বনাম গত সপ্তাহ"), s) {
                 a.showSectionDialog(L.t("This week vs last week", "এই সপ্তাহ বনাম গত সপ্তাহ"), buildWeekCard())
             }
-            "journey" -> iconCard(key, Ic.PIN, C.warn, L.t("Focus journey — Dhaka to Cox's Bazar", "ফোকাস যাত্রা — ঢাকা থেকে কক্সবাজার"), s) {
-                a.showSectionDialog(L.t("Focus journey — Dhaka to Cox's Bazar", "ফোকাস যাত্রা — ঢাকা থেকে কক্সবাজার"), a.journeyCard())
-            }
             "games" -> iconCard(key, Ic.GAME, C.mint, L.t("Mini-games", "মিনি গেম"), s) {
                 a.showSectionDialog(L.t("Mini-games", "মিনি গেম"), a.gamesCard())
             }
@@ -1736,8 +1724,8 @@ class StatsScreen(private val a: MainActivity) {
 
     /** Default quick-card order (top to bottom, left to right). */
     private fun defaultCardOrder(): ArrayList<String> = arrayListOf(
-        "session", "story", "tree", "usageLog", "appUsage", "badges", "lockCal",
-        "focus7", "record", "diag", "score", "chart", "week", "journey", "games", "stories"
+        "session", "tree", "usageLog", "appUsage", "badges", "lockCal",
+        "focus7", "record", "diag", "score", "chart", "week", "games", "stories"
     )
 
     /** Saved quick-card order, merged with the default (new cards append at the end). */

@@ -7,7 +7,6 @@ import android.content.res.ColorStateList
 import android.graphics.Bitmap
 import android.graphics.Canvas
 import android.graphics.Color
-import android.graphics.ColorMatrixColorFilter
 import android.graphics.Matrix
 import android.graphics.Paint
 import android.graphics.pdf.PdfRenderer
@@ -1265,19 +1264,10 @@ private class PdfPageView(ctx: Context) : View(ctx) {
     var gesturesEnabled = true
 
     private val bmpPaint = Paint(Paint.ANTI_ALIAS_FLAG)
-    // Night mode: invert the rendered page (white bg -> black, black text
-    // -> white) instead of dimming it with a black overlay, which darkened
-    // the background AND the text together and left the text unreadable.
-    private val invertPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        colorFilter = ColorMatrixColorFilter(
-            floatArrayOf(
-                -1f, 0f, 0f, 0f, 255f,
-                0f, -1f, 0f, 0f, 255f,
-                0f, 0f, -1f, 0f, 255f,
-                0f, 0f, 0f, 1f, 0f
-            )
-        )
-    }
+    // Build 244: the page bitmap is ALWAYS drawn in its natural colours.
+    // Night theme used to invert the whole page, which turned photos
+    // washed blue/cyan (user screenshot). Theme now changes only the
+    // background around the page plus a mild dim overlay in night mode.
     var night = false
         private set
     private val numPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
@@ -1419,7 +1409,7 @@ private class PdfPageView(ctx: Context) : View(ctx) {
             matrix.reset()
             matrix.setScale(s, s)
             matrix.postTranslate(offsetX(), offsetY())
-            canvas.drawBitmap(b, matrix, if (night) invertPaint else bmpPaint)
+            canvas.drawBitmap(b, matrix, bmpPaint)
             if (pageNumText.isNotEmpty()) {
                 canvas.drawText(
                     pageNumText, width / 2f,
@@ -1459,6 +1449,11 @@ private class PdfReader(private val act: MainActivity, private val book: PdfBook
     private var bright = prefs.getInt("pdf_bright_v1", 0).coerceIn(0, 70)
     private var theme = prefs.getString("pdf_theme", "white") ?: "white"
     private var autoTurnSec = prefs.getInt("pdf_autoturn_v1", 0)
+    // Build 244 auto-scroll: 0=off, 1=slow, 2=medium, 3=fast. Saved in
+    // pdf_autoscroll_v1, so speed (and on/off) is remembered next open.
+    private var autoScrollSpeed = prefs.getInt("pdf_autoscroll_v1", 0).coerceIn(0, 3)
+    private var autoScrollDriving = false
+    private var autoScrollFrac = 0f
     private var focusMin = 0
     private var focusLeftSec = 0
 
@@ -1563,6 +1558,8 @@ private class PdfReader(private val act: MainActivity, private val book: PdfBook
     private lateinit var brightTv: TextView
     private val themeChips = ArrayList<TextView>()
     private val autoChips = ArrayList<TextView>()
+    private val autoScrollChips = ArrayList<TextView>()
+    private var sheetWrap: ScrollView? = null
     private val focusChips = ArrayList<TextView>()
     private val modeChips = ArrayList<TextView>()
 
@@ -1796,7 +1793,7 @@ private class PdfReader(private val act: MainActivity, private val book: PdfBook
 
         override fun onBindViewHolder(h: Holder, pos: Int) {
             val pv = h.pv
-            pv.setNight(theme == "night")
+            pv.setNight(false) // build 244: natural colours
             pv.pageNumText = L.num((pos + 1).toString())
             // Item height follows the zoom (set here, not only at create,
             // so a zoom change re-lays-out the visible items on rebind).
@@ -1889,9 +1886,10 @@ private class PdfReader(private val act: MainActivity, private val book: PdfBook
                 prefetchScroll()
             }
             // Manual scroll resets the auto-turn timer; auto-turn's
-            // own smooth scroll must not reset itself.
-            if (dy != 0 && !autoScrolling) scheduleAutoTurn()
-            scheduleHide()
+            // own smooth scroll must not reset itself. Build 244:
+            // auto-scroll's own movement resets nothing either.
+            if (dy != 0 && !autoScrolling && !autoScrollDriving) scheduleAutoTurn()
+            if (!autoScrollDriving) scheduleHide()
             flushPendingRecycle()
         }
 
@@ -1903,6 +1901,9 @@ private class PdfReader(private val act: MainActivity, private val book: PdfBook
             ) {
                 autoScrolling = false
             }
+            // Build 244: user grabbed the list — pause auto-scroll,
+            // resume a few seconds after they let go.
+            if (newState == RecyclerView.SCROLL_STATE_DRAGGING) pauseAutoScroll()
         }
     }
 
@@ -2062,7 +2063,9 @@ private class PdfReader(private val act: MainActivity, private val book: PdfBook
             restoreScrollAnchor(anchor, centre = true)
             prefetchScroll()
             scheduleAutoTurn()
+            startAutoScroll() // build 244: resume if it was on
         } else {
+            stopAutoScrollDriving() // build 244: page mode does not drive
             scrollHsv?.visibility = View.GONE
             pageView.visibility = View.VISIBLE
             navRow.visibility = View.VISIBLE
@@ -2260,6 +2263,7 @@ private class PdfReader(private val act: MainActivity, private val book: PdfBook
         if (manual) {
             scheduleAutoTurn()
             scheduleHide()
+            pauseAutoScroll() // build 244: manual jump pauses, resumes in 4s
         }
     }
 
@@ -2299,6 +2303,9 @@ private class PdfReader(private val act: MainActivity, private val book: PdfBook
     private fun updateSheetOpen(open: Boolean) {
         sheetOpen = open
         sheet.visibility = if (open) View.VISIBLE else View.GONE
+        sheetWrap?.visibility = if (open) View.VISIBLE else View.GONE
+        // Build 244: don't scroll under the settings sheet; resume after.
+        if (open) stopAutoScrollDriving() else startAutoScroll()
         if (open) {
             uiHandler.removeCallbacks(hideRunnable)
             topBar.visibility = View.VISIBLE
@@ -2322,6 +2329,82 @@ private class PdfReader(private val act: MainActivity, private val book: PdfBook
         uiHandler.removeCallbacks(autoRunnable)
         if (autoTurnSec > 0 && pageIndex < pageCount - 1) {
             uiHandler.postDelayed(autoRunnable, autoTurnSec * 1000L)
+        }
+    }
+
+    // ---------- auto-scroll (build 244) ----------
+    // Smooth continuous scrolling in scroll mode. Speeds in dp/sec:
+    // slow 18 (~40s/page), medium 36 (~20s/page), fast 70 (~10s/page).
+    // Touch/manual drag pauses it; it resumes 4s after the last touch.
+    // At the end of the book it switches itself off.
+
+    private val autoScrollRunnable = object : Runnable {
+        override fun run() {
+            if (closed || autoScrollSpeed <= 0 || readMode != "scroll" || sheetOpen) {
+                autoScrollDriving = false
+                return
+            }
+            val rv = scrollRv ?: run { autoScrollDriving = false; return }
+            if (!rv.canScrollVertically(1)) {
+                // End of the book: stop and switch off.
+                autoScrollDriving = false
+                if (pageIndex >= pageCount - 1) {
+                    setAutoScrollSpeed(0)
+                    act.toast(L.t("End of book — auto-scroll off", "বই শেষ — অটো স্ক্রল বন্ধ হলো"))
+                } else {
+                    uiHandler.postDelayed(this, 500)
+                }
+                return
+            }
+            val dpPerSec = when (autoScrollSpeed) { 1 -> 18f; 3 -> 70f; else -> 36f }
+            autoScrollFrac += act.dp(100) / 100f * dpPerSec * 0.033f
+            val px = autoScrollFrac.toInt()
+            if (px > 0) {
+                autoScrollFrac -= px
+                autoScrollDriving = true
+                rv.scrollBy(0, px)
+            }
+            uiHandler.postDelayed(this, 33)
+        }
+    }
+
+    private val autoScrollResume = Runnable { startAutoScroll() }
+
+    private fun startAutoScroll() {
+        uiHandler.removeCallbacks(autoScrollRunnable)
+        uiHandler.removeCallbacks(autoScrollResume)
+        if (closed || autoScrollSpeed <= 0 || readMode != "scroll" || sheetOpen) return
+        autoScrollFrac = 0f
+        uiHandler.postDelayed(autoScrollRunnable, 300)
+    }
+
+    private fun stopAutoScrollDriving() {
+        uiHandler.removeCallbacks(autoScrollRunnable)
+        autoScrollDriving = false
+    }
+
+    /** Finger on the page / manual drag: pause, resume after 4s. */
+    private fun pauseAutoScroll() {
+        if (autoScrollSpeed <= 0) return
+        stopAutoScrollDriving()
+        uiHandler.removeCallbacks(autoScrollResume)
+        uiHandler.postDelayed(autoScrollResume, 4000)
+    }
+
+    private fun setAutoScrollSpeed(speed: Int) {
+        autoScrollSpeed = speed.coerceIn(0, 3)
+        try {
+            prefs.edit().putInt("pdf_autoscroll_v1", autoScrollSpeed).apply()
+        } catch (_: Exception) {
+        }
+        restyleChips(autoScrollChips, autoScrollSpeed)
+        if (autoScrollSpeed > 0) {
+            // Smooth scrolling needs the continuous list: switch to
+            // scroll mode automatically when turned on in page mode.
+            if (readMode != "scroll") setReadMode("scroll") else startAutoScroll()
+        } else {
+            stopAutoScrollDriving()
+            uiHandler.removeCallbacks(autoScrollResume)
         }
     }
 
@@ -2384,21 +2467,13 @@ private class PdfReader(private val act: MainActivity, private val book: PdfBook
                 else -> Color.WHITE
             }
         )
-        tintOverlay.visibility = if (theme == "sepia") View.VISIBLE else View.GONE
-        // Night mode no longer uses the black overlay: it darkened the white
-        // page and the black text together, so the text vanished. The page
-        // bitmap is inverted instead (see PdfPageView.setNight), so the text
-        // stays light on a dark page at any brightness setting.
-        nightOverlay.visibility = View.GONE
-        pageView.setNight(theme == "night")
-        // Scroll items draw their own night inversion per bind — rebind
-        // the visible ones when the theme changes, keeping the anchor
-        // (page + offset + pan) stable across the notify.
-        if (readMode == "scroll") {
-            val anchor = captureScrollAnchor()
-            scrollAdapter?.notifyDataSetChanged()
-            restoreScrollAnchor(anchor, centre = false)
-        }
+        // Build 244: no colour filter/tint over the page in any theme —
+        // photos keep natural colours. Sepia changes only the background
+        // around the page; night adds a mild dim overlay (alpha 0.22)
+        // over a dark background, never an invert/hue shift.
+        tintOverlay.visibility = View.GONE
+        nightOverlay.visibility = if (theme == "night") View.VISIBLE else View.GONE
+        pageView.setNight(false)
         val names = listOf("white", "sepia", "night")
         for ((idx, v) in themeChips.withIndex()) act.styleChip(v, names[idx] == theme)
     }
@@ -2593,6 +2668,7 @@ private class PdfReader(private val act: MainActivity, private val book: PdfBook
                 lastTouchKey = key
                 scrollScaler.onTouchEvent(ev)
                 scrollGestures.onTouchEvent(ev)
+                if (ev.actionMasked == MotionEvent.ACTION_DOWN) pauseAutoScroll()
                 if (ev.actionMasked == MotionEvent.ACTION_MOVE) {
                     // Manual pan/scroll/pinch movement resets auto-turn
                     scheduleAutoTurn()
@@ -2652,7 +2728,7 @@ private class PdfReader(private val act: MainActivity, private val book: PdfBook
         root.addView(tintOverlay, FrameLayout.LayoutParams(MATCH, MATCH))
         nightOverlay = View(act)
         nightOverlay.setBackgroundColor(Color.BLACK)
-        nightOverlay.alpha = 0.45f
+        nightOverlay.alpha = 0.22f // build 244: mild dim only
         nightOverlay.isClickable = false
         nightOverlay.visibility = View.GONE
         root.addView(nightOverlay, FrameLayout.LayoutParams(MATCH, MATCH))
@@ -2747,9 +2823,18 @@ private class PdfReader(private val act: MainActivity, private val book: PdfBook
         root.addView(bottomBar, bottomParams)
 
         buildSheet()
-        val sheetParams = FrameLayout.LayoutParams(MATCH, WRAP, Gravity.BOTTOM)
+        // Build 244: sheet scrolls if it is taller than the screen
+        // (auto-scroll row added), capped at 85% of screen height.
+        val wrap = ScrollView(act)
+        wrap.isVerticalScrollBarEnabled = false
+        wrap.visibility = View.GONE
+        wrap.addView(sheet, FrameLayout.LayoutParams(MATCH, WRAP))
+        sheetWrap = wrap
+        val sheetParams = FrameLayout.LayoutParams(
+            MATCH, (act.resources.displayMetrics.heightPixels * 0.85f).toInt(), Gravity.BOTTOM
+        )
         sheetParams.setMargins(act.dp(12), 0, act.dp(12), act.dp(12))
-        root.addView(sheet, sheetParams)
+        root.addView(wrap, sheetParams)
 
         dialog.setContentView(root)
         dialog.setOnDismissListener { cleanup() }
@@ -2906,6 +2991,26 @@ private class PdfReader(private val act: MainActivity, private val book: PdfBook
         }
         sheet.addView(autoRow, lp(MATCH, WRAP))
 
+        // Auto-scroll (build 244): Off / slow / medium / fast. Smooth
+        // continuous scrolling; turning it on in page mode switches to
+        // scroll mode. Touch pauses it, it resumes after 4 seconds.
+        sheet.addView(act.tv(L.t("Auto-scroll", "অটো স্ক্রল"), 13f, C.muted), lp(WRAP, WRAP, t = act.dp(14)))
+        val autoScrollRow = LinearLayout(act)
+        autoScrollRow.orientation = LinearLayout.HORIZONTAL
+        val autoScrollLabels = listOf(
+            L.t("Off", "বন্ধ"),
+            L.t("Slow", "ধীর"),
+            L.t("Medium", "মাঝারি"),
+            L.t("Fast", "দ্রুত")
+        )
+        for ((i, label) in autoScrollLabels.withIndex()) {
+            val ch = act.chip(label, i == autoScrollSpeed)
+            ch.setOnClickListener { setAutoScrollSpeed(i) }
+            autoScrollChips.add(ch)
+            autoScrollRow.addView(ch, lp(0, WRAP, r = if (i < 3) act.dp(6) else 0, t = act.dp(8), weight = 1f))
+        }
+        sheet.addView(autoScrollRow, lp(MATCH, WRAP))
+
         // Focus timer: Off / 10 / 20 / 30 minutes (this session only).
         sheet.addView(act.tv(L.t("Focus timer", "ফোকাস টাইমার"), 13f, C.muted), lp(WRAP, WRAP, t = act.dp(14)))
         val focusRow = LinearLayout(act)
@@ -3000,7 +3105,7 @@ private class PdfReader(private val act: MainActivity, private val book: PdfBook
             dialog.window?.setLayout(MATCH, MATCH)
         } catch (_: Exception) {
         }
-        if (readMode == "scroll") {
+        if (readMode == "scroll" || autoScrollSpeed > 0) {
             setReadMode("scroll")
         } else {
             renderPage(pageIndex, force = false, resetPan = true)
