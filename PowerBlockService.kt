@@ -3754,22 +3754,33 @@ class PowerBlockService : AccessibilityService() {
         return true
     }
 
-    /** Build 237/239: (visible exact Install buttons, visible
-     *  Update buttons) on this Store screen, counted per node so
-     *  a text+description duplicate on one button counts once.
-     *  Bounded walk; a button-sized node is required when bounds
-     *  are known, so a stray "Install" word in body text does
-     *  not block. */
+    /** Build 237/239/240: (visible exact Install buttons, visible
+     *  Update buttons) on this Store screen. Build 240 (phone
+     *  video: single app page not blocked): one Compose button
+     *  exposes BOTH the button node and its child text node with
+     *  the same "Install" label, so per-node counting made one
+     *  button count 2 and the page looked like a list. Buttons
+     *  are now deduped by bounds: nodes whose centres coincide
+     *  (parent button + child label) count once; list buttons
+     *  sit far apart and still count separately. Bounded walk;
+     *  a button-sized node is required when bounds are known,
+     *  so a stray "Install" word in body text does not block. */
     private fun playStoreButtonCounts(
         root: AccessibilityNodeInfo
     ): Pair<Int, Int> {
-        var installCount = 0
-        var updateCount = 0
+        val installRects = ArrayList<Rect>()
+        val updateRects = ArrayList<Rect>()
         var used = 0
         val stack = ArrayDeque<AccessibilityNodeInfo>()
         stack.add(root)
         try {
-            while (stack.isNotEmpty() && used < 500) {
+            while (stack.isNotEmpty() && used < 1500) {
+                // Decision already known: list (>=2 Install) or
+                // update page - no need to walk the rest.
+                if (installRects.size >= 2 ||
+                    (installRects.isNotEmpty() &&
+                        updateRects.isNotEmpty())
+                ) break
                 val n = stack.removeFirst()
                 used++
                 try {
@@ -3794,8 +3805,24 @@ class PowerBlockService : AccessibilityService() {
                             val sized = r.width() == 0 ||
                                 (r.width() >= 70 && r.height() >= 30)
                             if (sized) {
-                                if (nodeInstall) installCount++
-                                else updateCount++
+                                val rects = if (nodeInstall) {
+                                    installRects
+                                } else updateRects
+                                // Build 240: same button seen as
+                                // parent + child label (centres
+                                // coincide) counts once. Unknown
+                                // bounds count once per type.
+                                val dup = rects.any { o ->
+                                    (o.width() == 0 && r.width() == 0) ||
+                                        (o.width() > 0 && r.width() > 0 &&
+                                            kotlin.math.abs(
+                                                o.centerX() - r.centerX()
+                                            ) <= 40 &&
+                                            kotlin.math.abs(
+                                                o.centerY() - r.centerY()
+                                            ) <= 40)
+                                }
+                                if (!dup) rects.add(Rect(r))
                             }
                         }
                     }
@@ -3819,7 +3846,7 @@ class PowerBlockService : AccessibilityService() {
                 }
             }
         }
-        return installCount to updateCount
+        return installRects.size to updateRects.size
     }
 
     /** Build 237: an install guard overlay for [pkg] is already
