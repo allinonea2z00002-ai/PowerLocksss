@@ -1986,6 +1986,19 @@ object Store {
         // the wall clock and moving it forward can end the lock early. Warn
         // only; the lock still starts. Posted to the main thread because
         // startSession is also called from scheduled/routine starts.
+        // Build 245: warn when the device-admin uninstall block is
+        // off - without it, a fast launcher long-press uninstall
+        // during the lock rests only on the accessibility race.
+        // Warn only; the lock still starts.
+        if (!UninstallBlock.isActive(ctx)) {
+            val warnAdmin = L.t(
+                "Uninstall block (device admin) is OFF — turn it on in Settings so PowerLock cannot be uninstalled during a lock.",
+                "আনইনস্টল ব্লক (ডিভাইস অ্যাডমিন) বন্ধ — Settings থেকে চালু করুন, নাহলে লক চলাকালীন PowerLock আনইনস্টল করা যেতে পারে।"
+            )
+            Handler(Looper.getMainLooper()).post {
+                try { Toast.makeText(ctx, warnAdmin, Toast.LENGTH_LONG).show() } catch (_: Exception) {}
+            }
+        }
         if (!safeBool(st, "ntp_on", true)) {
             val warn = L.t(
                 "Network time check is OFF — this lock relies on the phone clock; moving the clock forward can end it early.",

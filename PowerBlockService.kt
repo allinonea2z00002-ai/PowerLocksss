@@ -289,6 +289,13 @@ class PowerBlockService : AccessibilityService() {
     // forever — the set never changed, so the cache never rebuilt.
     private var uninstallProtectLabelsBuiltAt = 0L
     private var lastUninstallBlock = 0L
+    // Build 245 (phone report): launcher long-press on the PowerLock
+    // icon -> Uninstall, fast, during a lock, succeeded. The menu
+    // sheet names no app (icon + items only) and the confirm dialog
+    // is generic, so neither old gate could name the target. Stamp
+    // the long-press on our own icon; a launcher Uninstall item /
+    // drag zone / generic confirm shortly after is ours.
+    private var lastOwnIconLongPressAt = 0L
     // Play Store uninstall (build 92, the user's text trick): remember which
     // protected app's Store page was open, so the generic "Uninstall this
     // app?" dialog — which names no app — can still be blocked.
@@ -1103,7 +1110,7 @@ class PowerBlockService : AccessibilityService() {
                     e.className = if (dialogCls != null) "$rootCls $dialogCls" else rootCls
                 }
                 when (guard) {
-                    "guarded" -> if (protectingOrArmed() && guardOn) onGuarded(e, root, force = true)
+                    "guarded" -> if (protectingOrArmed()) onGuarded(e, root, force = true)
                     "a11y" -> if (protectingOrArmed()) onAccessibilityGuard(e, root, force = true)
                     "uninstall" -> onUninstallAttempt(e, root, force = true)
                     "dns" -> onDnsGuard(e, root, force = true)
@@ -1775,7 +1782,7 @@ class PowerBlockService : AccessibilityService() {
                 // Batch 1: armed blocks the guarded pages naming
                 // PowerLock too (App info, device-admin list) - the
                 // same guardOn snapshot as while protecting.
-                if (guardOn) onGuarded(e)
+                onGuarded(e)
             }
             if (pkg.contains("systemui")) {
                 // the power menu: even when the flag has not caught up yet, the location lock may apply
@@ -2256,6 +2263,23 @@ class PowerBlockService : AccessibilityService() {
             val plFound = plNodes.isNotEmpty()
             for (n in plNodes) { try { n.recycle() } catch (_: Exception) { } } // build 205: recycle
             if (!plFound) return
+            // Build 245: with the app-settings toggle OFF, only the
+            // device-admin deactivation / own App info pages still
+            // kick Home during a lock - removing the admin or
+            // uninstalling mid-lock is the bypass being closed.
+            if (!guardOn) {
+                val gsb = StringBuilder()
+                collectVisibleText(root, gsb)
+                val gt = normaliseName(gsb.toString())
+                val danger = gt.contains("deviceadmin") ||
+                    gt.contains("deviceadministrator") ||
+                    gt.contains(normaliseName("ডিভাইস অ্যাডমিন")) ||
+                    gt.contains("uninstall") ||
+                    gt.contains(normaliseName("আনইনস্টল")) ||
+                    gt.contains("forcestop") ||
+                    gt.contains("clearstorage")
+                if (!danger) return
+            }
             // Batch 2 (item 4): an editable field alone no longer
             // exempts the whole guard. Only a search shape (search
             // box over a list / focused) exempts, and never when
@@ -3012,6 +3036,29 @@ class PowerBlockService : AccessibilityService() {
      *  a full question), plus a real exact Uninstall/OK/Yes button.
      *  The title node is length-capped so a long article/chat text
      *  naming both cannot count. */
+    /** Build 245: an exact clickable Uninstall item/button in
+     *  [root], targeted search only (fast path). */
+    private fun hasExactUninstallButton(root: AccessibilityNodeInfo): Boolean {
+        for (word in listOf("Uninstall", "আনইনস্টল", "अनइंस्टॉल", "إلغاء", "حذف")) {
+            val nodes = try {
+                root.findAccessibilityNodeInfosByText(word)
+            } catch (_: Exception) { continue }
+            for (n in nodes) {
+                try {
+                    val texts = ArrayList<String>()
+                    n.text?.toString()?.trim()?.let { texts.add(it) }
+                    n.contentDescription?.toString()?.trim()?.let { texts.add(it) }
+                    if (texts.any { isUninstallExactText(it) } &&
+                        nodeClickableLike(n)) return true
+                } catch (_: Exception) {
+                } finally {
+                    try { n.recycle() } catch (_: Exception) { }
+                }
+            }
+        }
+        return false
+    }
+
     private fun findUninstallTarget(root: AccessibilityNodeInfo, labels: Map<String, String>): String? {
         var buttonFound = false
         var hitPkg: String? = null
@@ -3124,6 +3171,84 @@ class PowerBlockService : AccessibilityService() {
         force: Boolean = false
     ): Boolean {
         val type = e.eventType
+        // Build 245: long-press on our own launcher icon. The event
+        // text/description carries the icon label ("PowerLock 2").
+        // service_config now requests typeViewLongClicked - before,
+        // this event never reached the service at all.
+        if (type == AccessibilityEvent.TYPE_VIEW_LONG_CLICKED) {
+            val lpPkg = e.packageName?.toString() ?: return false
+            if (lpPkg == packageName) return false
+            val lpText = StringBuilder()
+            for (t in e.text) lpText.append(t).append(' ')
+            e.contentDescription?.let { lpText.append(it) }
+            try {
+                e.source?.let { src ->
+                    src.text?.let { lpText.append(' ').append(it) }
+                    src.contentDescription?.let {
+                        lpText.append(' ').append(it)
+                    }
+                    src.recycle()
+                }
+            } catch (_: Exception) { }
+            val lpNorm = normaliseName(lpText.toString())
+            // Own icon first, no label-cache rebuild on the race path.
+            val lpLabels = if (lpNorm.contains("powerlock")) {
+                mapOf(packageName to "PowerLock 2")
+            } else {
+                uninstallProtectLabels()
+            }
+            val lpTarget = if (lpNorm.contains("powerlock")) {
+                packageName
+            } else {
+                lpLabels.entries.firstOrNull { (pkg2, label) ->
+                    pkg2 != packageName &&
+                        normaliseName(label).length >= 3 &&
+                        lpNorm.contains(normaliseName(label))
+                }?.key
+            }
+            if (lpTarget == packageName) {
+                lastOwnIconLongPressAt = SystemClock.uptimeMillis()
+            }
+            // Build 245 race fix: the block used to land at the
+            // confirm dialog, and a fast long-press -> Uninstall
+            // -> OK sequence beat it. During a lock the long-press
+            // on a protected icon itself is the trigger: overlay +
+            // Back before the menu can even be tapped.
+            if (lpTarget != null && protectingOrArmed() &&
+                resolveHomePkgs().contains(lpPkg)
+            ) {
+                return showUninstallBlock(
+                    lpTarget, lpPkg, guardWindowId(e, null), -1,
+                    lpLabels)
+            }
+            return false
+        }
+        // Build 245: tap on an exact Uninstall item in the launcher /
+        // installer / Settings shortly after long-pressing our icon
+        // (or on a window naming PowerLock): cover + Home at once,
+        // before the confirm dialog can be tapped. Lock/armed only -
+        // with no lock the user may uninstall normally via the menu
+        // (the confirm-dialog guard below still applies as before).
+        if (type == AccessibilityEvent.TYPE_VIEW_CLICKED) {
+            val cPkg = e.packageName?.toString() ?: return false
+            if (cPkg == packageName || !protectingOrArmed()) return false
+            val recentOwn = SystemClock.uptimeMillis() -
+                lastOwnIconLongPressAt < 30000
+            if (!recentOwn) return false
+            val parts = ArrayList<String>()
+            for (t in e.text) parts.add(t.toString().trim())
+            e.contentDescription?.let { parts.add(it.toString().trim()) }
+            if (parts.none { isUninstallExactText(it) }) return false
+            if (!resolveHomePkgs().contains(cPkg) &&
+                !cPkg.contains("packageinstaller") &&
+                !cPkg.contains("installer") &&
+                !cPkg.contains("settings")) return false
+            try { performGlobalAction(GLOBAL_ACTION_HOME) }
+            catch (_: Exception) { }
+            return showUninstallBlock(
+                packageName, cPkg, guardWindowId(e, null), -1,
+                uninstallProtectLabels())
+        }
         if (type != AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED &&
             type != AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED
         ) return false
@@ -3140,10 +3265,19 @@ class PowerBlockService : AccessibilityService() {
             // Build 237: dialog-class events scan after 10 ms,
             // not 50 - the confirm dialog is the block trigger
             // and every ms is tap time for the user.
+            // Build 245 race fix: no throttle at all for launcher /
+            // installer / Settings windows during a lock - the
+            // menu/dialog scan must run on the first event.
+            val zeroThrottle = protectingOrArmed() &&
+                (resolveHomePkgs().contains(pkg) ||
+                    pkg.contains("packageinstaller") ||
+                    pkg.contains("installer") ||
+                    pkg.contains("settings"))
             val uninstallInterval =
                 if ((e.className?.toString() ?: "")
                         .contains("dialog", ignoreCase = true)) 10L else 50L
-            if (guardThrottled("uninstall", pkg, wid, uninstallInterval, force,
+            if (!zeroThrottle &&
+                guardThrottled("uninstall", pkg, wid, uninstallInterval, force,
                     e.className?.toString() ?: "")) return false
         } else {
             stampGuardScan("uninstall", pkg, wid)
@@ -3164,7 +3298,41 @@ class PowerBlockService : AccessibilityService() {
             lastPlayStoreProtectedPkg = null
         }
         var hitPkg: String? = null
-        if (pkg == "com.android.vending") {
+        // Build 245 fast path (launcher long-press menu / drag-to-
+        // uninstall zone / generic confirm after our icon long-
+        // press): targeted exact-Uninstall search only, no full
+        // text collect, so the overlay lands before a fast tap.
+        // Lock/armed only for the menu itself; the generic confirm
+        // naming no app also counts right after our long-press.
+        val recentOwnLongPress =
+            SystemClock.uptimeMillis() - lastOwnIconLongPressAt < 30000
+        if (protectingOrArmed() &&
+            (resolveHomePkgs().contains(pkg) ||
+                pkg.contains("packageinstaller") ||
+                pkg.contains("installer") ||
+                pkg.contains("settings"))
+        ) {
+            if (hasExactUninstallButton(root) &&
+                (recentOwnLongPress || run {
+                    val nameSb = StringBuilder()
+                    collectVisibleText(root, nameSb)
+                    normaliseName(nameSb.toString())
+                        .contains("powerlock")
+                })
+            ) {
+                hitPkg = packageName
+            } else if (recentOwnLongPress &&
+                resolveHomePkgs().contains(pkg)) {
+                // Drag-to-uninstall drop zone: a bare Uninstall
+                // label, not a button, while our icon is dragged.
+                val dragSb = StringBuilder()
+                collectVisibleText(root, dragSb)
+                if (containsUninstallTerm(dragSb.toString())) {
+                    hitPkg = packageName
+                }
+            }
+        }
+        if (hitPkg == null && pkg == "com.android.vending") {
             // User's trick (build 92): on a protected app's Store page the
             // screen reads "Uninstall" + "Open"; on the confirm dialog it
             // reads "Uninstall this app?" + "Cancel" + "Uninstall". Text
@@ -3336,13 +3504,24 @@ class PowerBlockService : AccessibilityService() {
             }
         }
         val target = hitPkg ?: return false
+        return showUninstallBlock(target, pkg, wid, dialogWindowId, labels)
+    }
+
+    /** Build 245: the uninstall block action itself (overlay at
+     *  once + Back at once + repeat), shared by the window scan
+     *  and the launcher-menu click fast path. */
+    private fun showUninstallBlock(
+        target: String, pkg: String, wid: Int, dialogWindowId: Int,
+        labels: Map<String, String>
+    ): Boolean {
+        val now = SystemClock.uptimeMillis()
         // 200 ms dedup (was 1000 ms): a fast re-tap must be blocked too.
         // Batch 2 (item 3): a dedup drop is rechecked after the
         // dedup expires, so a static dialog is not lost.
         if (now - lastUninstallBlock < 200) {
             scheduleGuardRecheck("uninstall", pkg, wid,
                 200 - (now - lastUninstallBlock) + 20,
-                e.className?.toString() ?: "")
+                "")
             return true
         }
         lastUninstallBlock = now
@@ -4778,10 +4957,11 @@ class PowerBlockService : AccessibilityService() {
         // like protecting - Clear storage/Force stop/admin removal
         // there would delete the armed lock before it engages.
         if (!protectingOrArmed()) return
-        // Build 143: respect the "Protect app settings" toggle — when the
-        // user turned it OFF before the lock, the App info page must stay
-        // open during the lock (guardOn is the session snapshot s_guard).
-        if (!guardOn) return
+        // Build 245 (phone report: own app uninstalled fast during
+        // a lock): our own App info page is blocked during a lock
+        // regardless of the "Protect app settings" toggle - its
+        // Uninstall button is the bypass. The toggle still governs
+        // the general guarded-pages guard (onGuarded).
         val pkg = e.packageName?.toString() ?: return
         if (!pkg.contains("settings")) return
         if (pkg == packageName) return
@@ -4824,7 +5004,12 @@ class PowerBlockService : AccessibilityService() {
         // One of the dangerous actions on the App info page (English, plus
         // Bengali where Settings shows it): Clear storage / Clear data /
         // Clear cache / Force stop / Device admin.
-        val isAppInfoPage = pageText.contains("clearstorage") ||
+        val isAppInfoPage = pageText.contains("uninstall") ||
+            pageText.contains(normaliseName("আনইনস্টল")) ||
+            pageText.contains("appinfo") ||
+            pageText.contains(normaliseName("অ্যাপের তথ্য")) ||
+            pageText.contains(normaliseName("অ্যাপ তথ্য")) ||
+            pageText.contains("clearstorage") ||
             pageText.contains("cleardata") ||
             pageText.contains("clearcache") ||
             pageText.contains("forcestop") ||
@@ -6388,7 +6573,7 @@ class PowerBlockService : AccessibilityService() {
                     onAppInfoGuard(e, root)
                     if (protectingOrArmed() && isGuarded(pkg)) {
                         onAccessibilityGuard(e, root)
-                        if (guardOn) onGuarded(e, root)
+                        onGuarded(e, root)
                     }
                     // App routing, same order/exclusions as events.
                     if (pkg.contains("systemui")) {
