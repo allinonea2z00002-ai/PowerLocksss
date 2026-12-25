@@ -296,6 +296,13 @@ class PowerBlockService : AccessibilityService() {
     // the long-press on our own icon; a launcher Uninstall item /
     // drag zone / generic confirm shortly after is ours.
     private var lastOwnIconLongPressAt = 0L
+    // Build 246 (user: add the early block to the App info route
+    // too): stamp a long-press on ANY protected icon, not only
+    // our own, so an "App info" tap in that menu (Settings page
+    // with Uninstall / Force stop / Clear storage) fast-blocks
+    // exactly like the Uninstall item does.
+    private var lastProtectedIconLongPressAt = 0L
+    private var lastProtectedIconLongPressPkg: String? = null
     // Play Store uninstall (build 92, the user's text trick): remember which
     // protected app's Store page was open, so the generic "Uninstall this
     // app?" dialog — which names no app — can still be blocked.
@@ -2831,6 +2838,19 @@ class PowerBlockService : AccessibilityService() {
             t == "إلغاء التثبيت" || t == "إلغاء تثبيت" || t == "حذف"
     }
 
+    /** Build 246: exact launcher-menu "App info" item texts.
+     *  Exact only, like the Uninstall gate - a page merely
+     *  mentioning app info never matches. */
+    private fun isAppInfoExactText(text: String): Boolean {
+        val t = text.trim()
+        return t.equals("App info", ignoreCase = true) ||
+            t.equals("Application info", ignoreCase = true) ||
+            t == "অ্যাপের তথ্য" || t == "অ্যাপ তথ্য" ||
+            t == "ऐप जानकारी" || t == "ऐप की जानकारी" ||
+            t == "एप्लिकेशन जानकारी" ||
+            t == "معلومات التطبيق" || t == "معلومات حول التطبيق"
+    }
+
     private fun isCancelExactText(text: String): Boolean {
         val t = text.trim()
         return t.equals("Cancel", ignoreCase = true) || t == "বাতিল" ||
@@ -3059,6 +3079,31 @@ class PowerBlockService : AccessibilityService() {
         return false
     }
 
+    /** Build 246: an exact clickable "App info" menu item in
+     *  [root], targeted search only (fast path, same shape as
+     *  hasExactUninstallButton). */
+    private fun hasExactAppInfoItem(root: AccessibilityNodeInfo): Boolean {
+        for (word in listOf("App info", "অ্যাপের তথ্য", "ऐप जानकारी",
+            "معلومات التطبيق")) {
+            val nodes = try {
+                root.findAccessibilityNodeInfosByText(word)
+            } catch (_: Exception) { continue }
+            for (n in nodes) {
+                try {
+                    val texts = ArrayList<String>()
+                    n.text?.toString()?.trim()?.let { texts.add(it) }
+                    n.contentDescription?.toString()?.trim()?.let { texts.add(it) }
+                    if (texts.any { isAppInfoExactText(it) } &&
+                        nodeClickableLike(n)) return true
+                } catch (_: Exception) {
+                } finally {
+                    try { n.recycle() } catch (_: Exception) { }
+                }
+            }
+        }
+        return false
+    }
+
     private fun findUninstallTarget(root: AccessibilityNodeInfo, labels: Map<String, String>): String? {
         var buttonFound = false
         var hitPkg: String? = null
@@ -3209,6 +3254,16 @@ class PowerBlockService : AccessibilityService() {
             if (lpTarget == packageName) {
                 lastOwnIconLongPressAt = SystemClock.uptimeMillis()
             }
+            if (lpTarget != null) {
+                lastProtectedIconLongPressAt =
+                    SystemClock.uptimeMillis()
+                lastProtectedIconLongPressPkg = lpTarget
+            } else if (resolveHomePkgs().contains(lpPkg)) {
+                // A named non-protected icon long-pressed: its
+                // menu must not inherit the protected stamp.
+                lastProtectedIconLongPressAt = 0L
+                lastProtectedIconLongPressPkg = null
+            }
             // Build 245 race fix: the block used to land at the
             // confirm dialog, and a fast long-press -> Uninstall
             // -> OK sequence beat it. During a lock the long-press
@@ -3224,29 +3279,53 @@ class PowerBlockService : AccessibilityService() {
             return false
         }
         // Build 245: tap on an exact Uninstall item in the launcher /
-        // installer / Settings shortly after long-pressing our icon
-        // (or on a window naming PowerLock): cover + Home at once,
-        // before the confirm dialog can be tapped. Lock/armed only -
-        // with no lock the user may uninstall normally via the menu
-        // (the confirm-dialog guard below still applies as before).
+        // installer / Settings shortly after long-pressing our icon:
+        // cover + Home at once, before the confirm dialog can be
+        // tapped. Build 246: the same for an exact "App info" item
+        // in the launcher menu after long-pressing our own OR any
+        // protected icon - that page holds Uninstall / Force stop /
+        // Clear storage, so it is the same bypass one step later.
+        // Lock/armed only - with no lock the menu works normally
+        // (the confirm-dialog guard below still applies as before),
+        // and another app's App info is never touched: no recent
+        // protected long-press, no block.
         if (type == AccessibilityEvent.TYPE_VIEW_CLICKED) {
             val cPkg = e.packageName?.toString() ?: return false
             if (cPkg == packageName || !protectingOrArmed()) return false
-            val recentOwn = SystemClock.uptimeMillis() -
-                lastOwnIconLongPressAt < 30000
-            if (!recentOwn) return false
+            val clickNow = SystemClock.uptimeMillis()
+            val recentOwn = clickNow - lastOwnIconLongPressAt < 30000
+            val recentProtectedPkg =
+                if (clickNow - lastProtectedIconLongPressAt < 30000)
+                    lastProtectedIconLongPressPkg else null
+            if (!recentOwn && recentProtectedPkg == null) return false
             val parts = ArrayList<String>()
             for (t in e.text) parts.add(t.toString().trim())
             e.contentDescription?.let { parts.add(it.toString().trim()) }
-            if (parts.none { isUninstallExactText(it) }) return false
-            if (!resolveHomePkgs().contains(cPkg) &&
+            try {
+                e.source?.let { src ->
+                    src.text?.toString()?.trim()?.let { parts.add(it) }
+                    src.contentDescription?.toString()?.trim()
+                        ?.let { parts.add(it) }
+                    src.recycle()
+                }
+            } catch (_: Exception) { }
+            val uninstallTap = parts.any { isUninstallExactText(it) }
+            val appInfoTap = parts.any { isAppInfoExactText(it) }
+            if (!uninstallTap && !appInfoTap) return false
+            val fromLauncher = resolveHomePkgs().contains(cPkg)
+            // App info fast-block only from the launcher menu;
+            // Settings pages keep their existing guards/toggle.
+            if (appInfoTap && !uninstallTap && !fromLauncher)
+                return false
+            if (!fromLauncher &&
                 !cPkg.contains("packageinstaller") &&
                 !cPkg.contains("installer") &&
                 !cPkg.contains("settings")) return false
+            val clickTarget = recentProtectedPkg ?: packageName
             try { performGlobalAction(GLOBAL_ACTION_HOME) }
             catch (_: Exception) { }
             return showUninstallBlock(
-                packageName, cPkg, guardWindowId(e, null), -1,
+                clickTarget, cPkg, guardWindowId(e, null), -1,
                 uninstallProtectLabels())
         }
         if (type != AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED &&
@@ -3306,6 +3385,12 @@ class PowerBlockService : AccessibilityService() {
         // naming no app also counts right after our long-press.
         val recentOwnLongPress =
             SystemClock.uptimeMillis() - lastOwnIconLongPressAt < 30000
+        // Build 246: recent protected-icon long-press target, for
+        // the App info menu item (own icon stamps this too).
+        val recentProtectedTarget =
+            if (SystemClock.uptimeMillis() -
+                    lastProtectedIconLongPressAt < 30000)
+                lastProtectedIconLongPressPkg else null
         if (protectingOrArmed() &&
             (resolveHomePkgs().contains(pkg) ||
                 pkg.contains("packageinstaller") ||
@@ -3321,7 +3406,37 @@ class PowerBlockService : AccessibilityService() {
                 })
             ) {
                 hitPkg = packageName
-            } else if (recentOwnLongPress &&
+            } else if (resolveHomePkgs().contains(pkg) &&
+                hasExactAppInfoItem(root)
+            ) {
+                // Build 246: launcher menu showing an exact
+                // "App info" item for our own / a protected app:
+                // block at menu-open, before the tap can reach
+                // the Settings page. Identified by the recent
+                // protected long-press, or by the protected
+                // name in the menu window itself. A menu for
+                // any other app matches neither and stays free.
+                if (recentProtectedTarget != null) {
+                    hitPkg = recentProtectedTarget
+                } else {
+                    val menuSb = StringBuilder()
+                    collectVisibleText(root, menuSb)
+                    val menuText = normaliseName(menuSb.toString())
+                    // Name-only path only for a menu-sized window:
+                    // a whole home screen (icons behind the menu)
+                    // would name protected apps that are not the
+                    // menu's target. The recent-long-press path
+                    // above has no such limit.
+                    hitPkg = if (menuSb.length > 400) {
+                        null
+                    } else if (menuText.contains("powerlock")) {
+                        packageName
+                    } else {
+                        playStorePagePkg(menuText, labels)
+                    }
+                }
+            }
+            if (hitPkg == null && recentOwnLongPress &&
                 resolveHomePkgs().contains(pkg)) {
                 // Drag-to-uninstall drop zone: a bare Uninstall
                 // label, not a button, while our icon is dragged.
