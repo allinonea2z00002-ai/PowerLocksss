@@ -1292,8 +1292,8 @@ object KeywordBlock {
     /** Built-in keyword blocklist asset (one keyword per line, lowercase). */
     private const val KEYWORD_ASSET = "keyword_blocklist.txt"
 
-    /** Minimum plausible built-in keyword count (asset holds ~840). */
-    private const val MIN_KEYWORDS = 700
+    /** Minimum plausible built-in keyword count (asset holds 347). */
+    private const val MIN_KEYWORDS = 300
 
     /** The built-in list, once loaded (null = not loaded yet). */
     @Volatile

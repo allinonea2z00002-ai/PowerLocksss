@@ -1,356 +1,76 @@
-# Built-in keyword blocklist for PowerLock 2 (build 66).
-# Sources: readme-SVG/Banned-words, LDNOOBW, better_profanity, rominf/profanity-filter,
-# ben174/profanity, areebbeigh/profanityfilter, dsojevic/profanity-list, xavier/expletive,
-# tjackiw/obscenity, zacanger/profane-words, web-mech/badwords,
-# thisandagain/washyourmouthoutwithsoap, jwils0n/profanity-filter, ConsoleTVs/Profanity,
-# chucknorris-io/swear-words, Sigmakib2/Nirmol (Bengali). One keyword per line, lowercase.
-# Entries under 3 characters were dropped (they match whole country domains like .ge/.ky).
-# Cleaned 2026-11-24: adult/sexual terms only (porn, sex, erotic, body, fetish, adult industry, Bengali sexual words). General profanity, insults, slurs, violence, drugs and ordinary words removed per user request. 4 core words added: পর্ন, চটি, চটি গল্প, sex tape.
-অশ্লীল
-কনডম
-কন্ডম
-কন্ডমের
-খানকি
-খানকি মাগী
-খানকির
-গুদ
-গুদের বাল
-ঘুপশি মাগি
-চুট মারানী খাঙ্কি মাগী
-চুদন
-চুদনা
-চুদনা মাগী
-চুদনার
-চুদমু
-চুদা
-চুদা-খা
-চুদাও
-চুদাচুদি
-চুদানি
+# PowerLocksss keyword blocklist - user-selected 347 (2026-12-25)
 চুদার
-চুদাস
-চুদি
-চুদির
-চুদির ভাই
-চুদে
-চুদেরা
-চুদ্দা
-চুদ্দে
-চুদ্মু
-চোদ
-চোদন
-চোদনা
-চোদনার
-চোদনে
-চোদা
-চোদাও
-চোদার
-চোদে
-চোদে না দিনতা সারা গুদে আলতা
-টিটিকি চুদা
-তর বাপপের হোল তর বউয়ের ভোদাতে
-তর ভোদায় বিলাই হ্যাচড়া
-তর মায়রে চুদি
-তো মায়রে চুদি
-ধুর বাল
-ধোন
-ধোনের বাল
-নটি মাগি
-নটি মাগির ঝি
-নুনু
-নুনু চোষা পোলাপাইন
-নুনুর বাল
-পুটকি চোদা
-পেন্টি চোদা
-পোদ
-বাল ছাল
-বাল ছাড়া
-বাল ছেড়া
-বাল পাকনা
-বাল ফালাইয়া আটি বান
-বাল ফালাও
-বাল ফালায়া আটিঁ বান্ধা
-বাল ফালায়া খালে নামানো
-বাল-ছাল
-বালি দিয়া চুদমু তরে খাঙ্কি মাগী
-বিচির বাল
-বেশ্যা
-বেশ্যা চোদা
-বেশ্যা মাগি
-বেশ্যা মাগী
-বেশ্যার বেটা
-বেসশা মাগি
-ভাতার চুদা
-ভুষ্কি মাগী
-ভুস্কি মাগী
-ভৈরব মাগী
-ভোঁদা
-ভোঁদার জ্বালা বেশি
-ভোদা
-ভোদাই
 ভোদার
-ভোদার বাল
 ভোদায়
-মাউড়া চোদা
-মাগি
 মাগিখোর
 মাগিবাজ
 মাগির
-মাগী
-মাদার চোদ
 মায়রে চুদী
-লেওড়া চুদা
-লেসবিয়ান
-ল্যাওড়া
-সেক্স
-স্যাটার বাল
-হালা ল্যাওড়া চোদা
-aclit
-adick
 anal assassin
 anal astronaut
 anal intruder
 anal invader
 analannie
-analicker
 analprobe
 analsex
 anilingus
-anus
-aroused
 ass hole
 ass reamer
 assbandit
 assbang
-assbanged
-assbanger
-assbangs
 assblaster
-assclown
 asscock
 asscowboy
 asscrack
-asscracker
 assed out
-assface
 assfuck
-asshat
 assjockey
 assload
 asslover
-assman
 assmaster
 assmonkey
 assmunch
-assmuncher
 assout
-asspacker
-asspirate
-asspuppies
-assrammer
-assreamer
-assshit
-asssucker
-asswad
-asswhacker
-asswhore
-asswipe
-asswipes
-auto erotic
-autoerotic
-baba choda rendi
-babur choda
-bali diya cudmu tore khangki magi
-ballbag
-ballsack
-bangbros
-barenaked
-bdsm
-beshja magi
-bessha magi
-bhoda
-big boobs
-big breasts
-big cock
-big tits
-bigass
-bigbreasts
-bigbutt
-bigtits
-black cock
-blackcock
-blow job
-blowjob
-blowjobs
-blue balls
-blueballs
-boka choda
-bondage
-boner
-boners
-boob
-boobie
-boobies
-boobs
-boobz
-booty call
-bootycall
-breastjob
-breastlover
-breastman
-breasts
-bukkake
-bullet vibrator
-butt plug
-buttbandit
-buttbang
-buttbanger
-buttboy
-buttcheeks
-buttcrack
-buttface
-buttfuck
-buttfucker
-buttfuckers
-butthole engineer
-butthump
-buttman
-buttmuch
-buttmunch
-buttmuncher
-buttnugger
-buttpirate
-buttplug
-buttporn
-buttrider
-buttrobber
-buttstain
-buttwipe
-camgirl
-camslut
-camwhore
-choda
-chode
-chot dhon
-chud marani r nati sala
-chudi
-cialis
-clit
-clitface
-clitfuck
-clitoris
-clitorus
-clits
-clitty
-cluster fuck
-cluster-fuck
-clusterfuck
-cock ring
-cock tease
-cockass
-cockbite
-cockblock
-cockblocker
-cockburger
-cockcowboy
-cockface
-cockfight
-cockfucker
-cockholster
-cockjockey
-cockknob
-cockknocker
-cockknoker
-cocklicker
-cocklord
-cocklover
-cockmaster
-cockmongler
-cockmongruel
-cockmonkey
-cockmunch
-cockmuncher
-cocknob
-cocknocker
-cocknose
-cocknugget
-cockpipe cosmonaut
-cockqueen
 cockrider
 cockring
-cocks
-cockshit
-cocksman
-cocksmith
-cocksmoker
-cockstruction worker
-cocksucer
-cocksuck
-cocksucked
-cocksucking
-cocksucks
-cocksuka
-cocksukka
 cocktease
-cocky
-condom
-coonass
-coonasses
-crackwhore
 creampie
-cudna magi
 cum belch
-cum belcher
 cum bubble
 cum dumpster
 cum face
 cum guzzle
-cum guzzler
 cum lapper
 cum licker
 cum shot
-cum shots
 cum stain
 cumming
 cums
 cumshot
-cumshots
 cumslut
 cunnilingus
 cunt
 cunteyed
 cuntface
 cuntfuck
-cuntfucker
 cunthole
 cunthunter
 cuntlick
-cuntlicker
-cuntlicking
 cuntrag
 cunts
-cuntslut
-cuntsucker
 cuntwisker
 cuntz
-cut marani khangki magi
 cybersex
 dadar chod
-date rape
 daterape
 deepthroat
-deepthroating
-destroyyourpussy
 dhon
-dhon kaitta kutta diya khaoyamu
-dhon khecha
 dick fiend
 dick girl
 dick pic
 dick-girl
 dickbag
 dickbeater
-dickbeaters
 dickbrain
 dickdipper
 dickface
@@ -359,493 +79,270 @@ dickflipper
 dickforbrains
 dickfuck
 dickgirl
-dickheads
 dickhole
 dickjuice
 dickless
 dicklick
-dicklicker
 dickman
 dickmilk
 dickmonger
 dickpic
 dickripper
 dicks
-dicksipper
-dickslap
-dickslicker
-dicksucker
 dickweasel
 dickwhipper
 dickwod
 dickzipper
 dildo
-dildos
 dilf
 doggie style
 doggy style
-domination
 dominatrix
 dripdick
-dumass
-dumbass
-dumbasses
 easyslut
 eat my ass
-eatadick
 eatballs
 eatmyass
-eatpussy
-ecchi
-ejaculate
-ejaculated
-ejaculates
-ejaculating
-ejaculatings
-ejaculation
-ejaculations
-erect
-erection
-erotic
-ethical slut
-facial
 faggotcock
-fatass
 fellatio
-fetish
 fisting
-foot fetish
 foot job
-footfetish
 footjob
-foreskin
 fuck buttons
 fuckable
 fuckass
 fuckboy
 fuckbuddy
 fuckbutt
-fuckwhore
 gaand maarano
 gangbang
-gangbanged
-gangbanger
-gangbangs
 gassyass
-gay sex
 gayass
 gaybob
 gaybor
-gayboy
 gaydo
-gaygirl
-gaylord
-gaymuthafuckinwhore
-gays
 gaysex
 gaysian
-gaytard
 gaywad
-gayz
-getiton
-ghupshi magi
 giant cock
-glans
 golden shower
-golden showers
 goldenshower
 greaseballs
-group sex
-gstring
 gud
-gud marani
-guro
 hand job
 handjob
-hard core
-hardcore
-hardcoresex
 hardon
 hentai
 hiscock
 hogay
 homobangers
 homodumbshit
-homoerotic
 homoey
-horny
-hotpussy
 hotsex
 huge cock
-hymen
-incest
-intercourse
 intheass
-jackass
-jiz
-jiz muffin
-jiz sandwich
-jizer
-jizim
-jizin
-jizjuice
-jizm
-jizmuffin
-jizn
-jizz
-jizz muffin
-jizz sandwich
-jizzd
-jizzed
-jizzer
-jizzim
-jizzin
-jizzm
-jizzmuffin
-jizzn
-jizzum
-khanki
-khanki chudi
-khanki maggi
-khanki magi
-khanki magir pola
-khanki-magi r pula maderchud
-kinkster
-kinkyjesus
-kissass
-kutta choda
-labia
-lagay
-lagaya
-lesbian
-lesbians
-libido
-lickcock
-licknipple
-limpdick
-lingerie
-literotica
-livesex
-love canal
-lust
-lusting
-lusty
-magi
-man whore
-manwhore
-masochist
-massa
-massive cock
-massterbait
-masstrbait
 masstrbate
-masturbat
-masturbat*
-masturbate
-masturbating
-masturbation
 meat masseuse
 milf
-missionary position
-molest
-molestation
-molester
-molestor
 monkeydick
 mother chod
 muff diver
 muff diving
 muff-diver
 muffdive
-muffdiver
 muffdiving
 muffindiver
 mufflikcer
 muffpuff
-naked
 nastyslut
-nastywhore
-necrophile
-necrophilia
-needthedick
-nipple
-nipple clamp
-nipple clamps
-nipplering
-nipples
-nittit
-nola choda
-noti magi
-nsfw
-nsfw images
-nti magi
-nude
-nudes
-nudity
-nutbutter
-nutsack
-nympho
-nymphomania
-nymphomaniac
-octopussy
-oklahomo
-omanusher bacca
-onlyfans
-orgasm
-orgasmic
-orgasms
-orgies
-orgy
-pain slut
-painslut
-panties
-panty
-pedophile
-pedophilia
-pedophiliac
-pegging
-penile
-penis
-penises
-penislick
-penislicker
-penispuffer
-perversion
-phone sex
 phonesex
 pindick
 porn
-porn hub
 pornflick
 pornhub
 pornking
 porno
-pornographic
-pornography
-pornos
 pornprincess
 prickhead
-pricks
-prostitute
-ptita
 puktite vor
 punkass
 pussies
 pussy
-pussy juice
-pussy juiced
-pussy juicer
-pussy juicing
-pussy pounder
-pussy pounding
-pussy puncher
-pussy-puncher
-pussydestroyer
-pussyeater
-pussyfart
-pussyfuck
-pussyfucker
-pussyjuice
-pussyjuicer
-pussylicker
-pussylicking
-pussylips
-pussylover
-pussypalace
-pussypounder
-pussypuncher
-pussys
-pussywhipped
-pussywhipper
-pussywiped
 queerbait
 queerhole
 queero
 queers
 queerz
-raging boner
-ragingboner
-raped
-raper
-raping
-rapist
 rim job
 rimjob
 rimming
-sadism
-sadist
-scat
 scatophile
 scatophilia
 schlong
-scrotum
-seduce
-semen
-sex
 sexcam
 sexed
 sexfarm
 sexhound
 sexhouse
-sexi
 sexing
 sexkitten
-sexo
 sexpot
 sexslave
 sextogo
 sextoy
-sextoys
-sexual
-sexuality
-sexually
-sexwhore
 sexx
 sexxi
 sexxx
-sexxxi
-sexxxy
 sexxy
-sexy
 sexymoma
 sexyslim
-shaved pussy
-shavedpussy
-shemale
-shitass
 shitcunt
 shitdick
-skankwhore
-skankywhore
 slut
-slut bag
 slutbag
 slutbucket
 slutdumper
 slutkiss
 sluts
 slutt
-slutting
-slutty
 slutwear
-slutwhore
 slutz
 smut
 smutty
 spank the monkey
 spankthemonkey
-sperm
-spermacide
-spermbag
-spermhearder
-spermherder
-strip club
 stripclub
 suckdick
 suckmyass
 suckmydick
 suckmytit
-swinger
-testes
-testicle
-testicles
-testicular
 threesome
-throbbing boner
 throbbing cock
 thundercunt
 tit fuck
 titbitnipply
 titfuck
-titfucker
-titfuckin
-titi
 titiki cuda
 titjob
 titlicker
 titlover
-tits
-titt
-titt*
 tittie
-tittie5
-tittiefucker
-titties
 tittis
 titty
-tittyfuck
-tittyfucker
-tittys
-tittywank
 titwank
 tity
-topless
-tor janggiya khuilja agun lagay dimu
-tor maa ke chudi
-tor nanir konkal re chudi
-transsexual
-transvestite
-trisexual
 twat
 twathead
 twatlips
 twats
 twatty
 twatwaffle
-twobitwhore
-undressing
 uptheass
 upthebutt
-vagina
-vagina licker
-vaginal
-viagra
 vibrator
 virginbreaker
-voirob magi
-voyeur
-voyeurweb
-vulva
-vushki magi
-vuuski magi
 wank
 wanker
 wanking
 wanky
-wet dream
 whiskeydick
 whiskydick
 whore
-whorealicious
-whorebag
-whored
-whoreface
-whorefucker
-whorehopper
-whorehouse
-whores
-williewanker
 worldsex
 x rated
 x-rated
-x-rated2g1c
 xhamster
 xnxx
 xrated
 xvideos
-xxx
-xxxxxx
-yaoi
-yclit
-yellow shower
-yellow showers
-yellowshowers
-yiffy
-yourboobs
-yourpenis
 yourtits
-zoophile
-zoophilia
 পর্ন
 চটি গল্প
-sex tape
+onlyfans
+fansly
+fanvue
+chaturbate
+stripchat
+livejasmin
+bongacams
+myfreecams
+cam4
+spankbang
+eporner
+redtube
+youporn
+tube8
+manyvids
+clips4sale
+nhentai
+hanime
+brazzers
+bangbus
+sex video
+porn video
+adult video
+xxx video
+nude video
+blue film
+bluefilm
+bangla porn
+bengali porn
+desi porn
+indian porn
+homemade sex
+leaked mms
+desi mms
+bangla mms
+free porn
+watch porn
+porntube
+sextube
+softcore porn
+pov porn
+mature porn
+granny porn
+pregnant sex
+first time sex
+choti golpo
+bangla choti
+choti story
+sex story
+chudai
+desi chudai
+bhabhi sex
+devar bhabhi
+bukkake
+squirting
+gooning
+jerkoff
+camboy
+livesex
+nudecam
+gilf
+teenporn
+amateurporn
+jav
+futanari
+ahegao
+doujin
+femdom
+spit roast
+casting couch
+fake taxi
+ladyboy
+live sex cam
+sex chat
+video call sex
+child porn
+underage porn
+rape porn
+forced sex
+bestiality
+fleshlight
+onahole
+hidden cam
+spy cam
+bathroom cam
+upskirt
+downblouse
+nip slip
