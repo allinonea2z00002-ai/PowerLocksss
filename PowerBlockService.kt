@@ -2270,21 +2270,21 @@ class PowerBlockService : AccessibilityService() {
             val plFound = plNodes.isNotEmpty()
             for (n in plNodes) { try { n.recycle() } catch (_: Exception) { } } // build 205: recycle
             if (!plFound) return
-            // Build 245: with the app-settings toggle OFF, only the
-            // device-admin deactivation / own App info pages still
-            // kick Home during a lock - removing the admin or
-            // uninstalling mid-lock is the bypass being closed.
+            // Build 247 (user correction): with the app-settings
+            // toggle OFF, own App info opens normally during a
+            // lock so permissions can be given - Uninstall /
+            // Force stop / Clear storage words no longer kick
+            // Home (the uninstall confirm dialog still blocks).
+            // Only the device-admin deactivation page still
+            // kicks: removing the admin mid-lock is not a
+            // permission grant, it removes the uninstall wall.
             if (!guardOn) {
                 val gsb = StringBuilder()
                 collectVisibleText(root, gsb)
                 val gt = normaliseName(gsb.toString())
                 val danger = gt.contains("deviceadmin") ||
                     gt.contains("deviceadministrator") ||
-                    gt.contains(normaliseName("ডিভাইস অ্যাডমিন")) ||
-                    gt.contains("uninstall") ||
-                    gt.contains(normaliseName("আনইনস্টল")) ||
-                    gt.contains("forcestop") ||
-                    gt.contains("clearstorage")
+                    gt.contains(normaliseName("ডিভাইস অ্যাডমিন"))
                 if (!danger) return
             }
             // Batch 2 (item 4): an editable field alone no longer
@@ -3269,7 +3269,13 @@ class PowerBlockService : AccessibilityService() {
             // -> OK sequence beat it. During a lock the long-press
             // on a protected icon itself is the trigger: overlay +
             // Back before the menu can even be tapped.
-            if (lpTarget != null && protectingOrArmed() &&
+            // Build 247 (user correction): this early block only
+            // runs while the "Protect app settings" toggle
+            // (অ্যাপ সেটিংস সুরক্ষা) is ON. Toggle OFF: the menu
+            // opens normally so App info / permissions stay
+            // reachable during a lock; the uninstall confirm
+            // dialog below still blocks.
+            if (guardOn && lpTarget != null && protectingOrArmed() &&
                 resolveHomePkgs().contains(lpPkg)
             ) {
                 return showUninstallBlock(
@@ -3291,6 +3297,10 @@ class PowerBlockService : AccessibilityService() {
         // protected long-press, no block.
         if (type == AccessibilityEvent.TYPE_VIEW_CLICKED) {
             val cPkg = e.packageName?.toString() ?: return false
+            // Build 247: early menu-item block follows the
+            // app-settings toggle; OFF = menu taps work, only
+            // the confirm dialog blocks (below).
+            if (!guardOn) return false
             if (cPkg == packageName || !protectingOrArmed()) return false
             val clickNow = SystemClock.uptimeMillis()
             val recentOwn = clickNow - lastOwnIconLongPressAt < 30000
@@ -3391,7 +3401,11 @@ class PowerBlockService : AccessibilityService() {
             if (SystemClock.uptimeMillis() -
                     lastProtectedIconLongPressAt < 30000)
                 lastProtectedIconLongPressPkg else null
-        if (protectingOrArmed() &&
+        // Build 247: menu/drag/App-info-item early paths follow
+        // the app-settings toggle. OFF: they stay open for
+        // permissions; the confirm-dialog paths further down
+        // (generic phrase / findUninstallTarget) still block.
+        if (guardOn && protectingOrArmed() &&
             (resolveHomePkgs().contains(pkg) ||
                 pkg.contains("packageinstaller") ||
                 pkg.contains("installer") ||
@@ -5072,11 +5086,13 @@ class PowerBlockService : AccessibilityService() {
         // like protecting - Clear storage/Force stop/admin removal
         // there would delete the armed lock before it engages.
         if (!protectingOrArmed()) return
-        // Build 245 (phone report: own app uninstalled fast during
-        // a lock): our own App info page is blocked during a lock
-        // regardless of the "Protect app settings" toggle - its
-        // Uninstall button is the bypass. The toggle still governs
-        // the general guarded-pages guard (onGuarded).
+        // Build 247 (user correction): own App info page block
+        // follows the "Protect app settings" toggle
+        // (অ্যাপ সেটিংস সুরক্ষা). ON: page blocked during lock
+        // (Build 245 behaviour). OFF: page opens normally so
+        // permissions can be given; tapping Uninstall there
+        // still hits the confirm-dialog block.
+        if (!guardOn) return
         val pkg = e.packageName?.toString() ?: return
         if (!pkg.contains("settings")) return
         if (pkg == packageName) return
