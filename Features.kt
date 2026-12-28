@@ -96,7 +96,7 @@ object Extra {
 
     /** Build number, bumped on every push — shown in Settings so the user can
      * confirm which build is installed. A String because L.num takes a String. */
-    const val BUILD_ID = "250"
+    const val BUILD_ID = "251"
 
     // ---------- extend time (never reduce) ----------
 
@@ -321,17 +321,8 @@ object Extra {
         }
     }
 
-    // ---------- uninstall protection (instant, no lock needed) ----------
-
-    /** Apps whose uninstall is blocked instantly (comma-separated packages in settings). */
-    fun uninstallProtectApps(ctx: Context): Set<String> {
-        val s = Store.settings(ctx).getString("uninstall_protect_apps", "") ?: ""
-        return s.split(",").filter { it.isNotEmpty() }.toSet()
-    }
-
-    fun setUninstallProtectApps(ctx: Context, apps: Set<String>) {
-        Store.settings(ctx).edit().putString("uninstall_protect_apps", apps.joinToString(",")).apply()
-    }
+    // Build 251: uninstall block is PowerLock-itself only;
+    // the former other-apps protection list is removed.
 
     // ---------- focus mode ----------
 
@@ -2766,108 +2757,6 @@ fun MainActivity.uninstallBlockCard(): View {
         }
         c.addView(enable, lp(MATCH, dp(48), t = dp(10)))
     }
-    return c
-}
-
-// UI: uninstall protection for other apps (Settings) — instant, no lock needed.
-// Pick the apps; if someone tries to uninstall one of them, the uninstall
-// dialog is blocked the moment it appears (the service watches the
-// installer, not the lock). This is separate from the device-admin
-// uninstall block above, which only protects PowerLock 2 itself.
-fun MainActivity.uninstallProtectCard(): View {
-    val c = card()
-    c.addView(section(L.t("Uninstall protection", "আনইনস্টল সুরক্ষা")))
-    c.addView(
-        tv(
-            L.t(
-                "If someone tries to uninstall a protected app, it is blocked instantly — no lock needed.",
-                "সুরক্ষিত অ্যাপ আনইনস্টল করতে গেলে সাথে সাথে ব্লক হবে — লক লাগবে না।"
-            ),
-            12f, C.muted
-        ),
-        lp(MATCH, WRAP, t = dp(4))
-    )
-    val count = Extra.uninstallProtectApps(this).size
-    val countBn = L.num(count.toString())
-    c.addView(
-        row(
-            L.t("Protected apps", "সুরক্ষিত অ্যাপ"),
-            L.t("$countBn app(s) protected", "$countBn টি অ্যাপ সুরক্ষিত"),
-            tv(countBn, 18f, C.primary, 1)
-        ),
-        lp(MATCH, WRAP, t = dp(8))
-    )
-    // Which apps cannot be uninstalled — the actual list, not just the count.
-    val pkgs = Extra.uninstallProtectApps(this).sorted()
-    if (pkgs.isEmpty()) {
-        c.addView(
-            tv(
-                L.t("No app protected yet — choose apps below.", "এখনো কোনো অ্যাপ সুরক্ষিত নয় — নিচে থেকে বাছুন।"),
-                12f, C.muted
-            ),
-            lp(MATCH, WRAP, t = dp(8))
-        )
-    } else {
-        for (pkg in pkgs) {
-            val row = LinearLayout(this)
-            row.orientation = LinearLayout.HORIZONTAL
-            row.gravity = Gravity.CENTER_VERTICAL
-            val icon = ImageView(this)
-            try { icon.setImageDrawable(packageManager.getApplicationIcon(pkg)) } catch (_: Exception) { }
-            row.addView(icon, lp(dp(40), dp(40), r = dp(12)))
-            val texts = LinearLayout(this)
-            texts.orientation = LinearLayout.VERTICAL
-            texts.addView(tv(appLabelFor(pkg), 14f, C.text), lp(MATCH, WRAP))
-            texts.addView(tv(pkg, 11f, C.muted), lp(MATCH, WRAP))
-            row.addView(texts, lp(0, WRAP, weight = 1f))
-            // Remove this app from the protected list.
-            val remove = tv("✕", 18f, C.danger)
-            remove.setPadding(dp(8), dp(8), dp(8), dp(8))
-            remove.setOnClickListener {
-                // Build 169: while protecting, apps can be added to this
-                // list but never removed from it. Build 178: an armed
-                // session (isActive) freezes removal too.
-                val armedOnly = Store.isActive(this) && !Store.isSessionProtecting(this)
-                if (Store.isSessionProtecting(this) || Store.isLocProtecting(this) ||
-                    (armedOnly && pkg in Store.armedSnapshotUninstall(this))) {
-                    toast(L.t("Cannot remove while a lock is running", "লক চলাকালীন সরানো যাবে না"))
-                    return@setOnClickListener
-                }
-                val newSet = Extra.uninstallProtectApps(this).toMutableSet()
-                newSet.remove(pkg)
-                Extra.setUninstallProtectApps(this, newSet)
-                go(3)
-            }
-            row.addView(remove, lp(WRAP, WRAP, l = dp(8)))
-            c.addView(row, lp(MATCH, WRAP, t = dp(8)))
-        }
-    }
-    val pick = outlineBtn(L.t("Choose apps", "অ্যাপ বাছুন"), C.primary)
-    pick.setOnClickListener {
-        groupAppPicker(Extra.uninstallProtectApps(this)) { newSet ->
-            // Build 169: picker is add-only while protecting - anything
-            // unticked there stays protected until the lock ends.
-            // Build 178: armed (isActive) counts too.
-            if (Store.isSessionProtecting(this) || Store.isLocProtecting(this)) {
-                val merged = Extra.uninstallProtectApps(this) + newSet
-                if (merged.size != newSet.size) {
-                    toast(L.t("While a lock runs, apps can only be added here", "লক চলাকালীন এখানে শুধু যোগ করা যাবে"))
-                }
-                Extra.setUninstallProtectApps(this, merged)
-            } else if (Store.isActive(this)) {
-                // armed: may drop apps added after start, never snapshot ones
-                val merged = newSet + Store.armedSnapshotUninstall(this)
-                if (merged.size != newSet.size) {
-                    toast(L.t("While a lock runs, apps can only be added here", "লক চলাকালীন এখানে শুধু যোগ করা যাবে"))
-                }
-                Extra.setUninstallProtectApps(this, merged)
-            } else {
-                Extra.setUninstallProtectApps(this, newSet)
-            }
-            go(3)
-        }
-    }
-    c.addView(pick, lp(MATCH, dp(48), t = dp(10)))
     return c
 }
 
