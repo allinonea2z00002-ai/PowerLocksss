@@ -24,7 +24,6 @@ import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
 import android.os.SystemClock
-import android.util.Log
 
 /** Foreground service: keeps the process alive and shows the countdown notification. */
 class KeepAliveService : Service() {
@@ -53,7 +52,6 @@ class KeepAliveService : Service() {
             Dnd.restoreIfPending(this) // DND access re-granted while no lock runs: unstick the stored mode
             LockWidget.refresh(this) // keep the widget countdown fresh while the app is closed
         } catch (e: Exception) {
-            Log.e(TAG, "heartbeat failed", e)
         }
         // Build 202 (audit B): idle = light. With no lock running the
         // heartbeat slows to 5 minutes (the 15-minute Watchdog and the
@@ -115,12 +113,10 @@ class KeepAliveService : Service() {
                     am.setExactAndAllowWhileIdle(AlarmManager.ELAPSED_REALTIME_WAKEUP, at, heartbeatPendingIntent())
                     return
                 } catch (e: Exception) {
-                    Log.e(TAG, "exact heartbeat alarm failed, falling back", e)
                 }
             }
             am.setAndAllowWhileIdle(AlarmManager.ELAPSED_REALTIME_WAKEUP, at, heartbeatPendingIntent())
         } catch (e: Exception) {
-            Log.e(TAG, "heartbeat alarm failed", e)
         }
     }
 
@@ -129,7 +125,6 @@ class KeepAliveService : Service() {
             val am = getSystemService(ALARM_SERVICE) as AlarmManager
             am.cancel(heartbeatPendingIntent())
         } catch (e: Exception) {
-            Log.e(TAG, "heartbeat alarm cancel failed", e)
         }
     }
 
@@ -234,7 +229,6 @@ class KeepAliveService : Service() {
             c.restore()
             bmp
         } catch (e: Exception) {
-            Log.e(TAG, "logo failed", e)
             null
         }
     }
@@ -247,7 +241,6 @@ class KeepAliveService : Service() {
             ex.putParcelable("miui.appIcon", Icon.createWithBitmap(bmp))
             b.addExtras(ex)
         } catch (e: Exception) {
-            Log.e(TAG, "logo extras failed", e)
         }
     }
 
@@ -307,8 +300,6 @@ class KeepAliveService : Service() {
             refresh()
             handler.removeCallbacks(heartbeatTask)
             handler.post(heartbeatTask) // fresh heartbeat every 60s so the accessibility service can tell we are alive
-            FocusSound.sync(this) // resume the focus sound after a restart if a lock is running
-            if (Store.isSessionProtecting(this) || Store.isLocProtecting(this)) FocusSound.restoreMix(this)
             // location lock no longer uses sessions: end any old location session, the flag takes over
             if (Store.isLocationSession(this)) Store.stopSession(this, force = true)
             PlaceWatcher.sync(this) // resume location watching after a restart/reboot
@@ -316,7 +307,6 @@ class KeepAliveService : Service() {
             PlaceWatcher.checkUnlockNow(this) // location-unlock session? check arrival right away
             Watchdog.enqueue(this) // safety net: restart the service every 15 min if it dies
         } catch (e: Exception) {
-            Log.e(TAG, "KeepAliveService start failed", e)
         }
         return START_STICKY
     }
@@ -413,7 +403,7 @@ class KeepAliveService : Service() {
                 nm2.createNotificationChannel(
                     NotificationChannel("powerlock_idle", "PowerLock 2 (idle)", NotificationManager.IMPORTANCE_MIN)
                 )
-            } catch (e: Exception) { Log.e(TAG, "idle channel failed", e) }
+            } catch (e: Exception) { }
             b.setChannelId("powerlock_idle")
             b.setContentTitle(L.t("PowerLock 2 is ready", "PowerLock 2 প্রস্তুত"))
                 .setContentText(L.t("Protection is off", "প্রটেকশন বন্ধ আছে"))
@@ -445,7 +435,6 @@ class KeepAliveService : Service() {
             nm.notify(2, nb.build())
             refresh()
         } catch (e: Exception) {
-            Log.e(TAG, "onFinished failed", e)
         }
     }
 
@@ -455,11 +444,9 @@ class KeepAliveService : Service() {
             try {
                 startForegroundService(Intent(this, KeepAliveService::class.java))
             } catch (e: Exception) {
-                Log.e(TAG, "onTaskRemoved start failed", e)
             }
             scheduleRestart(500)
         } catch (e: Exception) {
-            Log.e(TAG, "onTaskRemoved restart failed", e)
         }
         super.onTaskRemoved(rootIntent)
     }
@@ -500,18 +487,15 @@ class KeepAliveService : Service() {
                     am.setExactAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, at, pi)
                     return
                 } catch (e: Exception) {
-                    Log.e(TAG, "exact restart alarm failed, falling back", e)
                 }
             }
             try {
                 am.setAlarmClock(AlarmManager.AlarmClockInfo(at, openApp()), pi)
                 return
             } catch (e: Exception) {
-                Log.e(TAG, "setAlarmClock failed, falling back", e)
             }
             am.setAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, at, pi)
         } catch (e: Exception) {
-            Log.e(TAG, "scheduleRestart failed", e)
         }
     }
 
@@ -542,19 +526,16 @@ class KeepAliveService : Service() {
                         am.setExactAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, at, pi)
                         armed = true
                     } catch (e: Exception) {
-                        Log.e(TAG, "restartSoon exact alarm failed", e)
                     }
                 }
                 if (!armed) {
                     try {
                         am.setAlarmClock(AlarmManager.AlarmClockInfo(at, show), pi)
                     } catch (e: Exception) {
-                        Log.e(TAG, "restartSoon alarm-clock failed", e)
                         am.setAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, at, pi)
                     }
                 }
             } catch (e: Exception) {
-                Log.e(TAG, "restartSoon failed", e)
             }
         }
     }
@@ -566,7 +547,6 @@ class KeepAliveService : Service() {
             // system stopped the service (e.g. notification dismissed): come back
             scheduleRestart(2000)
         } catch (e: Exception) {
-            Log.e(TAG, "onDestroy restart failed", e)
         }
         super.onDestroy()
     }

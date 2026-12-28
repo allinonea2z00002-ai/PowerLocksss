@@ -7,7 +7,6 @@ import android.graphics.Color
 import android.graphics.Paint
 import android.graphics.RectF
 import android.graphics.Typeface
-import android.util.Log
 import androidx.core.content.FileProvider
 import java.io.File
 import java.io.FileOutputStream
@@ -49,7 +48,6 @@ object FocusCardShare {
                 )
             )
         } catch (e: Exception) {
-            Log.e(TAG, "focus card share failed", e)
             activity.toast(L.t("Could not create the card", "কার্ড তৈরি করা যায়নি"))
         }
     }

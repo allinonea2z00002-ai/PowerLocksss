@@ -9,7 +9,6 @@ import android.location.LocationManager
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
-import android.util.Log
 import android.view.Gravity
 import android.view.View
 import android.webkit.JavascriptInterface
@@ -92,7 +91,6 @@ class MapActivity : Activity() {
             try {
                 refreshTick()
             } catch (e: Exception) {
-                Log.e(TAG, "map tick failed", e)
             }
             handler.postDelayed(this, 5000)
         }
@@ -127,7 +125,6 @@ class MapActivity : Activity() {
                     satBtn.text = if (satOn) "🗺 " + L.t("Map", "ম্যাপ") else "🛰 " + L.t("Satellite", "স্যাটেলাইট")
                 }
             } catch (e: Exception) {
-                Log.e(TAG, "map style save failed", e)
             }
         }
     }
@@ -214,7 +211,6 @@ class MapActivity : Activity() {
                     try {
                         web.evaluateJavascript(js, null)
                     } catch (e: Exception) {
-                        Log.e(TAG, "map js failed", e)
                     }
                 }
                 pendingJs.clear()
@@ -879,7 +875,6 @@ class MapActivity : Activity() {
             try {
                 web.evaluateJavascript(js, null)
             } catch (e: Exception) {
-                Log.e(TAG, "map js failed", e)
             }
         } else {
             pendingJs.add(js)

@@ -5,7 +5,6 @@ import android.app.admin.DevicePolicyManager
 import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
-import android.util.Log
 
 /**
  * Device Admin receiver for the uninstall block. It does nothing on its own:
@@ -19,7 +18,6 @@ import android.util.Log
  */
 class DeviceAdmin : DeviceAdminReceiver() {
     override fun onEnabled(context: Context, intent: Intent) {
-        Log.e(TAG, "device admin enabled")
         super.onEnabled(context, intent)
     }
 
@@ -46,7 +44,6 @@ class DeviceAdmin : DeviceAdminReceiver() {
     }
 
     override fun onDisabled(context: Context, intent: Intent) {
-        Log.e(TAG, "device admin disabled")
         try {
             if (Store.isActive(context) || Store.isLocProtecting(context)) {
                 L.load(context)
@@ -62,7 +59,6 @@ class DeviceAdmin : DeviceAdminReceiver() {
                 nm.notify(9, nb.build())
             }
         } catch (e: Exception) {
-            Log.e(TAG, "device admin disabled notify failed", e)
         }
         super.onDisabled(context, intent)
     }
@@ -80,7 +76,6 @@ object UninstallBlock {
         return try {
             dpm(ctx).isAdminActive(component(ctx))
         } catch (e: Exception) {
-            Log.e(TAG, "device admin check failed", e)
             false
         }
     }
@@ -111,7 +106,6 @@ object UninstallBlock {
             dpm(ctx).removeActiveAdmin(component(ctx))
             true
         } catch (e: Exception) {
-            Log.e(TAG, "device admin remove failed", e)
             false
         }
     }

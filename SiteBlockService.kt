@@ -11,7 +11,6 @@ import android.net.VpnService
 import android.os.Build
 import android.os.ParcelFileDescriptor
 import android.os.SystemClock
-import android.util.Log
 import java.io.FileInputStream
 import java.io.FileOutputStream
 import java.net.DatagramPacket
@@ -220,7 +219,6 @@ class SiteBlockService : VpnService() {
                     count
                 }
             } catch (e: Exception) {
-                Log.e(TAG, "blocklist count failed", e)
                 0
             }
             blocklistCachedCount = n
@@ -295,12 +293,9 @@ class SiteBlockService : VpnService() {
                         // batch 4: cached count stays the asset line
                         // count (100,000), not set size with apexes
                     } else {
-                        Log.e(TAG, "blocklist too small: ${set.size} domains, not ready")
                         blocklistLoadStarted.set(false)
                     }
-                    Log.i(TAG, "blocklist loaded: ${set.size} domains")
                 } catch (e: Exception) {
-                    Log.e(TAG, "blocklist load failed", e)
                 }
                 return blocklist
             }
@@ -354,7 +349,6 @@ class SiteBlockService : VpnService() {
             return try {
                 prepare(ctx)
             } catch (e: Exception) {
-                Log.e(TAG, "vpn prepare failed", e)
                 null
             }
         }
@@ -421,7 +415,6 @@ class SiteBlockService : VpnService() {
                     if (applied) return
                 }
             } catch (e: Exception) {
-                Log.e(TAG, "site block sync failed", e)
             }
         }
 
@@ -442,7 +435,6 @@ class SiteBlockService : VpnService() {
                     ctx.stopService(Intent(ctx, SiteBlockService::class.java))
                 }
             } catch (e: Exception) {
-                Log.e(TAG, "site block stop failed", e)
             }
         }
     }
@@ -538,7 +530,6 @@ class SiteBlockService : VpnService() {
             t.start()
             worker = t
         } catch (e: Exception) {
-            Log.e(TAG, "SiteBlockService start failed", e)
             running.set(false); isRunning = false
             failCount++; lastFailAt = System.currentTimeMillis()
             try { tun?.close() } catch (_: Exception) { }
@@ -576,7 +567,6 @@ class SiteBlockService : VpnService() {
         } catch (e: Exception) {
             // background-start restriction (e.g. a scheduled lock on Android 12+):
             // log it and stop instead of crashing — the lock itself still works
-            Log.e(TAG, "site block foreground failed", e)
             throw e
         }
     }
@@ -595,13 +585,11 @@ class SiteBlockService : VpnService() {
             b.setMtu(1500)
             val fd = b.establish()
             if (fd == null) {
-                Log.e(TAG, "site block: establish() returned null")
                 return false
             }
             tun = fd
             true
         } catch (e: Exception) {
-            Log.e(TAG, "site block establish failed", e)
             false
         }
     }
@@ -614,7 +602,6 @@ class SiteBlockService : VpnService() {
             input = FileInputStream(fd.fileDescriptor)
             output = FileOutputStream(fd.fileDescriptor)
         } catch (e: Exception) {
-            Log.e(TAG, "site block stream open failed", e)
             running.set(false); isRunning = false; stopSelf()
             return
         }
@@ -649,11 +636,9 @@ class SiteBlockService : VpnService() {
             (!loadBlocklistBlocking(this) || (kwOn && !KeywordBlock.loadBlocking(this))) &&
             SystemClock.uptimeMillis() < holdDeadline
         ) {
-            Log.e(TAG, "site block lists not ready - holding DNS answers")
             try { Thread.sleep(1000) } catch (_: Exception) { }
         }
         if (running.get() && (!blocklistReady() || (kwOn && !KeywordBlock.ready()))) {
-            Log.e(TAG, "site block lists FAILED to load - SERVFAIL + warning")
             warnListFailure()
             startListRetry()
         }
@@ -661,7 +646,6 @@ class SiteBlockService : VpnService() {
             val len = try {
                 input.read(buf)
             } catch (e: Exception) {
-                if (running.get()) Log.e(TAG, "site block read failed", e)
                 break
             }
             if (len <= 0) continue
@@ -676,12 +660,10 @@ class SiteBlockService : VpnService() {
                             synchronized(outputLock) { output.write(resp) }
                         }
                     } catch (e: Exception) {
-                        Log.e(TAG, "site block packet failed", e)
                     }
                 }
             } catch (e: Exception) {
                 // pool shutting down mid-stop: drop, client retries
-                Log.e(TAG, "site block pool rejected packet", e)
             }
         }
         try {
@@ -830,7 +812,6 @@ class SiteBlockService : VpnService() {
             i.putExtra(EXTRA_BLOCKED_DOMAIN, domain)
             sendBroadcast(i)
         } catch (e: Exception) {
-            Log.e(TAG, "site blocked notify failed", e)
         }
     }
 
@@ -993,7 +974,6 @@ class SiteBlockService : VpnService() {
                 }
             } catch (e: Exception) {
                 // timeout or network error: try the next upstream
-                Log.e(TAG, "site block upstream $host failed", e)
             } finally {
                 try { sock?.close() } catch (_: Exception) { }
             }
@@ -1142,7 +1122,6 @@ class SiteBlockService : VpnService() {
 
     override fun onRevoke() {
         // the system (or the user, or another VPN app) took the tunnel away
-        Log.e(TAG, "site block revoked")
         running.set(false)
         isRunning = false
         try {
@@ -1175,7 +1154,6 @@ class SiteBlockService : VpnService() {
                 .build()
             nm.notify(WARN_NOTIF_ID, n)
         } catch (e: Exception) {
-            Log.e(TAG, "list failure warning failed", e)
         }
     }
 
@@ -1206,11 +1184,9 @@ class SiteBlockService : VpnService() {
                     }
                 }
                 if (blocklistReady() && (!kwOn || KeywordBlock.ready())) {
-                    Log.i(TAG, "site block lists recovered")
                     clearListWarning()
                 }
             } catch (e: Exception) {
-                Log.e(TAG, "list retry failed", e)
             } finally {
                 listRetryStarted.set(false)
             }
@@ -1455,7 +1431,6 @@ object KeywordBlock {
                 matcherHasAsset = true
                 matcherFingerprint = fp
             } catch (e: Exception) {
-                Log.e(TAG, "keyword matcher build failed", e)
                 return false
             }
         }
@@ -1473,16 +1448,13 @@ object KeywordBlock {
             }
             val list = seen.toList()
             if (list.size < MIN_KEYWORDS) {
-                Log.e(TAG, "keyword blocklist too small: " + list.size + ", not ready")
                 assetLoadStarted.set(false)
                 return
             }
             assetKeywords = list
-            Log.i(TAG, "keyword blocklist loaded: " + list.size + " keywords")
             val custom = Extra.siteKeywords(appCtx)
             triggerRebuild(custom, custom.hashCode())
         } catch (e: Exception) {
-            Log.e(TAG, "keyword blocklist load failed", e)
         }
     }
 
@@ -1502,9 +1474,7 @@ object KeywordBlock {
                 matcher = Matcher(patterns)
                 matcherHasAsset = asset != null
                 matcherFingerprint = fingerprint
-                Log.i(TAG, "keyword matcher built: ${patterns.size} patterns (asset=${asset != null})")
             } catch (e: Exception) {
-                Log.e(TAG, "keyword matcher build failed", e)
             } finally {
                 rebuildRunning.set(false)
             }
@@ -1560,7 +1530,6 @@ object KeywordBlock {
             }
             seen.size
         } catch (e: Exception) {
-            Log.e(TAG, "keyword count failed", e)
             0
         }
         builtInCachedCount = n

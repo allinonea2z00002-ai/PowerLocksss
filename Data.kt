@@ -1,10 +1,7 @@
 package com.powerlock.app
 
 import android.app.AlarmManager
-import android.app.Notification
-import android.app.NotificationChannel
 import android.app.NotificationManager
-import android.app.PendingIntent
 import android.content.Context
 import android.content.Intent
 import android.content.SharedPreferences
@@ -15,7 +12,6 @@ import android.os.Looper
 import android.os.PowerManager
 import android.os.SystemClock
 import android.provider.Settings
-import android.util.Log
 import android.widget.Toast
 import org.json.JSONArray
 import org.json.JSONObject
@@ -26,7 +22,6 @@ import java.util.Calendar
 import java.util.Locale
 
 const val APP_VERSION = "3.0"
-const val TAG = "PowerLock"
 
 /** Longest allowed session: 15 days, in minutes. */
 const val MAX_MIN = 15 * 24 * 60
@@ -57,7 +52,6 @@ fun backupCorruptJson(p: SharedPreferences, key: String, raw: String?): Boolean 
             if (cur == raw) return true
             if (cur == null || cur !is String) return p.edit().putString(bk, raw).commit()
         } catch (e: Exception) {
-            Log.e(TAG, "corrupt backup failed for $key", e)
             return false
         }
     }
@@ -389,7 +383,6 @@ object Dnd {
             }
             nm.setInterruptionFilter(NotificationManager.INTERRUPTION_FILTER_ALARMS)
         } catch (e: Exception) {
-            Log.e(TAG, "DND apply failed", e)
         }
         }
     }
@@ -410,7 +403,6 @@ object Dnd {
                 // keep dnd_prev: restored when permission returns
             }
         } catch (e: Exception) {
-            Log.e(TAG, "DND restore failed", e)
         }
         }
     }
@@ -441,7 +433,6 @@ object Dnd {
                 restore(ctx)
             }
         } catch (e: Exception) {
-            Log.e(TAG, "DND restoreIfPending failed", e)
         }
     }
 }
@@ -612,7 +603,6 @@ object NtpTime {
                         (unexplained > 7L * 24 * 3600 * 1000 && !strong) ||
                         (!strong && debtNow + unexplained > 7L * 24 * 3600 * 1000)
                     if (implausible) {
-                        Log.e(TAG, "ntp jump refused: advance=$advance debt=$debtNow agreeing=${res.agreeing} addrs=${res.distinctAddrs}")
                         // Still bank the verified decay so elapsed
                         // time is not lost (or double-counted).
                         lockPrefs.edit()
@@ -639,7 +629,7 @@ object NtpTime {
                         .putInt("ntp_jump_debt_boot", nowBoot)
                         .apply()
                     Store.repairSessionAfterSync(ctx, realNow)
-                    try { Scheduler.onAlarm(ctx) } catch (e: Exception) { Log.e(TAG, "schedule after sync failed", e) }
+                    try { Scheduler.onAlarm(ctx) } catch (e: Exception) { }
                     }
                 }
             } catch (_: Exception) {
@@ -788,7 +778,6 @@ object Store {
     fun safeBool(p: SharedPreferences, key: String, def: Boolean): Boolean = try {
         p.getBoolean(key, def)
     } catch (e: ClassCastException) {
-        Log.e(TAG, "prefs type mismatch: $key", e)
         // Build 234 (item 25): keep the wrong-type value recoverable
         // before removing it - JSON stores read through here used to
         // lose it with no backup at all.
@@ -800,7 +789,6 @@ object Store {
     fun safeLong(p: SharedPreferences, key: String, def: Long): Long = try {
         p.getLong(key, def)
     } catch (e: ClassCastException) {
-        Log.e(TAG, "prefs type mismatch: $key", e)
         backupCorruptJson(p, key, rawPrefValue(p, key)) // build 234 item 25
         try { p.edit().remove(key).apply() } catch (_: Exception) { }
         def
@@ -809,7 +797,6 @@ object Store {
     fun safeString(p: SharedPreferences, key: String, def: String?): String? = try {
         p.getString(key, def)
     } catch (e: ClassCastException) {
-        Log.e(TAG, "prefs type mismatch: $key", e)
         backupCorruptJson(p, key, rawPrefValue(p, key)) // build 234 item 25
         try { p.edit().remove(key).apply() } catch (_: Exception) { }
         def
@@ -818,7 +805,6 @@ object Store {
     fun safeInt(p: SharedPreferences, key: String, def: Int): Int = try {
         p.getInt(key, def)
     } catch (e: ClassCastException) {
-        Log.e(TAG, "prefs type mismatch: $key", e)
         backupCorruptJson(p, key, rawPrefValue(p, key)) // build 234 item 25
         try { p.edit().remove(key).apply() } catch (_: Exception) { }
         def
@@ -837,7 +823,6 @@ object Store {
             build(e)
             if (e.commit()) return true
         }
-        Log.e(TAG, "prefs commit failed after retries")
         return false
     }
 
@@ -903,7 +888,6 @@ object Store {
     fun activeFlag(p: SharedPreferences): Boolean = try {
         p.getBoolean("active", false)
     } catch (e: ClassCastException) {
-        Log.e(TAG, "prefs type mismatch: active", e)
         // Build 227: end/total alone are NOT evidence — they stay
         // behind after a session finishes, so a corrupt flag then
         // resurrected the finished session (and finalize recorded
@@ -1254,7 +1238,6 @@ object Store {
                     .putLong("end", wallBase + remaining)
                 if (fLockedSince) ed.putLong("u_locked_since", System.currentTimeMillis())
             }
-            Log.e(TAG, "corrupt session anchors repaired: remaining=$remaining")
         }
 
         if (anchorsSane) {
@@ -1639,7 +1622,6 @@ object Store {
         if (!claimed) healLockPrefs(ctx)
         Scheduler.cancelSessionEnd(ctx)
         Dnd.restore(ctx) // lock over: notifications come back
-        FocusSound.stop() // lock over: the focus sound stops
         SiteBlockService.stopIfRunning(ctx) // lock over: the site-block VPN stops
         LockWidget.refresh(ctx)
         PlaceWatcher.sync(ctx) // no session left: stop watching unless the location lock needs it
@@ -1649,7 +1631,7 @@ object Store {
         // to be missed when another lock was running at the window start
         // and ended inside the window). Manual stop sets "suppress", so
         // stopping a schedule lock by code does not restart it.
-        try { Scheduler.onAlarm(ctx) } catch (e: Exception) { Log.e(TAG, "schedule catch-up failed", e) }
+        try { Scheduler.onAlarm(ctx) } catch (e: Exception) { }
     }
 
     /** The running session's unlock destination, or null for a time-only session. */
@@ -1751,9 +1733,8 @@ object Store {
                 .putLong("start", wallBase + remaining - total)
                 .putLong("end", wallBase + remaining)
         }
-        Log.e(TAG, "corrupt location session converted: remaining=$remaining")
         Scheduler.armSessionEnd(ctx)
-        Dnd.apply(ctx); FocusSound.sync(ctx); SiteBlockService.sync(ctx)
+        Dnd.apply(ctx); SiteBlockService.sync(ctx)
         LockWidget.refresh(ctx)
         PlaceWatcher.sync(ctx)
         kickService(ctx)
@@ -1859,14 +1840,13 @@ object Store {
         if (!claimed) healLockPrefs(ctx)
         Scheduler.cancelSessionEnd(ctx)
         Dnd.restore(ctx) // lock over: notifications come back
-        FocusSound.stop() // lock over: the focus sound stops
         SiteBlockService.stopIfRunning(ctx) // lock over: the site-block VPN stops
         LockWidget.refresh(ctx)
         PlaceWatcher.sync(ctx) // no session left: stop watching unless the location lock needs it
         PlaceWatcher.checkNow(ctx) // build 157: location lock takes over at once if at a place
         kickService(ctx) // refresh the notification: the lock is off now
         // Build 171: schedule catch-up, same as finalizeIfExpired
-        try { Scheduler.onAlarm(ctx) } catch (e: Exception) { Log.e(TAG, "schedule catch-up failed", e) }
+        try { Scheduler.onAlarm(ctx) } catch (e: Exception) { }
         return claimed
     }
 
@@ -1936,7 +1916,6 @@ object Store {
             // a clock set back before the lock end it early. Overwritten
             // by every start; repair only acts while active.
             .putBoolean("start_untrusted", !realTimeTrusted(ctx))
-            .putLong("start_wall", System.currentTimeMillis())
             .putLong("start", now)
             .putLong("end", now + safeDuration)
             .putLong("startElapsed", SystemClock.elapsedRealtime())
@@ -2013,7 +1992,6 @@ object Store {
         // sound and the site VPN start when the lock engages, not now.
         if (safeUnlock == null || effLocked) {
             Dnd.apply(ctx) // lock started: silence notifications if the user wants it
-            FocusSound.sync(ctx) // lock started: play the chosen focus sound, if any
             SiteBlockService.sync(ctx) // lock started: start the site-block VPN, if enabled
         }
         LockWidget.refresh(ctx)
@@ -2139,7 +2117,6 @@ object Store {
         if (!claimed) healLockPrefs(ctx)
         Scheduler.cancelSessionEnd(ctx)
         Dnd.restore(ctx) // lock over: notifications come back
-        FocusSound.stop() // lock over: the focus sound stops
         SiteBlockService.stopIfRunning(ctx) // lock over: the site-block VPN stops
         LockWidget.refresh(ctx)
         PlaceWatcher.sync(ctx) // no session left: stop watching unless the location lock needs it
@@ -2157,12 +2134,10 @@ object Store {
             // Android 12+. Record it so the UI can warn, and fall back to
             // the alarm-clock restart, which the system lets start the
             // service from the background.
-            Log.e(TAG, "kickService failed", e)
             try {
                 lock(ctx).edit().putLong("svc_start_fail", System.currentTimeMillis()).apply()
                 KeepAliveService.restartSoon(ctx, 1000)
             } catch (e2: Exception) {
-                Log.e(TAG, "kickService fallback failed", e2)
             }
         }
     }
@@ -2179,12 +2154,6 @@ object Store {
         return String.format(Locale.US, "%04d%02d%02d", c.get(Calendar.YEAR), c.get(Calendar.MONTH) + 1, c.get(Calendar.DAY_OF_MONTH))
     }
 
-    /** Day key ("yyyyMMdd") for N days ago (0 = today). */
-    fun dayKey(daysAgo: Int): String {
-        val c = Calendar.getInstance()
-        c.add(Calendar.DAY_OF_YEAR, -daysAgo)
-        return String.format(Locale.US, "%04d%02d%02d", c.get(Calendar.YEAR), c.get(Calendar.MONTH) + 1, c.get(Calendar.DAY_OF_MONTH))
-    }
 
     /** Build 216 (audit C): day key from anchored real time, so moving
      * the phone clock cannot shift statistics/streak/today. Same value
@@ -2210,7 +2179,6 @@ object Store {
             if (droppedEntry) backupCorruptJson(locData(ctx), "route_days", raw)
         } catch (e: Exception) {
             backupCorruptJson(locData(ctx), "route_days", raw)
-            Log.e(TAG, "route days read failed", e)
         }
         return out
     }
@@ -2239,7 +2207,6 @@ object Store {
             if (droppedEntry) backupCorruptJson(locData(ctx), srcKey, raw)
         } catch (e: Exception) {
             backupCorruptJson(locData(ctx), srcKey, raw)
-            Log.e(TAG, "route read failed", e)
         }
         return out
     }
@@ -2307,7 +2274,6 @@ object Store {
             e.putString("route_days", daysArr.toString())
             e.apply()
         } catch (e: Exception) {
-            Log.e(TAG, "route save failed", e)
         }
     }
 
@@ -2329,7 +2295,6 @@ object Store {
             if (droppedEntry) backupCorruptJson(locData(ctx), "events", raw)
         } catch (e: Exception) {
             backupCorruptJson(locData(ctx), "events", raw)
-            Log.e(TAG, "events read failed", e)
         }
         return out
     }
@@ -2390,7 +2355,6 @@ object Store {
             if (droppedEntry) backupCorruptJson(lock(ctx), "sessions", raw)
         } catch (e: Exception) {
             backupCorruptJson(lock(ctx), "sessions", raw)
-            Log.e(TAG, "sessions read failed", e)
         }
         return out
     }
@@ -2458,7 +2422,6 @@ object Store {
             o.put("e", s.end)
             e.putString("last_summary", o.toString()).putBoolean("sum_pending", true)
         } catch (ex: Exception) {
-            Log.e(TAG, "summary save failed", ex)
         }
     }
 
@@ -2495,7 +2458,6 @@ object Store {
             } catch (e: Exception) {
                 // No backup slot = do not overwrite the only copy.
                 if (!backupCorruptJson(p, "focus_days", rawPrefValue(p, "focus_days"))) return
-                Log.e(TAG, "focus days corrupt, restarting", e)
                 JSONObject()
             }
             // Build 172: a lock crossing midnight splits its minutes
@@ -2532,7 +2494,6 @@ object Store {
             e.putString("focus_days", obj.toString())
                 .putLong("focus_total_min", safeLong(p, "focus_total_min", 0) + min)
         } catch (e: Exception) {
-            Log.e(TAG, "focus record failed", e)
         }
     }
 
@@ -2556,7 +2517,6 @@ object Store {
                 }
                 p.edit().putString("focus_days", obj.toString()).putLong("focus_total_min", total).apply()
             } catch (e: Exception) {
-                Log.e(TAG, "focus backfill failed", e)
                 if (backupCorruptJson(p, "focus_days", rawPrefValue(p, "focus_days")))
                     p.edit().putString("focus_days", "{}").apply()
             }
@@ -2601,7 +2561,6 @@ object Store {
         } catch (e: Exception) {
             if (backupCorruptJson(p, "focus_days", rawPrefValue(p, "focus_days")))
                 p.edit().putString("focus_days", "{}").apply() // build 198: repair, see focusStats
-            Log.e(TAG, "focus days read failed", e)
         }
         return out
     }
@@ -2665,13 +2624,12 @@ object Store {
                     // Build 224: corrupt values are skipped, never
                     // widened into a full-day / every-day lock.
                     if (isValidSchedule(s)) out.add(s)
-                    else { droppedEntry = true; Log.e(TAG, "corrupt schedule skipped: days=${s.days} start=${s.startMin} end=${s.endMin}") }
+                    else { droppedEntry = true }
                 } catch (_: Exception) { droppedEntry = true; continue }
             }
             if (droppedEntry) backupCorruptJson(settings(ctx), "schedules", raw)
         } catch (e: Exception) {
             backupCorruptJson(settings(ctx), "schedules", raw)
-            Log.e(TAG, "schedules read failed", e)
         }
         return out
     }
@@ -2790,7 +2748,6 @@ object Badges {
             // can write again instead of failing on the same value.
             if (backupCorruptJson(Store.lock(ctx), "badges", rawPrefValue(Store.lock(ctx), "badges")))
                 Store.lock(ctx).edit().putString("badges", "{}").apply()
-            Log.e(TAG, "badges read failed", e)
         }
         return out
     }
@@ -2813,7 +2770,6 @@ object Badges {
             Store.lock(ctx).edit().putString("badges", obj.toString()).putString("badge_pending", id).apply()
             return true
         } catch (e: Exception) {
-            Log.e(TAG, "badge award failed", e)
             return false
         }
     }
@@ -2830,7 +2786,6 @@ object Badges {
             if (fs.totalMin >= 6000) award(ctx, "focus_100h")
             if (Store.totalBlocks(ctx) >= 1000) award(ctx, "blocks_1000")
         } catch (e: Exception) {
-            Log.e(TAG, "badge check failed", e)
         }
     }
 

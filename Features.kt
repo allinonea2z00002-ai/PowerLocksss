@@ -27,19 +27,15 @@ import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
 import android.os.SystemClock
-import android.net.Uri
-import android.provider.Settings
 import android.text.Editable
 import android.text.InputFilter // build 216
 import android.text.InputType
 import android.text.TextWatcher
-import android.util.Log
 import android.view.Gravity
 import android.view.MotionEvent
 import android.view.View
 import android.view.animation.AccelerateDecelerateInterpolator
 import android.widget.FrameLayout
-import android.widget.HorizontalScrollView
 import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.ScrollView
@@ -100,7 +96,7 @@ object Extra {
 
     /** Build number, bumped on every push — shown in Settings so the user can
      * confirm which build is installed. A String because L.num takes a String. */
-    const val BUILD_ID = "248"
+    const val BUILD_ID = "249"
 
     // ---------- extend time (never reduce) ----------
 
@@ -261,12 +257,10 @@ object Extra {
                         .putLong("blocks_total", totalNow).commit()
                     synchronized(Extra) { attemptsCacheRaw = outRaw }
                 } catch (e: Exception) {
-                    Log.e(TAG, "logAttempt write failed", e)
                 }
             }
             if (totalNow == 1000L) Badges.award(ctx, "blocks_1000")
         } catch (e: Exception) {
-            Log.e(TAG, "logAttempt failed", e)
         }
     }
 
@@ -284,7 +278,6 @@ object Extra {
             }
         } catch (e: Exception) {
             backupCorruptJson(Store.lock(ctx), "attempts", raw)
-            Log.e(TAG, "attempts read failed", e)
         }
         return out
     }
@@ -304,7 +297,6 @@ object Extra {
             }
         } catch (e: Exception) {
             backupCorruptJson(Store.lock(ctx), "attempts", raw)
-            Log.e(TAG, "attemptsFull read failed", e)
         }
         return out
     }
@@ -323,11 +315,9 @@ object Extra {
                 try {
                     Store.lock(appCtx).edit().remove("attempts").commit()
                 } catch (e: Exception) {
-                    Log.e(TAG, "clearAttempts write failed", e)
                 }
             }
         } catch (e: Exception) {
-            Log.e(TAG, "clearAttempts failed", e)
         }
     }
 
@@ -448,7 +438,6 @@ object Extra {
             if (label.isBlank()) o.remove(pkg) else o.put(pkg, label)
             Store.settings(ctx).edit().putString("install_allow_labels", o.toString()).apply()
         } catch (e: Exception) {
-            Log.e(TAG, "install allow label save failed", e)
         }
     }
 
@@ -484,7 +473,6 @@ object Extra {
             }
         } catch (e: Exception) {
             backupCorruptJson(Store.settings(ctx), "dl_limits", raw)
-            Log.e(TAG, "daily limits read failed", e)
         }
         return out
     }
@@ -502,7 +490,6 @@ object Extra {
             if (min > 0) obj.put(pkg, min) else obj.remove(pkg)
             Store.settings(ctx).edit().putString("dl_limits", obj.toString()).apply()
         } catch (e: Exception) {
-            Log.e(TAG, "daily limit save failed", e)
         }
     }
 
@@ -532,7 +519,6 @@ object Extra {
             for (k in p.all.keys) if (k.startsWith("u_") && "_corrupt" !in k && k !in keep) e.remove(k)
             e.apply()
         } catch (e: Exception) {
-            Log.e(TAG, "usage save failed", e)
         }
     }
 
@@ -553,7 +539,6 @@ object Extra {
                     backupCorruptJson(p, k, rawPrefValue(p, k))
                 }
             }
-            Log.e(TAG, "usage read failed", e)
         }
         return out
     }
@@ -577,7 +562,6 @@ object Extra {
                     backupCorruptJson(p, k, rawPrefValue(p, k))
                 }
             }
-            Log.e(TAG, "usage read failed", e)
         }
         return out
     }
@@ -695,7 +679,6 @@ object Extra {
             out.sorted()
         } catch (e: Exception) {
             backupCorruptJson(Store.settings(ctx), "site_domains", raw)
-            Log.e(TAG, "site domains read failed", e)
             SITE_DEFAULT_DOMAINS.sorted()
         }
     }
@@ -824,7 +807,6 @@ object Extra {
             out.sorted()
         } catch (e: Exception) {
             backupCorruptJson(Store.settings(ctx), "site_keywords", raw)
-            Log.e(TAG, "site keywords read failed", e)
             SITE_DEFAULT_KEYWORDS.sorted()
         }
     }
@@ -922,7 +904,6 @@ object Extra {
             if (droppedEntry) backupCorruptJson(Store.settings(ctx), "app_groups", raw)
         } catch (e: Exception) {
             backupCorruptJson(Store.settings(ctx), "app_groups", raw)
-            Log.e(TAG, "app groups read failed", e)
         }
         return out
     }
@@ -941,7 +922,6 @@ object Extra {
             }
             Store.settings(ctx).edit().putString("app_groups", arr.toString()).apply()
         } catch (e: Exception) {
-            Log.e(TAG, "app groups save failed", e)
         }
     }
 
@@ -1000,7 +980,6 @@ object Extra {
             if (droppedEntry) backupCorruptJson(Store.settings(ctx), "lock_profiles", raw)
         } catch (e: Exception) {
             backupCorruptJson(Store.settings(ctx), "lock_profiles", raw ?: rawPrefValue(Store.settings(ctx), "lock_profiles"))
-            Log.e(TAG, "lock profiles read failed", e)
         }
         return out
     }
@@ -1191,7 +1170,6 @@ object Extra {
             if (droppedEntry) backupCorruptJson(Store.settings(ctx), "places", raw)
         } catch (e: Exception) {
             backupCorruptJson(Store.settings(ctx), "places", raw ?: rawPrefValue(Store.settings(ctx), "places"))
-            Log.e(TAG, "places read failed", e)
         }
         return out
     }
@@ -1267,7 +1245,6 @@ object Extra {
         } catch (e: Exception) {
             backupCorruptJson(Store.settings(ctx), "unlock_dest",
                 rawPrefValue(Store.settings(ctx), "unlock_dest"))
-            Log.e(TAG, "dest cleanup on place save failed", e)
         }
         val arr = JSONArray()
         for (x in list) {
@@ -1298,7 +1275,6 @@ object Extra {
 
     /** Log + throttled user warning when a mock fix is rejected. */
     fun noteMockRejected(ctx: Context) {
-        Log.w(TAG, "mock location fix rejected — lock held")
         val now = System.currentTimeMillis()
         if (now - lastMockWarn < 60_000L) return
         lastMockWarn = now
@@ -1311,11 +1287,9 @@ object Extra {
                         Toast.LENGTH_LONG
                     ).show()
                 } catch (e: Exception) {
-                    Log.e(TAG, "mock toast failed", e)
                 }
             }
         } catch (e: Exception) {
-            Log.e(TAG, "mock toast post failed", e)
         }
     }
 
@@ -1369,7 +1343,6 @@ object Extra {
             Location.distanceBetween(loc.latitude, loc.longitude, lat, lng, res)
             res[0]
         } catch (e: Exception) {
-            Log.e(TAG, "last known distance failed", e)
             null
         }
     }
@@ -1387,7 +1360,6 @@ object Extra {
                     (b == null || l.time > b.time)) best = l
             }
         } catch (e: Exception) {
-            Log.e(TAG, "last location failed", e)
         }
         val last: Location? = best
         // Build 178: a fresh-only request never short-circuits to the
@@ -1419,7 +1391,6 @@ object Extra {
                 try {
                     m.removeUpdates(this)
                 } catch (e: Exception) {
-                    Log.e(TAG, "remove updates failed", e)
                 }
                 cb(location)
             }
@@ -1440,7 +1411,6 @@ object Extra {
                 }
             }
         } catch (e: Exception) {
-            Log.e(TAG, "request location failed", e)
         }
         if (!asked) {
             // Build 147: no provider enabled — a stale last-known fix must
@@ -1454,7 +1424,6 @@ object Extra {
                 try {
                     m.removeUpdates(listener)
                 } catch (e: Exception) {
-                    Log.e(TAG, "remove updates failed", e)
                 }
                 // Build 147: the 20 s timeout falls back to the last-known
                 // fix only while it is still fresh (see freshLast).
@@ -1627,7 +1596,6 @@ object PlaceWatcher {
             if (loc.hasAccuracy() && loc.accuracy > 200f) return
             checkUnlockArrival(app, loc)
         } catch (e: Exception) {
-            Log.e(TAG, "unlock last-known check failed", e)
         }
     }
 
@@ -1658,7 +1626,6 @@ object PlaceWatcher {
                 lastDist[pl.id] = res[0]
             }
         } catch (e: Exception) {
-            Log.e(TAG, "place distance refresh failed", e)
         }
     }
 
@@ -1725,7 +1692,6 @@ object PlaceWatcher {
         if (wantLocked) {
             Store.setSessionLocked(ctx, true)
             Dnd.apply(ctx)
-            FocusSound.sync(ctx)
             SiteBlockService.sync(ctx)
             LockWidget.refresh(ctx)
             Store.kickService(ctx)
@@ -1777,7 +1743,6 @@ object PlaceWatcher {
         val m = try {
             app.getSystemService(Context.LOCATION_SERVICE) as LocationManager
         } catch (e: Exception) {
-            Log.e(TAG, "place watcher start failed", e)
             on = false
             return
         }
@@ -1794,7 +1759,6 @@ object PlaceWatcher {
                     registeredProviders.add(provider)
                 }
             } catch (e: Exception) {
-                Log.e(TAG, "place watcher provider failed: $provider", e)
             }
         }
         on = true
@@ -1807,7 +1771,6 @@ object PlaceWatcher {
         try {
             lm?.removeUpdates(listener)
         } catch (e: Exception) {
-            Log.e(TAG, "place watcher stop failed", e)
         }
         registeredProviders.clear()
         on = false
@@ -1903,7 +1866,6 @@ object PlaceWatcher {
             // must not record where the phone goes before it locks.
             if (Store.isSessionProtecting(ctx)) Store.addRoutePoint(ctx, loc.latitude, loc.longitude)
         } catch (e: Exception) {
-            Log.e(TAG, "place check failed", e)
         }
     }
 
@@ -1967,7 +1929,6 @@ object PlaceWatcher {
                 .setContentIntent(openApp)
             nm.notify(2101, nb.build())
         } catch (e: Exception) {
-            Log.e(TAG, "engage notify failed", e)
         }
     }
 
@@ -1991,7 +1952,6 @@ object PlaceWatcher {
                 .setContentIntent(openApp)
             nm.notify(2100, nb.build())
         } catch (e: Exception) {
-            Log.e(TAG, "unlock notify failed", e)
         }
     }
 
@@ -2020,7 +1980,6 @@ object PlaceWatcher {
                 .setContentIntent(openApp)
             nm.notify(2000 + (pl.id % 1000).toInt(), nb.build())
         } catch (e: Exception) {
-            Log.e(TAG, "boundary notify failed", e)
         }
     }
 }
@@ -2122,7 +2081,6 @@ fun MainActivity.siteBlockCard(): View {
     // lock to engage would leave the engaged lock weaker than given.
     // Build 173: rechecked at tap time, not captured when the card was
     // built - a lock starting while Settings sits open must freeze too
-    fun protectingNow() = Store.isActive(this) || Store.isLocProtecting(this)
     // Armed ratchet: while armed (active, not yet protecting) a toggle
     // strengthened after session start may be reverted to its snapshot
     // value, but never weakened below it. While protecting: no OFF.
@@ -2155,7 +2113,6 @@ fun MainActivity.siteBlockCard(): View {
                         Store.settings(this).edit().putBoolean("art_keep_once", true).apply()
                         startActivityForResult(pi, REQ_VPN_CONSENT)
                     } catch (e: Exception) {
-                        Log.e(TAG, "vpn consent launch failed", e)
                         // Build 221: clear the one-shot flag - left set,
                         // the next onPause would consume it and NOT
                         // re-hide the secret section.
@@ -2278,7 +2235,6 @@ fun MainActivity.siteBlockCard(): View {
             try {
                 startActivity(Intent(this, BlocklistActivity::class.java))
             } catch (e: Exception) {
-                Log.e(TAG, "blocklist viewer launch failed", e)
                 toast(L.t("Could not open the blocklist", "ব্লকলিস্ট খোলা যায়নি"))
             }
         }
@@ -2342,7 +2298,6 @@ fun MainActivity.siteBlockCard(): View {
             try {
                 startActivity(Intent(this, KeywordListActivity::class.java))
             } catch (e: Exception) {
-                Log.e(TAG, "keyword viewer launch failed", e)
                 toast(L.t("Could not open the keywords", "কিওয়ার্ড খোলা যায়নি"))
             }
         }
@@ -2690,7 +2645,6 @@ private fun MainActivity.addSiteDomainDialog() {
                 val inBlocklist = try {
                     SiteBlockService.isBlockedByBuiltInList(this, d)
                 } catch (e: Exception) {
-                    Log.e(TAG, "blocklist check failed", e)
                     false
                 }
                 runOnUiThread {
@@ -2807,7 +2761,6 @@ fun MainActivity.uninstallBlockCard(): View {
             try {
                 startActivity(UninstallBlock.enableIntent(this))
             } catch (e: Exception) {
-                Log.e(TAG, "device admin enable failed", e)
                 toast(L.t("Could not open the device admin screen", "ডিভাইস অ্যাডমিন স্ক্রিন খোলা যায়নি"))
             }
         }
@@ -3627,7 +3580,6 @@ private fun MainActivity.loadLaunchableApps(): List<Triple<String, String, Drawa
             apps.add(Triple(pkg, ri.loadLabel(pm).toString(), ri.loadIcon(pm)))
         }
     } catch (e: Exception) {
-        Log.e(TAG, "app list failed", e)
     }
     apps.sortBy { it.second.lowercase() }
     return apps
@@ -5007,40 +4959,6 @@ private fun MainActivity.diagRow(ev: Extra.DiagEvent): View {
     return row
 }
 
-/** Diagnostics log card (Statistics tab): the last 30 blocks, newest first. Tap it for the full log in a separate window. */
-fun MainActivity.diagCard(): View {
-    val c = card()
-    c.addView(section(L.t("Diagnostics", "ডায়াগনস্টিক")))
-    c.addView(
-        tv(L.t("Why each block fired — tap for the full log.", "প্রতিটি ব্লক কেন হলো — পুরো লগ দেখতে ট্যাপ করুন।"), 12f, C.muted),
-        lp(MATCH, WRAP, t = dp(4))
-    )
-    // Build 172: lifetime total (the log list itself keeps the last 1000)
-    c.addView(
-        row(
-            L.t("Total blocks so far", "এ পর্যন্ত মোট ব্লক"),
-            null,
-            tv(L.num(Store.totalBlocks(this).toString()), 18f, C.primary, 1)
-        ),
-        lp(MATCH, WRAP, t = dp(4))
-    )
-    val list = Extra.attemptsFull(this).takeLast(30).reversed()
-    if (list.isEmpty()) {
-        c.addView(tv(L.t("No blocks yet.", "এখনো কোনো ব্লক হয়নি।"), 14f, C.muted), lp(MATCH, WRAP, t = dp(8)))
-    } else {
-        for (ev in list) {
-            c.addView(diagRow(ev), lp(MATCH, WRAP, t = dp(10)))
-        }
-    }
-    val clear = outlineBtn(L.t("Clear log", "লগ মুছুন"), C.muted)
-    clear.setOnClickListener {
-        Extra.clearAttempts(this)
-        go(2)
-    }
-    c.addView(clear, lp(MATCH, WRAP, t = dp(12)))
-    c.setOnClickListener { showDiagDialog() }
-    return c
-}
 
 /** Full diagnostics log in a separate window (dialog): the last 100 blocks, newest first. */
 fun MainActivity.showDiagDialog() {
@@ -5407,7 +5325,7 @@ private fun MainActivity.newCapsuleDialog() {
 }
 
 // =====================================================================
-// COMPANIONS (build 56): focus tree + garden + animals, pet Mimi, story
+// COMPANIONS (build 56): focus tree + garden + animals
 // =====================================================================
 
 /** Focus tree (grows with total focus minutes) + garden + animals. */
@@ -5523,155 +5441,8 @@ fun MainActivity.treeGardenCard(): View {
     return c
 }
 
-/** Mimi the focus pet: level + mood from focus activity, feed/pet buttons. */
-fun MainActivity.petCard(): View {
-    val c = card()
-    c.addView(section(L.t("Mimi, your focus pet", "মিমি, তোমার ফোকাস পোষা প্রাণী")))
-    val fs = Store.focusStats(this)
-    val mood = Pet.mood(this)
-    val pet = PetView(this, mood)
-    c.addView(pet, lp(MATCH, dp(180), t = dp(8)))
-    val (moodEn, moodBn) = Pet.moodText(mood)
-    c.addView(
-        tv(
-            L.t("Level ", "লেভেল ") + L.num(Pet.level(fs.completed).toString()) +
-                " / " + L.num("20") +
-                " · " + L.t(moodEn, moodBn),
-            16f, C.text, 1
-        ),
-        lp(MATCH, WRAP, t = dp(4))
-    )
-    val st = Pet.state(this)
-    c.addView(
-        tv(
-            L.t("Fed ", "খাওয়ানো হয়েছে ") + L.num(st.fed.toString()) +
-                L.t(" times · petted ", " বার · আদর করা হয়েছে ") +
-                L.num(st.petted.toString()) + L.t(" times", " বার"),
-            13f, C.muted
-        ),
-        lp(MATCH, WRAP, t = dp(4))
-    )
-    if (st.lastFed > 0L) {
-        c.addView(
-            tv(L.t("Last fed: ", "শেষ খাওয়ানো: ") + fmtDate(st.lastFed) + " · " + fmtClock(st.lastFed), 12f, C.muted),
-            lp(MATCH, WRAP, t = dp(2))
-        )
-    }
-    c.addView(
-        tv(
-            L.t("Mimi grows with your focus — one level per 5 completed locks, up to level 20.", "মিমি তোমার ফোকাসের সাথে বড় হয় — প্রতি ৫টা লকে এক লেভেল, সর্বোচ্চ লেভেল ২০।"),
-            12f, C.muted
-        ),
-        lp(MATCH, WRAP, t = dp(6))
-    )
-    val btnRow = LinearLayout(this)
-    btnRow.orientation = LinearLayout.HORIZONTAL
-    val feedBtn = outlineBtn(L.t("Feed", "খাওয়ান"), C.primary)
-    feedBtn.setOnClickListener {
-        if (Pet.feed(this)) {
-            toast(L.t("Mimi enjoyed the meal!", "মিমি খেয়ে খুশি!"))
-            refreshTab()
-        } else {
-            toast(L.t("Mimi just ate — try again in a bit", "মিমি এইমাত্র খেয়েছে — একটু পরে আবার চেষ্টা করুন"))
-        }
-    }
-    val petBtn = outlineBtn(L.t("Pet", "আদর করুন"), C.primary)
-    petBtn.setOnClickListener {
-        Pet.pet(this)
-        toast(L.t("Mimi purrs happily", "মিমি খুশিতে গরগর করছে"))
-        refreshTab()
-    }
-    btnRow.addView(feedBtn, lp(0, dp(48), r = dp(10), weight = 1f))
-    btnRow.addView(petBtn, lp(0, dp(48), weight = 1f))
-    c.addView(btnRow, lp(MATCH, WRAP, t = dp(12)))
-    return c
-}
 
-/** Story: 10 chapters, one unlocked per completed lock. Tap to read. */
-fun MainActivity.storyCard(): View {
-    val c = card()
-    c.addView(section(L.t("Story — The Quiet Garden", "গল্প — শান্ত বাগান")))
-    val unlocked = Story.unlockedCount(this)
-    val read = Story.readIds(this)
-    c.addView(
-        tv(
-            L.num(unlocked.toString()) + " / " + L.num(Story.TOTAL.toString()) +
-                L.t(" chapters unlocked · ", " অধ্যায় খোলা · ") +
-                L.num(read.size.toString()) + L.t(" read", "টি পড়া"),
-            13f, C.muted
-        ),
-        lp(MATCH, WRAP, t = dp(4))
-    )
-    c.addView(
-        tv(
-            L.t("Complete a lock to unlock the next chapter.", "পরের অধ্যায় খুলতে একটা লক শেষ করুন।"),
-            12f, C.muted
-        ),
-        lp(MATCH, WRAP, t = dp(2))
-    )
-    for (ch in Story.ALL) {
-        val open = unlocked >= ch.id
-        val wasRead = read.contains(ch.id)
-        val r = LinearLayout(this)
-        r.gravity = Gravity.CENTER_VERTICAL
-        r.setPadding(0, dp(10), 0, dp(10))
-        r.alpha = if (open) 1f else 0.45f
-        val num = tv(L.num(ch.id.toString()), 15f, if (open) C.mint else C.muted, 1)
-        num.gravity = Gravity.CENTER
-        num.background = rounded(C.card2, dp(16).toFloat())
-        r.addView(num, lp(dp(32), dp(32), r = dp(12)))
-        val col = LinearLayout(this)
-        col.orientation = LinearLayout.VERTICAL
-        col.addView(tv(L.t(ch.titleEn, ch.titleBn), 14f, C.text, 1))
-        col.addView(
-            tv(
-                when {
-                    wasRead -> L.t("Read", "পড়া হয়েছে")
-                    open -> L.t("Tap to read", "পড়তে ট্যাপ করুন")
-                    else -> L.t("Unlocks after ", "খুলবে ") + L.num(ch.id.toString()) +
-                        L.t(" completed locks", "টি লক শেষ হলে")
-                },
-                12f, if (wasRead) C.primary else C.muted
-            )
-        )
-        r.addView(col, lp(0, WRAP, weight = 1f))
-        if (open) {
-            r.addView(tv(if (wasRead) "✓" else "›", 18f, C.mint, 1))
-            r.pressFeedback()
-            r.setOnClickListener { openChapterDialog(ch) }
-        } else {
-            r.addView(tv("🔒", 15f, C.muted))
-        }
-        c.addView(r)
-    }
-    return c
-}
 
-/** Chapter reader: scrollable dialog; marks the chapter read on close. */
-private fun MainActivity.openChapterDialog(ch: StoryChapter) {
-    val sv = ScrollView(this)
-    val body = LinearLayout(this)
-    body.orientation = LinearLayout.VERTICAL
-    body.setPadding(dp(20), dp(12), dp(20), dp(12))
-    body.addView(
-        tv(L.t("Chapter ", "অধ্যায় ") + L.num(ch.id.toString()), 13f, C.muted, 1),
-        lp(MATCH, WRAP)
-    )
-    body.addView(tv(L.t(ch.titleEn, ch.titleBn), 20f, C.text, 1), lp(MATCH, WRAP, t = dp(4)))
-    body.addView(
-        tv(L.t(ch.bodyEn, ch.bodyBn), 15f, C.textSoft),
-        lp(MATCH, WRAP, t = dp(12))
-    )
-    sv.addView(body)
-    dlg()
-        .setTitle(L.t("The Quiet Garden", "শান্ত বাগান"))
-        .setView(sv)
-        .setPositiveButton(L.t("Done", "ঠিক আছে")) { _, _ ->
-            Story.markRead(this, ch.id)
-            go(2)
-        }
-        .show()
-}
 
 // =====================================================================
 // GOALS & PLAY (build 57): daily routine, lucky wheel, focus journey,
@@ -5837,136 +5608,7 @@ private fun MainActivity.editTaskDialog(t: RoutineTask) {
     }
 }
 
-/**
- * Lucky wheel: 1 spin per completed lock (max 5 banked). The spin is spent
- * only when the wheel actually lands; rewards are cosmetic only — never
- * break minutes, never lock time.
- */
-fun MainActivity.wheelCard(): View {
-    val c = card()
-    c.addView(section(L.t("Lucky wheel", "ভাগ্যের চাকা")))
-    val spins = LuckyWheel.spinsAvailable(this)
-    c.addView(
-        tv(
-            L.t("Spins: ", "স্পিন: ") + L.num(spins.toString()) +
-                L.t("  ·  1 spin per completed lock (max 5)", "  ·  প্রতি লকে ১টি স্পিন (সর্বোচ্চ ৫টি)"),
-            13f, C.muted
-        ),
-        lp(MATCH, WRAP, t = dp(6))
-    )
-    val wheel = WheelView(this, LuckyWheel.REWARDS)
-    c.addView(wheel, lp(MATCH, dp(300), t = dp(10)))
-    val spinBtn = primaryBtn(L.t("Spin the wheel", "চাকা ঘুরান"))
-    spinBtn.alpha = if (spins > 0) 1f else 0.45f
-    spinBtn.setOnClickListener {
-        if (wheel.isSpinning) return@setOnClickListener
-        if (LuckyWheel.spinsAvailable(this) <= 0) {
-            toast(L.t("No spins left — complete a lock to earn one", "স্পিন নেই — স্পিন পেতে একটা লক শেষ করুন"))
-            return@setOnClickListener
-        }
-        if (!LuckyWheel.useSpin(this)) return@setOnClickListener
-        val target = (0 until LuckyWheel.REWARDS.size).random()
-        spinBtn.alpha = 0.45f
-        wheel.spinTo(target, onCancel = { LuckyWheel.refundSpin(this) }) {
-            val reward = LuckyWheel.REWARDS[target]
-            val line = LuckyWheel.applyReward(this, reward)
-            dlg()
-                .setTitle(L.t("You won: ", "আপনি জিতলেন: ") + L.t(reward.labelEn, reward.labelBn))
-                .setMessage(line)
-                .setPositiveButton(L.t("Nice!", "দারুণ!")) { _, _ -> refreshTab() }
-                .setOnCancelListener { refreshTab() }
-                .show()
-        }
-    }
-    c.addView(spinBtn, lp(MATCH, dp(52), t = dp(12)))
-    val stars = LuckyWheel.stars(this)
-    if (stars > 0) {
-        c.addView(
-            tv(L.t("Lucky stars: ", "ভাগ্যের তারা: ") + L.num(stars.toString()), 13f, C.muted),
-            lp(MATCH, WRAP, t = dp(8))
-        )
-    }
-    val last = LuckyWheel.lastReward(this)
-    if (last != null) {
-        val def = LuckyWheel.REWARDS.firstOrNull { it.id == last.first }
-        if (def != null) {
-            c.addView(
-                tv(
-                    L.t("Last win: ", "শেষ জয়: ") + L.t(def.labelEn, def.labelBn) +
-                        " · " + fmtDate(last.second),
-                    12f, C.muted
-                ),
-                lp(MATCH, WRAP, t = dp(4))
-            )
-        }
-    }
-    c.addView(
-        tv(
-            L.t("Rewards: garden plants, a pet treat, a lucky quote, a fun fact, or a lucky star. Never break minutes.", "পুরস্কার: বাগানের গাছ, পোষা প্রাণীর ট্রিট, ভাগ্যের উক্তি, মজার তথ্য বা ভাগ্যের তারা। কখনো বিরতির মিনিট নয়।"),
-            12f, C.muted
-        ),
-        lp(MATCH, WRAP, t = dp(8))
-    )
-    return c
-}
 
-/** Focus journey: Dhaka to Cox's Bazar, 400 km, driven by travelled distance. */
-fun MainActivity.journeyCard(): View {
-    val c = card()
-    c.addView(section(L.t("Focus journey — Dhaka to Cox's Bazar", "ফোকাস যাত্রা — ঢাকা থেকে কক্সবাজার")))
-    val km = Journey.totalKm(this)
-    val arrived = km >= Journey.TOTAL_KM
-    c.addView(JourneyTrackView(this, km), lp(MATCH, dp(56), t = dp(12)))
-    c.addView(
-        tv(
-            L.num(String.format(Locale.US, "%.1f", Journey.displayKm(km))) + " / " +
-                L.num(Journey.TOTAL_KM.toString()) + L.t(" km", " কিমি"),
-            20f, C.text, 1
-        ),
-        lp(MATCH, WRAP, t = dp(8))
-    )
-    val status = if (arrived) {
-        L.t("You arrived in Cox's Bazar! The sea is yours.", "তুমি কক্সবাজার পৌঁছে গেছ! সমুদ্র এখন তোমার।")
-    } else {
-        val next = Journey.nextStop(km)
-        val prev = Journey.reached(km).lastOrNull()
-        val prevName = if (prev != null) L.t(prev.nameEn, prev.nameBn) else L.t("Dhaka", "ঢাকা")
-        val nextName = if (next != null) L.t(next.nameEn, next.nameBn) else ""
-        val left = if (next != null) next.km - km else 0.0
-        L.t("Past ", "পার হয়েছ ") + prevName +
-            L.t(" · next: ", " · পরের গন্তব্য: ") + nextName +
-            " · " + L.num(String.format(Locale.US, "%.1f", left)) +
-            L.t(" km to go", " কিমি বাকি")
-    }
-    c.addView(tv(status, 13f, if (arrived) C.mint else C.muted), lp(MATCH, WRAP, t = dp(4)))
-    // progress bar toward the destination
-    val progRow = LinearLayout(this)
-    progRow.orientation = LinearLayout.HORIZONTAL
-    progRow.background = rounded(C.card2, dp(6).toFloat())
-    val fill = View(this)
-    fill.background = rounded(C.primary, dp(6).toFloat())
-    val frac = (km / Journey.TOTAL_KM).toFloat().coerceIn(0f, 1f)
-    progRow.addView(fill, lp(0, dp(10), weight = frac.coerceAtLeast(0.02f)))
-    progRow.addView(View(this), lp(0, dp(10), weight = 1f - frac.coerceAtLeast(0.02f)))
-    c.addView(progRow, lp(MATCH, WRAP, t = dp(10)))
-    // milestone stops
-    for (s in Journey.STOPS) {
-        val got = km >= s.km
-        val r = LinearLayout(this)
-        r.gravity = Gravity.CENTER_VERTICAL
-        r.setPadding(0, dp(6), 0, dp(6))
-        r.alpha = if (got) 1f else 0.5f
-        r.addView(tv(if (got) "●" else "○", 14f, if (got) C.mint else C.muted, 1), lp(dp(24), WRAP))
-        r.addView(tv(L.t(s.nameEn, s.nameBn), 14f, C.text, 1), lp(0, WRAP, weight = 1f))
-        r.addView(tv(L.num(s.km.toString()) + L.t(" km", " কিমি"), 13f, C.muted))
-        c.addView(r)
-    }
-    c.addView(
-        tv(L.t("Distance counts while the location lock records your route.", "লোকেশন লক তোমার রুট রেকর্ড করার সময় দূরত্ব গোনা হয়।"), 12f, C.muted),
-        lp(MATCH, WRAP, t = dp(8))
-    )
-    return c
-}
 
 /** Mini-games: tiny breathers. Best scores are kept per game. */
 fun MainActivity.gamesCard(): View {

@@ -9,7 +9,6 @@ import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
-import android.util.Log
 import android.view.Gravity
 import android.view.View
 import android.view.ViewGroup
@@ -62,7 +61,6 @@ class MainActivity : Activity() {
                     LockWidget.refresh(this@MainActivity)
                 }
             } catch (e: Exception) {
-                Log.e(TAG, "tick failed", e)
             }
             handler.postDelayed(this, 1000)
         }
@@ -131,7 +129,6 @@ class MainActivity : Activity() {
         go(tab, false)
         Store.kickService(this) // restart the foreground service if it was swiped away
         SiteBlockService.sync(this) // restart the site-block VPN if a lock is running
-        FocusSound.restoreMix(this) // mixer sounds left on before a restart
         Dnd.restoreIfPending(this) // DND access re-granted while no lock runs: unstick the stored mode
         Watchdog.enqueue(this) // safety net: restart the service every 15 min if it dies
         CapsuleAlarms.rescheduleAll(this) // re-arm time-capsule alarms (force-stop cancels them)
@@ -186,7 +183,6 @@ class MainActivity : Activity() {
                             uri, Intent.FLAG_GRANT_READ_URI_PERMISSION
                         )
                     } catch (e: Exception) {
-                        Log.e(TAG, "pdf persistable permission failed", e)
                     }
                     if (!PdfBooks.rememberPendingCopy(this, uri)) {
                         toast(
@@ -208,7 +204,6 @@ class MainActivity : Activity() {
                         Wallpaper.setUri(this, uri)
                         toast(L.t("Wallpaper set", "ওয়ালপেপার দেওয়া হয়েছে"))
                     } catch (e: Exception) {
-                        Log.e(TAG, "wallpaper permission failed", e)
                         toast(L.t("Could not use that photo", "এই ছবিটা ব্যবহার করা যায়নি"))
                     }
                 }
@@ -235,7 +230,6 @@ class MainActivity : Activity() {
             }
             startActivityForResult(intent, REQ_APK_ALLOW)
         } catch (e: Exception) {
-            Log.e(TAG, "apk picker failed", e)
             toast(L.t("Could not open the file picker", "ফাইল বাছাই খোলা যায়নি"))
         }
     }
@@ -274,7 +268,6 @@ class MainActivity : Activity() {
                     }
                 }
             } catch (e: Exception) {
-                Log.e(TAG, "apk allow read failed", e)
             } finally {
                 try { tmp?.delete() } catch (_: Exception) { }
             }
@@ -324,7 +317,6 @@ class MainActivity : Activity() {
             }
             startActivityForResult(intent, REQ_PDF_ADD)
         } catch (e: Exception) {
-            Log.e(TAG, "pdf picker failed", e)
             toast(L.t("Could not open the file picker", "ফাইল বাছাই খোলা যায়নি"))
         }
     }
@@ -339,7 +331,6 @@ class MainActivity : Activity() {
             }
             startActivityForResult(intent, REQ_WALLPAPER)
         } catch (e: Exception) {
-            Log.e(TAG, "wallpaper picker failed", e)
             toast(L.t("Could not open the gallery", "গ্যালারি খোলা যায়নি"))
         }
     }
@@ -383,7 +374,6 @@ class MainActivity : Activity() {
             PdfBooks.cleanupStaleParts(this)
             PdfBooks.takeCopyError(this)?.let { toast(it) }
         } catch (e: Exception) {
-            Log.e(TAG, "pdf resume failed", e)
             pdfCopyWatching = false
         }
     }
@@ -439,7 +429,6 @@ class MainActivity : Activity() {
             if (tab == 1 || tab == 3 || tab == 4) go(tab, false)
             home?.tick()
         } catch (e: Exception) {
-            Log.e(TAG, "permission result handling failed", e)
         }
     }
 
@@ -524,7 +513,6 @@ class MainActivity : Activity() {
                 overlay = iv
             }
         } catch (t: Throwable) {
-            Log.e(TAG, "snapshot failed", t)
         }
         change()
         rebuildAll()
