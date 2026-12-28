@@ -21,8 +21,6 @@ import java.net.InetAddress
 import java.util.Calendar
 import java.util.Locale
 
-const val APP_VERSION = "3.0"
-
 /** Longest allowed session: 15 days, in minutes. */
 const val MAX_MIN = 15 * 24 * 60
 

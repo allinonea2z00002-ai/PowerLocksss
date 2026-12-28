@@ -32,7 +32,7 @@ android {
         minSdk = 26
         targetSdk = 36
         versionCode = 159
-        versionName = "3.0"
+        versionName = "Build 250" // keep in sync with Extra.BUILD_ID
     }
 
     signingConfigs {

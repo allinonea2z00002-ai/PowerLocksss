@@ -3015,9 +3015,7 @@ class SettingsScreen(private val a: MainActivity) {
         val about = a.card()
         about.addView(a.section(L.t("About PowerLock 2", "PowerLock 2 সম্পর্কে")))
         about.addView(a.tv("PowerLock 2", 18f, C.text, 1), lp(MATCH, WRAP, t = a.dp(10)))
-        about.addView(a.tv(L.t("Version ", "সংস্করণ ") + L.num(APP_VERSION), 13f, C.muted))
         about.addView(a.tv(L.t("Build ", "বিল্ড ") + L.num(Extra.BUILD_ID), 13f, C.muted))
-        about.addView(a.tv(a.packageName, 12f, C.muted))
         about.addView(
             a.tv(
                 L.t(
