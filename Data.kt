@@ -1928,6 +1928,7 @@ object Store {
             .putBoolean("snap_site_url_on", safeBool(st, "site_url_on", false))
             .putBoolean("snap_site_kw_on", safeBool(st, "site_kw_on", true))
             .putString("snap_dl_limits", safeStringOr(st, "dl_limits", "{}"))
+            .putString("snap_uninstall", safeStringOr(st, "uninstall_protect_apps", ""))
         if (safeUnlock != null && mode != UNLOCK_TIME) {
             e.putString("u_mode", mode)
                 .putLong("u_lat", safeUnlock.lat.toRawBits())
@@ -2010,6 +2011,14 @@ object Store {
     fun armedSnapshotLimit(ctx: Context, pkg: String): Int? {
         val raw = safeString(lock(ctx), "snap_dl_limits", null) ?: return null
         return try { JSONObject(raw).optInt(pkg, 0) } catch (_: Exception) { null }
+    }
+
+    /** Session-start uninstall-protect set (empty for old sessions:
+     * removal then stays frozen by the protecting check; armed old
+     * sessions simply allow reverting additions). */
+    fun armedSnapshotUninstall(ctx: Context): Set<String> {
+        val s = safeStringOr(lock(ctx), "snap_uninstall", "") ?: ""
+        return s.split(",").filter { it.isNotEmpty() }.toSet()
     }
 
     /** True when the running session was started by the location lock (only those may be auto-stopped). */
