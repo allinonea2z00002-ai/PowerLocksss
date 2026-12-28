@@ -4,7 +4,6 @@
     <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_SPECIAL_USE" />
-    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_DATA_SYNC" />
     <uses-permission android:name="android.permission.SYSTEM_ALERT_WINDOW" />
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
     <uses-permission android:name="android.permission.SCHEDULE_EXACT_ALARM" />
@@ -91,21 +90,19 @@
                 android:resource="@xml/service_config" />
         </service>
 
-        <!-- Keep-alive: type dataSync (not location). Android 14+ throws a
-             SecurityException starting a location-type foreground service
-             when the location permission is not granted (or only granted
-             "while using the app"), so the service silently never went
-             foreground — then Vivo killed it on a Recents swipe and the
-             whole process (including the AccessibilityService) died, which
-             Android shows as "This service is malfunctioning". dataSync
-             needs no runtime permission, so startForeground can never fail
-             this way and the service reliably stays foreground. The location
-             checks (PlaceWatcher) still run — they use the location
-             permission, not the foreground-service type. -->
+        <!-- Keep-alive: type specialUse. It guards a lock the user
+             started themselves, for as long as that lock runs — it is
+             not a data sync. Android 15+ caps dataSync foreground
+             services at 6 hours per 24 hours and blocks starting them
+             from BOOT_COMPLETED; specialUse has neither limit and
+             needs no runtime permission. -->
         <service
             android:name=".KeepAliveService"
             android:exported="false"
-            android:foregroundServiceType="dataSync">
+            android:foregroundServiceType="specialUse">
+            <property
+                android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
+                android:value="Guards a lock the user started themselves: keeps the protection process alive and shows the lock countdown until the lock ends" />
         </service>
 
         <!-- Site block: DNS-only VPN (no default route — it only answers DNS queries). -->

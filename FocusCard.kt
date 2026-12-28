@@ -7,7 +7,6 @@ import android.graphics.Color
 import android.graphics.Paint
 import android.graphics.RectF
 import android.graphics.Typeface
-import android.util.Log
 import androidx.core.content.FileProvider
 import java.io.File
 import java.io.FileOutputStream
@@ -26,7 +25,8 @@ object FocusCardShare {
     fun share(activity: MainActivity) {
         try {
             val bmp = render(activity)
-            val file = File(activity.cacheDir, "focus_card.png")
+            val dir = File(activity.cacheDir, "shared").apply { mkdirs() }
+            val file = File(dir, "focus_card.png")
             FileOutputStream(file).use { out ->
                 bmp.compress(Bitmap.CompressFormat.PNG, 100, out)
             }
@@ -49,7 +49,6 @@ object FocusCardShare {
                 )
             )
         } catch (e: Exception) {
-            Log.e(TAG, "focus card share failed", e)
             activity.toast(L.t("Could not create the card", "কার্ড তৈরি করা যায়নি"))
         }
     }

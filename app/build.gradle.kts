@@ -25,14 +25,14 @@ run {
 
 android {
     namespace = "com.powerlock.app"
-    compileSdk = 34
+    compileSdk = 36
 
     defaultConfig {
         applicationId = "com.powerlock.app"
         minSdk = 26
-        targetSdk = 34
-        versionCode = 162
-        versionName = "Build 253"
+        targetSdk = 36
+        versionCode = 163
+        versionName = "Build 250" // keep in sync with Extra.BUILD_ID
     }
 
     signingConfigs {
@@ -57,9 +57,11 @@ android {
             isDebuggable = false
         }
         release {
-            // Build 253: workflow ships assembleRelease; sign with the
-            // SAME fixed key as Build 244's debug APK so it installs
-            // over Build 252 as an update, settings kept.
+            // Build 250: shipped APK is now the release build type, but
+            // signed with the SAME fixed key as every debug build before
+            // it (debug.keystore / androiddebugkey), so it installs over
+            // Build 249 as an update with all settings kept. Minify stays
+            // off (separate later step).
             isDebuggable = false
             isMinifyEnabled = false
             signingConfig = signingConfigs.getByName("debug")

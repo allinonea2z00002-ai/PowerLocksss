@@ -4,6 +4,6 @@
      the PDF books live in filesDir/books/ (shared with the phone's PDF
      viewer when a book is opened — build 133). -->
 <paths>
-    <cache-path name="shared" path="." />
+    <cache-path name="shared" path="shared/" />
     <files-path name="books" path="books/" />
 </paths>

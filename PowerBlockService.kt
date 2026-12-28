@@ -21,12 +21,9 @@ import android.os.Handler
 import android.os.Looper
 import android.os.SystemClock
 import android.provider.Settings
-import android.util.Log
 import android.view.Gravity
 import android.view.View
 import android.view.WindowManager
-import android.view.animation.AccelerateDecelerateInterpolator
-import android.view.animation.OvershootInterpolator
 import android.view.accessibility.AccessibilityEvent
 import android.view.accessibility.AccessibilityNodeInfo
 import android.widget.LinearLayout
@@ -229,27 +226,20 @@ class PowerBlockService : AccessibilityService() {
     private val overlayStack = ArrayList<OverlayEntry>()
     // Batch 2 (item 8): Play Store session the top guard overlay is
     // holding for, and abandon throttling for that session.
-    private var installSessionOverlayId = -1
     // Verification edges (item 8): abandon throttling is PER
     // session - one shared last-id let alternating sessions
     // defeat the 3 s spacing, and only the first of several
     // staged sessions was ever abandoned.
-    private val sessionAbandonAt = HashMap<Int, Long>()
     // Batch 2 re-verify (item 8): Play sessions whose overlay
     // was popped as stale/unchanged, by session id -> updated
     // stamp at pop time. The same unchanged session must not
     // re-block in a 30 s pop/re-block cycle forever; if its
     // stamp advances (download resumed) it blocks again.
-    private val sessionStaleSuppressed = HashMap<Int, Long>()
     // Final batch-2 edges: API 26-28 SessionInfo has no timestamp.
     // First-seen wall time per session id stands in for it (bounded,
     // in-memory only), and stale suppression expires so an unchanged
     // old-API session is re-checked instead of suppressed forever.
     private val sessionFirstSeenAt = HashMap<Int, Long>()
-    private val sessionStaleSuppressedAt = HashMap<Int, Long>()
-    private var installSessionOverlaySince = 0L
-    private var installSessionSeenUpdated = -1L
-    private var installSessionStaleChecks = 0
     // Verification edges (item 2): bounded re-attach retries when
     // the system detaches the block view or an attach fails on a
     // static screen (no event would ever re-show it).
@@ -289,6 +279,20 @@ class PowerBlockService : AccessibilityService() {
     // forever — the set never changed, so the cache never rebuilt.
     private var uninstallProtectLabelsBuiltAt = 0L
     private var lastUninstallBlock = 0L
+    // Build 245 (phone report): launcher long-press on the PowerLock
+    // icon -> Uninstall, fast, during a lock, succeeded. The menu
+    // sheet names no app (icon + items only) and the confirm dialog
+    // is generic, so neither old gate could name the target. Stamp
+    // the long-press on our own icon; a launcher Uninstall item /
+    // drag zone / generic confirm shortly after is ours.
+    private var lastOwnIconLongPressAt = 0L
+    // Build 246 (user: add the early block to the App info route
+    // too): stamp a long-press on ANY protected icon, not only
+    // our own, so an "App info" tap in that menu (Settings page
+    // with Uninstall / Force stop / Clear storage) fast-blocks
+    // exactly like the Uninstall item does.
+    private var lastProtectedIconLongPressAt = 0L
+    private var lastProtectedIconLongPressPkg: String? = null
     // Play Store uninstall (build 92, the user's text trick): remember which
     // protected app's Store page was open, so the generic "Uninstall this
     // app?" dialog — which names no app — can still be blocked.
@@ -322,7 +326,6 @@ class PowerBlockService : AccessibilityService() {
     private var installedLabelPkgsBuiltAt = 0L
     // Build 222 (A1): background Play Store session check throttle +
     // per-session re-block spacing (abandon may be refused).
-    private var lastBgInstallCheck = 0L
     // App-info guard (build 141): during a lock, the Settings App info
     // page for PowerLock itself must not be reachable — its Clear storage /
     // Clear cache / Force stop buttons would wipe the session or kill the
@@ -452,12 +455,10 @@ class PowerBlockService : AccessibilityService() {
                         if (p != packageName) found.add(p)
                     }
                 } catch (ex: Exception) {
-                    Log.e(TAG, "browser query ($scheme) failed", ex)
                 }
             }
             if (found.isNotEmpty()) discoveredBrowsers = found
         } catch (ex: Exception) {
-            Log.e(TAG, "browser discovery failed", ex)
         }
     }
 
@@ -489,7 +490,6 @@ class PowerBlockService : AccessibilityService() {
                 val domain = i?.getStringExtra(SiteBlockService.EXTRA_BLOCKED_DOMAIN) ?: return
                 onSiteBlocked(domain, lastForegroundPkg)
             } catch (ex: Exception) {
-                Log.e(TAG, "site-blocked receiver failed", ex)
             }
         }
     }
@@ -665,92 +665,6 @@ class PowerBlockService : AccessibilityService() {
         }
     }
 
-    /** Batch 2 (item 8): checked hide for a Play Store install
-     *  session block. The overlay stays while the blocked session
-     *  still exists (abandon may be refused and the download may
-     *  still be running): every 3 s the session list is re-read,
-     *  abandon is retried (throttled inside), and only when the
-     *  session is gone - or the lock/guard ended, or the target
-     *  became an allowed update/allowlisted - does the guard pop,
-     *  followed by a rescan so a static Store/installer page or a
-     *  newly staged session is re-checked at once. Generation-
-     *  guarded like the other hide timers. */
-    private val installSessionHideChecked = object : Runnable {
-        override fun run() {
-            if (blockHideScheduledGen != blockOverlayGen) return
-            try {
-                val sessionId = installSessionOverlayId
-                if (sessionId < 0 || !installGuardOn || !protectingOrArmed()) {
-                    installSessionOverlayId = -1
-                    popGuardOverlay()
-                    return
-                }
-                // Abandon EVERY abandonable session, not only
-                // the one this overlay is holding for (item 8).
-                val allSessions = installSessions()
-                    .filter { playSessionAbandonable(it) }
-                for (other in allSessions) abandonPlaySession(other)
-                val sessions = allSessions
-                    .filter { playSessionBlockable(it) }
-                val session = sessions.firstOrNull {
-                    it.sessionId == sessionId
-                }
-                if (session == null) {
-                    installSessionOverlayId = -1
-                    popGuardOverlay()
-                    scheduleRescanForeground()
-                    return
-                }
-                // Verification edges (item 8): freshness/trap. A
-                // session that is no longer fresh AND whose
-                // updated stamp has stopped advancing (paused /
-                // abandoned download, abandon refused) must not
-                // hold the block screen forever. After ~30 s up
-                // with 3 unchanged stale checks, pop and re-check
-                // in 30 s instead - abandon keeps being retried
-                // on every session check, and a session that
-                // starts moving again re-blocks at once. A fresh
-                // or advancing session keeps the screen, however
-                // long the download takes.
-                val updated = sessionUpdatedMillis(session)
-                if (updated != installSessionSeenUpdated) {
-                    installSessionSeenUpdated = updated
-                    installSessionStaleChecks = 0
-                } else if (!installSessionFresh(session)) {
-                    installSessionStaleChecks++
-                } else {
-                    installSessionStaleChecks = 0
-                }
-                if (installSessionStaleChecks >= 3 &&
-                    SystemClock.uptimeMillis() -
-                        installSessionOverlaySince >= 30_000
-                ) {
-                    // Suppress THIS unchanged session: the old
-                    // 30 s recheck re-blocked it, popped again,
-                    // and cycled the overlay forever (item 8).
-                    // Abandon keeps being retried by every
-                    // session check; a stamp advance un-suppresses.
-                    sessionStaleSuppressed[sessionId] = updated
-                    sessionStaleSuppressedAt[sessionId] =
-                        SystemClock.uptimeMillis()
-                    if (sessionStaleSuppressed.size > 64) {
-                        sessionStaleSuppressed.clear()
-                        sessionStaleSuppressed[sessionId] = updated
-                        sessionStaleSuppressedAt[sessionId] =
-                            SystemClock.uptimeMillis()
-                    }
-                    installSessionOverlayId = -1
-                    installSessionStaleChecks = 0
-                    popGuardOverlay()
-                    return
-                }
-                // still staged: keep the screen, check again in 3 s
-                handler.postDelayed(this, 3000)
-            } catch (_: Exception) {
-                try { popGuardOverlay() } catch (_: Exception) { }
-            }
-        }
-    }
 
     private fun sessionUpdatedMillis(
         s: PackageInstaller.SessionInfo
@@ -777,24 +691,6 @@ class PowerBlockService : AccessibilityService() {
         }
     }
 
-    /** Batch 2 (item 8): arm the session-checked hide (call AFTER
-     *  showBlockOverlay for a Play Store session block). */
-    private fun scheduleInstallSessionHideChecked(sessionId: Int) {
-        overlayStack.lastOrNull()?.let {
-            if (it.guard) it.hideKind = "session"
-        }
-        if (installSessionOverlayId != sessionId) {
-            installSessionOverlaySince = SystemClock.uptimeMillis()
-            installSessionSeenUpdated = -1L
-            installSessionStaleChecks = 0
-        }
-        installSessionOverlayId = sessionId
-        blockHideScheduledGen = blockOverlayGen
-        handler.removeCallbacks(uninstallOverlayHide)
-        handler.removeCallbacks(uninstallOverlayHideChecked)
-        handler.removeCallbacks(installSessionHideChecked)
-        handler.postDelayed(installSessionHideChecked, 3000)
-    }
 
     /** Build 226: arm the plain 3 s guard-overlay auto-hide for the
      * overlay generation currently up (call AFTER showBlockOverlay). */
@@ -802,11 +698,9 @@ class PowerBlockService : AccessibilityService() {
         overlayStack.lastOrNull()?.let {
             if (it.guard) it.hideKind = "plain"
         }
-        installSessionOverlayId = -1
         blockHideScheduledGen = blockOverlayGen
         handler.removeCallbacks(uninstallOverlayHide)
         handler.removeCallbacks(uninstallOverlayHideChecked)
-        handler.removeCallbacks(installSessionHideChecked)
         handler.postDelayed(uninstallOverlayHide, 3000)
     }
 
@@ -815,11 +709,9 @@ class PowerBlockService : AccessibilityService() {
         overlayStack.lastOrNull()?.let {
             if (it.guard) it.hideKind = "checked"
         }
-        installSessionOverlayId = -1
         blockHideScheduledGen = blockOverlayGen
         handler.removeCallbacks(uninstallOverlayHide)
         handler.removeCallbacks(uninstallOverlayHideChecked)
-        handler.removeCallbacks(installSessionHideChecked)
         handler.postDelayed(uninstallOverlayHideChecked, 3000)
     }
 
@@ -912,9 +804,9 @@ class PowerBlockService : AccessibilityService() {
     ) {
         val key = "$guard|$pkg|$windowId"
         val now = SystemClock.uptimeMillis()
-        // Cap must cover the 5 s background-session throttle
-        // (+50 ms) and the 3.2 s visible-under-guard recheck;
-        // a 3 s cap fired both early and lost their spacing.
+        // Cap must include the 3.2 s visible-under-guard recheck
+        // with headroom; a smaller cap would fire it early and
+        // break its spacing.
         val delay = delayMs.coerceIn(20, 6000)
         val existing = guardRecheckPending[key]
         if (existing != null) {
@@ -961,7 +853,6 @@ class PowerBlockService : AccessibilityService() {
             try {
                 runGuardRecheck(guard, pkg, windowId, cls)
             } catch (ex: Exception) {
-                Log.e(TAG, "guard recheck failed", ex)
             }
         }
         guardRecheckPending[key] = runnable
@@ -1002,13 +893,6 @@ class PowerBlockService : AccessibilityService() {
      *  known, so a search activity stays a search activity. */
     private fun runGuardRecheck(guard: String, pkg: String, windowId: Int, cls: String) {
         when (guard) {
-            "bgsession" -> {
-                if (installGuardOn && protectingOrArmed()) {
-                    lastBgInstallCheck = SystemClock.uptimeMillis()
-                    checkPlayStoreSessions(background = true)
-                }
-                return
-            }
             "rescan" -> {
                 // Verification edges (item 3): no protecting gate -
                 // the always-on guards (uninstall/DNS/user) and
@@ -1103,7 +987,7 @@ class PowerBlockService : AccessibilityService() {
                     e.className = if (dialogCls != null) "$rootCls $dialogCls" else rootCls
                 }
                 when (guard) {
-                    "guarded" -> if (protectingOrArmed() && guardOn) onGuarded(e, root, force = true)
+                    "guarded" -> if (protectingOrArmed()) onGuarded(e, root, force = true)
                     "a11y" -> if (protectingOrArmed()) onAccessibilityGuard(e, root, force = true)
                     "uninstall" -> onUninstallAttempt(e, root, force = true)
                     "dns" -> onDnsGuard(e, root, force = true)
@@ -1150,7 +1034,6 @@ class PowerBlockService : AccessibilityService() {
             try {
                 if (i?.getStringExtra("reason") == "globalactions" && protecting()) block()
             } catch (ex: Exception) {
-                Log.e(TAG, "close-dialogs receiver failed", ex)
             }
         }
     }
@@ -1184,7 +1067,6 @@ class PowerBlockService : AccessibilityService() {
             handler.removeCallbacks(limitTicker)
             handler.postDelayed(limitTicker, 30_000)
         } catch (e: Exception) {
-            Log.e(TAG, "onServiceConnected failed", e)
         }
     }
 
@@ -1200,7 +1082,6 @@ class PowerBlockService : AccessibilityService() {
             }
             receiverOn = true
         } catch (ex: Exception) {
-            Log.e(TAG, "register close-dialogs failed", ex)
         }
     }
 
@@ -1215,7 +1096,6 @@ class PowerBlockService : AccessibilityService() {
             }
             siteReceiverOn = true
         } catch (ex: Exception) {
-            Log.e(TAG, "register site-blocked failed", ex)
         }
     }
 
@@ -1587,7 +1467,6 @@ class PowerBlockService : AccessibilityService() {
             Store.kickService(this)
             KeepAliveService.restartSoon(this, 1000)
         } catch (e: Exception) {
-            Log.e(TAG, "revive keep-alive failed", e)
         }
     }
 
@@ -1639,15 +1518,9 @@ class PowerBlockService : AccessibilityService() {
             onUserGuard(e)
             // New-app install block (build 120): lock-gated — during a lock
             // a new app cannot be installed and PowerLock itself cannot be
-            // updated (updating it mid-lock would remove the lock). Build
-            // 195: Play Store new installs are blocked too; updates to
-            // other apps are allowed.
+            // updated (updating it mid-lock would remove the lock).
+            // Play Store is fully free (Build 241).
             onInstallGuard(e)
-            // Build 222 (A1): a new Play Store install can be staged in
-            // the background (web install, another device, auto-install)
-            // while the user is in another app - no Store event fires.
-            // Throttled session check on any event during a lock.
-            maybeCheckBackgroundInstallSessions()
             // App-info guard (build 141): lock-gated — during a lock the
             // Settings App info page for PowerLock itself is blocked, so
             // Clear storage / Clear cache / Force stop cannot end the lock.
@@ -1775,7 +1648,7 @@ class PowerBlockService : AccessibilityService() {
                 // Batch 1: armed blocks the guarded pages naming
                 // PowerLock too (App info, device-admin list) - the
                 // same guardOn snapshot as while protecting.
-                if (guardOn) onGuarded(e)
+                onGuarded(e)
             }
             if (pkg.contains("systemui")) {
                 // the power menu: even when the flag has not caught up yet, the location lock may apply
@@ -1800,7 +1673,6 @@ class PowerBlockService : AccessibilityService() {
             // isGuarded branch removed: the guard now runs before this
             // routing (see above) so no list membership can bypass it.
         } catch (ex: Exception) {
-            Log.e(TAG, "onAccessibilityEvent failed", ex)
         }
     }
 
@@ -2256,6 +2128,23 @@ class PowerBlockService : AccessibilityService() {
             val plFound = plNodes.isNotEmpty()
             for (n in plNodes) { try { n.recycle() } catch (_: Exception) { } } // build 205: recycle
             if (!plFound) return
+            // Build 247 (user correction): with the app-settings
+            // toggle OFF, own App info opens normally during a
+            // lock so permissions can be given - Uninstall /
+            // Force stop / Clear storage words no longer kick
+            // Home (the uninstall confirm dialog still blocks).
+            // Only the device-admin deactivation page still
+            // kicks: removing the admin mid-lock is not a
+            // permission grant, it removes the uninstall wall.
+            if (!guardOn) {
+                val gsb = StringBuilder()
+                collectVisibleText(root, gsb)
+                val gt = normaliseName(gsb.toString())
+                val danger = gt.contains("deviceadmin") ||
+                    gt.contains("deviceadministrator") ||
+                    gt.contains(normaliseName("ডিভাইস অ্যাডমিন"))
+                if (!danger) return
+            }
             // Batch 2 (item 4): an editable field alone no longer
             // exempts the whole guard. Only a search shape (search
             // box over a list / focused) exempts, and never when
@@ -2807,6 +2696,19 @@ class PowerBlockService : AccessibilityService() {
             t == "إلغاء التثبيت" || t == "إلغاء تثبيت" || t == "حذف"
     }
 
+    /** Build 246: exact launcher-menu "App info" item texts.
+     *  Exact only, like the Uninstall gate - a page merely
+     *  mentioning app info never matches. */
+    private fun isAppInfoExactText(text: String): Boolean {
+        val t = text.trim()
+        return t.equals("App info", ignoreCase = true) ||
+            t.equals("Application info", ignoreCase = true) ||
+            t == "অ্যাপের তথ্য" || t == "অ্যাপ তথ্য" ||
+            t == "ऐप जानकारी" || t == "ऐप की जानकारी" ||
+            t == "एप्लिकेशन जानकारी" ||
+            t == "معلومات التطبيق" || t == "معلومات حول التطبيق"
+    }
+
     private fun isCancelExactText(text: String): Boolean {
         val t = text.trim()
         return t.equals("Cancel", ignoreCase = true) || t == "বাতিল" ||
@@ -3012,6 +2914,54 @@ class PowerBlockService : AccessibilityService() {
      *  a full question), plus a real exact Uninstall/OK/Yes button.
      *  The title node is length-capped so a long article/chat text
      *  naming both cannot count. */
+    /** Build 245: an exact clickable Uninstall item/button in
+     *  [root], targeted search only (fast path). */
+    private fun hasExactUninstallButton(root: AccessibilityNodeInfo): Boolean {
+        for (word in listOf("Uninstall", "আনইনস্টল", "अनइंस्टॉल", "إلغاء", "حذف")) {
+            val nodes = try {
+                root.findAccessibilityNodeInfosByText(word)
+            } catch (_: Exception) { continue }
+            for (n in nodes) {
+                try {
+                    val texts = ArrayList<String>()
+                    n.text?.toString()?.trim()?.let { texts.add(it) }
+                    n.contentDescription?.toString()?.trim()?.let { texts.add(it) }
+                    if (texts.any { isUninstallExactText(it) } &&
+                        nodeClickableLike(n)) return true
+                } catch (_: Exception) {
+                } finally {
+                    try { n.recycle() } catch (_: Exception) { }
+                }
+            }
+        }
+        return false
+    }
+
+    /** Build 246: an exact clickable "App info" menu item in
+     *  [root], targeted search only (fast path, same shape as
+     *  hasExactUninstallButton). */
+    private fun hasExactAppInfoItem(root: AccessibilityNodeInfo): Boolean {
+        for (word in listOf("App info", "অ্যাপের তথ্য", "ऐप जानकारी",
+            "معلومات التطبيق")) {
+            val nodes = try {
+                root.findAccessibilityNodeInfosByText(word)
+            } catch (_: Exception) { continue }
+            for (n in nodes) {
+                try {
+                    val texts = ArrayList<String>()
+                    n.text?.toString()?.trim()?.let { texts.add(it) }
+                    n.contentDescription?.toString()?.trim()?.let { texts.add(it) }
+                    if (texts.any { isAppInfoExactText(it) } &&
+                        nodeClickableLike(n)) return true
+                } catch (_: Exception) {
+                } finally {
+                    try { n.recycle() } catch (_: Exception) { }
+                }
+            }
+        }
+        return false
+    }
+
     private fun findUninstallTarget(root: AccessibilityNodeInfo, labels: Map<String, String>): String? {
         var buttonFound = false
         var hitPkg: String? = null
@@ -3124,6 +3074,128 @@ class PowerBlockService : AccessibilityService() {
         force: Boolean = false
     ): Boolean {
         val type = e.eventType
+        // Build 245: long-press on our own launcher icon. The event
+        // text/description carries the icon label ("PowerLock 2").
+        // service_config now requests typeViewLongClicked - before,
+        // this event never reached the service at all.
+        if (type == AccessibilityEvent.TYPE_VIEW_LONG_CLICKED) {
+            val lpPkg = e.packageName?.toString() ?: return false
+            if (lpPkg == packageName) return false
+            val lpText = StringBuilder()
+            for (t in e.text) lpText.append(t).append(' ')
+            e.contentDescription?.let { lpText.append(it) }
+            try {
+                e.source?.let { src ->
+                    src.text?.let { lpText.append(' ').append(it) }
+                    src.contentDescription?.let {
+                        lpText.append(' ').append(it)
+                    }
+                    src.recycle()
+                }
+            } catch (_: Exception) { }
+            val lpNorm = normaliseName(lpText.toString())
+            // Own icon first, no label-cache rebuild on the race path.
+            val lpLabels = if (lpNorm.contains("powerlock")) {
+                mapOf(packageName to "PowerLock 2")
+            } else {
+                uninstallProtectLabels()
+            }
+            val lpTarget = if (lpNorm.contains("powerlock")) {
+                packageName
+            } else {
+                lpLabels.entries.firstOrNull { (pkg2, label) ->
+                    pkg2 != packageName &&
+                        normaliseName(label).length >= 3 &&
+                        lpNorm.contains(normaliseName(label))
+                }?.key
+            }
+            if (lpTarget == packageName) {
+                lastOwnIconLongPressAt = SystemClock.uptimeMillis()
+            }
+            if (lpTarget != null) {
+                lastProtectedIconLongPressAt =
+                    SystemClock.uptimeMillis()
+                lastProtectedIconLongPressPkg = lpTarget
+            } else if (resolveHomePkgs().contains(lpPkg)) {
+                // A named non-protected icon long-pressed: its
+                // menu must not inherit the protected stamp.
+                lastProtectedIconLongPressAt = 0L
+                lastProtectedIconLongPressPkg = null
+            }
+            // Build 245 race fix: the block used to land at the
+            // confirm dialog, and a fast long-press -> Uninstall
+            // -> OK sequence beat it. During a lock the long-press
+            // on a protected icon itself is the trigger: overlay +
+            // Back before the menu can even be tapped.
+            // Build 247 (user correction): this early block only
+            // runs while the "Protect app settings" toggle
+            // (অ্যাপ সেটিংস সুরক্ষা) is ON. Toggle OFF: the menu
+            // opens normally so App info / permissions stay
+            // reachable during a lock; the uninstall confirm
+            // dialog below still blocks.
+            if (guardOn && lpTarget != null && protectingOrArmed() &&
+                resolveHomePkgs().contains(lpPkg)
+            ) {
+                return showUninstallBlock(
+                    lpTarget, lpPkg, guardWindowId(e, null), -1,
+                    lpLabels)
+            }
+            return false
+        }
+        // Build 245: tap on an exact Uninstall item in the launcher /
+        // installer / Settings shortly after long-pressing our icon:
+        // cover + Home at once, before the confirm dialog can be
+        // tapped. Build 246: the same for an exact "App info" item
+        // in the launcher menu after long-pressing our own OR any
+        // protected icon - that page holds Uninstall / Force stop /
+        // Clear storage, so it is the same bypass one step later.
+        // Lock/armed only - with no lock the menu works normally
+        // (the confirm-dialog guard below still applies as before),
+        // and another app's App info is never touched: no recent
+        // protected long-press, no block.
+        if (type == AccessibilityEvent.TYPE_VIEW_CLICKED) {
+            val cPkg = e.packageName?.toString() ?: return false
+            // Build 247: early menu-item block follows the
+            // app-settings toggle; OFF = menu taps work, only
+            // the confirm dialog blocks (below).
+            if (!guardOn) return false
+            if (cPkg == packageName || !protectingOrArmed()) return false
+            val clickNow = SystemClock.uptimeMillis()
+            val recentOwn = clickNow - lastOwnIconLongPressAt < 30000
+            val recentProtectedPkg =
+                if (clickNow - lastProtectedIconLongPressAt < 30000)
+                    lastProtectedIconLongPressPkg else null
+            if (!recentOwn && recentProtectedPkg == null) return false
+            val parts = ArrayList<String>()
+            for (t in e.text) parts.add(t.toString().trim())
+            e.contentDescription?.let { parts.add(it.toString().trim()) }
+            try {
+                e.source?.let { src ->
+                    src.text?.toString()?.trim()?.let { parts.add(it) }
+                    src.contentDescription?.toString()?.trim()
+                        ?.let { parts.add(it) }
+                    src.recycle()
+                }
+            } catch (_: Exception) { }
+            val uninstallTap = parts.any { isUninstallExactText(it) }
+            val appInfoTap = parts.any { isAppInfoExactText(it) }
+            if (!uninstallTap && !appInfoTap) return false
+            val fromLauncher = resolveHomePkgs().contains(cPkg)
+            // App info fast-block only from the launcher menu;
+            // Settings pages keep their existing guards/toggle.
+            if (appInfoTap && !uninstallTap && !fromLauncher)
+                return false
+            if (!fromLauncher &&
+                !cPkg.contains("packageinstaller") &&
+                !cPkg.contains("installer") &&
+                !cPkg.contains("settings")) return false
+            val clickTarget = recentProtectedPkg ?: packageName
+            try { performGlobalAction(GLOBAL_ACTION_HOME) }
+            catch (_: Exception) { }
+            return showUninstallBlock(
+                clickTarget, cPkg, guardWindowId(e, null), -1,
+                uninstallProtectLabels())
+        }
         if (type != AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED &&
             type != AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED
         ) return false
@@ -3140,10 +3212,19 @@ class PowerBlockService : AccessibilityService() {
             // Build 237: dialog-class events scan after 10 ms,
             // not 50 - the confirm dialog is the block trigger
             // and every ms is tap time for the user.
+            // Build 245 race fix: no throttle at all for launcher /
+            // installer / Settings windows during a lock - the
+            // menu/dialog scan must run on the first event.
+            val zeroThrottle = protectingOrArmed() &&
+                (resolveHomePkgs().contains(pkg) ||
+                    pkg.contains("packageinstaller") ||
+                    pkg.contains("installer") ||
+                    pkg.contains("settings"))
             val uninstallInterval =
                 if ((e.className?.toString() ?: "")
                         .contains("dialog", ignoreCase = true)) 10L else 50L
-            if (guardThrottled("uninstall", pkg, wid, uninstallInterval, force,
+            if (!zeroThrottle &&
+                guardThrottled("uninstall", pkg, wid, uninstallInterval, force,
                     e.className?.toString() ?: "")) return false
         } else {
             stampGuardScan("uninstall", pkg, wid)
@@ -3164,7 +3245,81 @@ class PowerBlockService : AccessibilityService() {
             lastPlayStoreProtectedPkg = null
         }
         var hitPkg: String? = null
-        if (pkg == "com.android.vending") {
+        // Build 245 fast path (launcher long-press menu / drag-to-
+        // uninstall zone / generic confirm after our icon long-
+        // press): targeted exact-Uninstall search only, no full
+        // text collect, so the overlay lands before a fast tap.
+        // Lock/armed only for the menu itself; the generic confirm
+        // naming no app also counts right after our long-press.
+        val recentOwnLongPress =
+            SystemClock.uptimeMillis() - lastOwnIconLongPressAt < 30000
+        // Build 246: recent protected-icon long-press target, for
+        // the App info menu item (own icon stamps this too).
+        val recentProtectedTarget =
+            if (SystemClock.uptimeMillis() -
+                    lastProtectedIconLongPressAt < 30000)
+                lastProtectedIconLongPressPkg else null
+        // Build 247: menu/drag/App-info-item early paths follow
+        // the app-settings toggle. OFF: they stay open for
+        // permissions; the confirm-dialog paths further down
+        // (generic phrase / findUninstallTarget) still block.
+        if (guardOn && protectingOrArmed() &&
+            (resolveHomePkgs().contains(pkg) ||
+                pkg.contains("packageinstaller") ||
+                pkg.contains("installer") ||
+                pkg.contains("settings"))
+        ) {
+            if (hasExactUninstallButton(root) &&
+                (recentOwnLongPress || run {
+                    val nameSb = StringBuilder()
+                    collectVisibleText(root, nameSb)
+                    normaliseName(nameSb.toString())
+                        .contains("powerlock")
+                })
+            ) {
+                hitPkg = packageName
+            } else if (resolveHomePkgs().contains(pkg) &&
+                hasExactAppInfoItem(root)
+            ) {
+                // Build 246: launcher menu showing an exact
+                // "App info" item for our own / a protected app:
+                // block at menu-open, before the tap can reach
+                // the Settings page. Identified by the recent
+                // protected long-press, or by the protected
+                // name in the menu window itself. A menu for
+                // any other app matches neither and stays free.
+                if (recentProtectedTarget != null) {
+                    hitPkg = recentProtectedTarget
+                } else {
+                    val menuSb = StringBuilder()
+                    collectVisibleText(root, menuSb)
+                    val menuText = normaliseName(menuSb.toString())
+                    // Name-only path only for a menu-sized window:
+                    // a whole home screen (icons behind the menu)
+                    // would name protected apps that are not the
+                    // menu's target. The recent-long-press path
+                    // above has no such limit.
+                    hitPkg = if (menuSb.length > 400) {
+                        null
+                    } else if (menuText.contains("powerlock")) {
+                        packageName
+                    } else {
+                        playStorePagePkg(menuText, labels)
+                    }
+                }
+            }
+            if (hitPkg == null && recentOwnLongPress &&
+                resolveHomePkgs().contains(pkg)) {
+                // Drag-to-uninstall drop zone: a bare Uninstall
+                // label, not a button, while our icon is dragged.
+                val dragSb = StringBuilder()
+                collectVisibleText(root, dragSb)
+                if (containsUninstallTerm(dragSb.toString())) {
+                    hitPkg = packageName
+                }
+            }
+        }
+        if (hitPkg == null && pkg == "com.android.vending") {
             // User's trick (build 92): on a protected app's Store page the
             // screen reads "Uninstall" + "Open"; on the confirm dialog it
             // reads "Uninstall this app?" + "Cancel" + "Uninstall". Text
@@ -3336,13 +3491,24 @@ class PowerBlockService : AccessibilityService() {
             }
         }
         val target = hitPkg ?: return false
+        return showUninstallBlock(target, pkg, wid, dialogWindowId, labels)
+    }
+
+    /** Build 245: the uninstall block action itself (overlay at
+     *  once + Back at once + repeat), shared by the window scan
+     *  and the launcher-menu click fast path. */
+    private fun showUninstallBlock(
+        target: String, pkg: String, wid: Int, dialogWindowId: Int,
+        labels: Map<String, String>
+    ): Boolean {
+        val now = SystemClock.uptimeMillis()
         // 200 ms dedup (was 1000 ms): a fast re-tap must be blocked too.
         // Batch 2 (item 3): a dedup drop is rechecked after the
         // dedup expires, so a static dialog is not lost.
         if (now - lastUninstallBlock < 200) {
             scheduleGuardRecheck("uninstall", pkg, wid,
                 200 - (now - lastUninstallBlock) + 20,
-                e.className?.toString() ?: "")
+                "")
             return true
         }
         lastUninstallBlock = now
@@ -3363,7 +3529,6 @@ class PowerBlockService : AccessibilityService() {
         try {
             showBlockOverlay(pkg, L.t("Uninstall is blocked", "আনইনস্টল ব্লক করা আছে"), labels[target] ?: target, guard = true)
         } catch (ex: Exception) {
-            Log.e(TAG, "uninstall block overlay failed", ex)
             // overlay failed: still block so the uninstall cannot complete
             pressBackForWindow(dialogWindowId)
             Extra.logAttempt(this, "uninstall", target, labels[target] ?: target)
@@ -3528,7 +3693,6 @@ class PowerBlockService : AccessibilityService() {
         try {
             showBlockOverlay(pkg, L.t("DNS change is blocked", "DNS পরিবর্তন ব্লক করা আছে"), "Private DNS", guard = true)
         } catch (ex: Exception) {
-            Log.e(TAG, "dns block overlay failed", ex)
             pressBackForWindow(rootWindowId(root))
             return
         }
@@ -3595,7 +3759,6 @@ class PowerBlockService : AccessibilityService() {
         try {
             showBlockOverlay(pkg, L.t("Guest user is blocked", "Guest ইউজার ব্লক করা আছে"), L.t("Multiple users", "Multiple users"), guard = true)
         } catch (ex: Exception) {
-            Log.e(TAG, "user block overlay failed", ex)
             pressBackForWindow(rootWindowId(root))
             return
         }
@@ -3629,117 +3792,6 @@ class PowerBlockService : AccessibilityService() {
         return false
     }
 
-    /**
-     * Build 195 (audit A1, user choice: block only NEW Play Store
-     * installs, updates keep running). The Store never shows the
-     * system installer screen, so the generic guard below cannot see
-     * it. Two signals, both lock-gated by the caller:
-     * 1. The Install button tap itself (typeViewClicked, added to
-     *    service_config): block at once and re-check the staged
-     *    sessions a few times as the download starts. An Update tap
-     *    is not blocked.
-     * 2. Install sessions staged by the Store, checked on every Store
-     *    window/content event (throttled 100 ms): a session whose
-     *    target package is not installed yet is a new install — try
-     *    to abandon the session and block. An already-installed
-     *    target is an update and runs. PowerLock itself is blocked
-     *    even as an update; allowlisted packages run.
-     * Honest limit: the session belongs to the Store, so abandon may
-     * be refused and a download already started may still finish —
-     * this is best-effort, not the hard wall that blocking the Store
-     * outright would be. Browsing the Store is never blocked.
-     */
-    private fun onPlayStoreInstall(e: AccessibilityEvent, force: Boolean = false) {
-        // Build 241 (user order): ALL Play Store install blocking
-        // removed - browse/list/app page/Install/update are free
-        // during a lock. Only the sideload (third-party APK)
-        // guard below remains. Body kept unreachable.
-        return
-        if (!installGuardOn || !protectingOrArmed()) return
-        when (e.eventType) {
-            AccessibilityEvent.TYPE_VIEW_CLICKED -> {
-                // Build 222 (A1): exact / tightly-limited Install-button
-                // match only. The old contains("install") also fired on
-                // "Installed" and "1M+ installs" taps - a block + Back
-                // for merely touching those labels. Each text part is
-                // checked separately so text+description duplication
-                // cannot invent a match.
-                val parts = ArrayList<String>()
-                for (t in e.text) parts.add(normaliseName(t.toString()))
-                e.contentDescription?.let { parts.add(normaliseName(it.toString())) }
-                if (parts.none { isInstallButtonText(it) }) return
-                // Build 222 (A1): an allowlisted app's Install tap is not
-                // blocked. The tap itself names no package, so the page
-                // is checked for an allowlisted app's label; the staged
-                // session is still re-checked by package below, so a
-                // same-named different app is abandoned + blocked there.
-                if (!playStorePageNamesAllowlisted(
-                        eventWindowId(e)
-                    )) {
-                    blockInstall("com.android.vending", "New app (Play Store)")
-                }
-                // The session is staged after the tap: re-check as it
-                // appears so abandon gets its chance early.
-                // Batch 2 (item 8): staging can take longer than
-                // 8 s on a slow download - keep re-checking for
-                // the session (bounded) so the session-checked
-                // overlay can take over when it appears.
-                for (delay in longArrayOf(300, 1000, 3000, 8000, 15000, 30000)) {
-                    handler.postDelayed(
-                        {
-                            // Tap rechecks must honour the install
-                            // toggle too (item 8), not only the lock.
-                            if (installGuardOn && protectingOrArmed()) {
-                                checkPlayStoreSessions()
-                            }
-                        }, delay
-                    )
-                }
-            }
-            AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED,
-            AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED -> {
-                // Batch 2 (item 3): per-window 100 ms throttle; a
-                // dropped check is rechecked, not lost.
-                if (guardThrottled("install", "com.android.vending",
-                        guardWindowId(e, null), 100, force,
-                        e.className?.toString() ?: "")) return
-                // Build 237 (phone test + user choice: Store stays
-                // open, only the Install button is blocked). The tap
-                // path reacted AFTER the tap and abandonSession is
-                // refused for Store-owned sessions, so the download
-                // finished under the overlay. Now the button itself
-                // is the trigger: a visible exact Install button
-                // (and no Update button - an update page stays
-                // usable) blocks + Backs before it can be tapped.
-                // Browsing pages without an Install button, Open/
-                // Uninstall pages and Update pages are untouched.
-                val storeRoot = eventWindowRoot(e)
-                if (storeRoot != null &&
-                    !installOverlayUp("com.android.vending")
-                ) {
-                    // Build 239 (phone report): a list/search page
-                    // shows many Install buttons - browsing it must
-                    // stay free, so only a page with exactly ONE
-                    // Install button (a single app's page) and no
-                    // Update button is pre-blocked. An Install tap
-                    // on a list page is still caught by the click
-                    // backup above (honest limit: that download
-                    // may already have started).
-                    val btns = playStoreButtonCounts(storeRoot)
-                    if (btns.first == 1 && btns.second == 0 &&
-                        !playStorePageNamesAllowlisted(
-                            guardWindowId(e, null))
-                    ) {
-                        blockInstall(
-                            "com.android.vending",
-                            "New app (Play Store)")
-                        return
-                    }
-                }
-                checkPlayStoreSessions()
-            }
-        }
-    }
 
     /** Build 222 (A1): is this normalised label the real Install button?
      * "install" / "Install app" / "Install now" / "Install <app name>"
@@ -3766,100 +3818,6 @@ class PowerBlockService : AccessibilityService() {
         return true
     }
 
-    /** Build 237/239/240: (visible exact Install buttons, visible
-     *  Update buttons) on this Store screen. Build 240 (phone
-     *  video: single app page not blocked): one Compose button
-     *  exposes BOTH the button node and its child text node with
-     *  the same "Install" label, so per-node counting made one
-     *  button count 2 and the page looked like a list. Buttons
-     *  are now deduped by bounds: nodes whose centres coincide
-     *  (parent button + child label) count once; list buttons
-     *  sit far apart and still count separately. Bounded walk;
-     *  a button-sized node is required when bounds are known,
-     *  so a stray "Install" word in body text does not block. */
-    private fun playStoreButtonCounts(
-        root: AccessibilityNodeInfo
-    ): Pair<Int, Int> {
-        val installRects = ArrayList<Rect>()
-        val updateRects = ArrayList<Rect>()
-        var used = 0
-        val stack = ArrayDeque<AccessibilityNodeInfo>()
-        stack.add(root)
-        try {
-            while (stack.isNotEmpty() && used < 1500) {
-                // Decision already known: list (>=2 Install) or
-                // update page - no need to walk the rest.
-                if (installRects.size >= 2 ||
-                    (installRects.isNotEmpty() &&
-                        updateRects.isNotEmpty())
-                ) break
-                val n = stack.removeFirst()
-                used++
-                try {
-                    if (n.isVisibleToUser) {
-                        val texts = listOfNotNull(
-                            n.text?.toString(),
-                            n.contentDescription?.toString())
-                        val norms = texts.map { normaliseName(it) }
-                        val nodeInstall = norms.any {
-                            isInstallButtonText(it)
-                        }
-                        val nodeUpdate = !nodeInstall && norms.any {
-                            it == "update" ||
-                                it == normaliseName("আপডেট") ||
-                                it == normaliseName("अपडेट") ||
-                                it == normaliseName("تحديث")
-                        }
-                        if (nodeInstall || nodeUpdate) {
-                            val r = Rect()
-                            try { n.getBoundsInScreen(r) }
-                            catch (_: Exception) { }
-                            val sized = r.width() == 0 ||
-                                (r.width() >= 70 && r.height() >= 30)
-                            if (sized) {
-                                val rects = if (nodeInstall) {
-                                    installRects
-                                } else updateRects
-                                // Build 240: same button seen as
-                                // parent + child label (centres
-                                // coincide) counts once. Unknown
-                                // bounds count once per type.
-                                val dup = rects.any { o ->
-                                    (o.width() == 0 && r.width() == 0) ||
-                                        (o.width() > 0 && r.width() > 0 &&
-                                            kotlin.math.abs(
-                                                o.centerX() - r.centerX()
-                                            ) <= 40 &&
-                                            kotlin.math.abs(
-                                                o.centerY() - r.centerY()
-                                            ) <= 40)
-                                }
-                                if (!dup) rects.add(Rect(r))
-                            }
-                        }
-                    }
-                    for (i in 0 until n.childCount) {
-                        try { n.getChild(i)?.let { stack.add(it) } }
-                        catch (_: Exception) { }
-                    }
-                } catch (_: Exception) {
-                } finally {
-                    if (n !== root) {
-                        try { n.recycle() } catch (_: Exception) { }
-                    }
-                }
-            }
-        } catch (_: Exception) {
-        } finally {
-            while (stack.isNotEmpty()) {
-                val x = stack.removeFirst()
-                if (x !== root) {
-                    try { x.recycle() } catch (_: Exception) { }
-                }
-            }
-        }
-        return installRects.size to updateRects.size
-    }
 
     /** Build 237: an install guard overlay for [pkg] is already
      *  the visible top - do not re-show/re-log every content event. */
@@ -3868,141 +3826,14 @@ class PowerBlockService : AccessibilityService() {
         return top.guard && top.pkg == pkg && isBlockOverlayAttached()
     }
 
-    /** Build 222 (A1): does any window's text name an install-allowlisted
-     * app (remembered label, installed label, or package)? Used only to
-     * spare the Install TAP block; the session check by package remains
-     * the authority. PowerLock itself is never allowlisted here. */
-    private fun playStorePageNamesAllowlisted(tapWindowId: Int = -1): Boolean {
-        val allow = Extra.installAllowApps(this).filter { it != packageName }
-        if (allow.isEmpty()) return false
-        val needles = ArrayList<String>()
-        for (pkg in allow) {
-            Extra.installAllowLabel(this, pkg)?.let { needles.add(normaliseName(it)) }
-            try {
-                val ai = packageManager.getApplicationInfo(pkg, 0)
-                needles.add(normaliseName(packageManager.getApplicationLabel(ai).toString()))
-            } catch (_: Exception) { }
-            needles.add(normaliseName(pkg))
-        }
-        val valid = needles.filter { it.length >= 3 }
-        if (valid.isEmpty()) return false
-        val wins = try { windows } catch (_: Exception) { null } ?: return false
-        // Batch 1 (item 13): only the tapped pane counts - an
-        // allowlisted label in the other split pane must not spare
-        // this pane's Install tap. Unknown tap window: focused
-        // Store windows only, falling back to any Store window
-        // when none reports focus (single-window behaviour).
-        val focusedIds = focusedWindowIds()
-        var anyFocusedStore = false
-        for (w in wins) {
-            var wr0: AccessibilityNodeInfo? = null
-            try {
-                wr0 = try { w.root } catch (_: Exception) { null }
-                if (focusedIds.contains(w.id) &&
-                    wr0?.packageName?.toString() == "com.android.vending"
-                ) anyFocusedStore = true
-            } catch (_: Exception) {
-            } finally {
-                try { wr0?.recycle() } catch (_: Exception) { }
-            }
-        }
-        for (w in wins) {
-            val wr = try { w.root } catch (_: Exception) { null }
-            if (wr == null) {
-                try { w.recycle() } catch (_: Exception) { }
-                continue
-            }
-            try {
-                if (wr.packageName?.toString() != "com.android.vending") continue
-                if (tapWindowId >= 0 && w.id != tapWindowId) continue
-                if (tapWindowId < 0 && anyFocusedStore &&
-                    !focusedIds.contains(w.id)
-                ) continue
-                val sb = StringBuilder()
-                collectVisibleText(wr, sb)
-                val pageText = normaliseName(sb.toString())
-                if (valid.any { pageText.contains(it) }) return true
-            } catch (_: Exception) {
-            } finally {
-                try { wr.recycle() } catch (_: Exception) { }
-                try { w.recycle() } catch (_: Exception) { }
-            }
-        }
-        return false
-    }
 
-    /** Build 222 (A1): background-staged Play Store installs. Called on
-     * accessibility events (any app) and from the 30 s ticker; throttled
-     * to once per 5 s, lock + install-guard gated, so battery cost is one
-     * small session-list IPC per 5 s only while a lock runs. */
-    private fun maybeCheckBackgroundInstallSessions() {
-        // Build 241: no background Play Store session checks.
-        return
-        if (!installGuardOn) return
-        if (!protectingOrArmed()) return
-        val now = SystemClock.uptimeMillis()
-        if (now - lastBgInstallCheck < 5000) {
-            // Batch 2 (items 3/8): reschedule once at expiry - a
-            // session staged on a static screen must not wait for
-            // the next event or the 30 s ticker.
-            scheduleGuardRecheck("bgsession", "com.android.vending", -1,
-                5000 - (now - lastBgInstallCheck) + 50)
-            return
-        }
-        lastBgInstallCheck = now
-        checkPlayStoreSessions(background = true)
-    }
 
     /** Batch 2 (item 8): is this Play Store session one the lock
      *  blocks? New installs and a PowerLock update, yes; an update
      *  of another installed app and allowlisted packages, no.
      *  Browsing the Store is never blocked - only the staged
      *  session is. */
-    /** Session the lock tries to abandon: Play-staged new
-     *  install or PowerLock update, whatever its age. */
-    private fun playSessionAbandonable(
-        session: PackageInstaller.SessionInfo
-    ): Boolean {
-        if (session.installerPackageName != "com.android.vending") return false
-        val target = session.appPackageName ?: return false
-        if (target != packageName && target in Extra.installAllowApps(this)) {
-            return false
-        }
-        if (target == packageName) return true
-        val alreadyInstalled = try {
-            packageManager.getApplicationInfo(target, 0); true
-        } catch (_: Exception) { false }
-        return !alreadyInstalled
-    }
 
-    /** Session that may raise/hold the overlay: abandonable
-     *  and not a stale-suppressed unchanged session (item 8
-     *  freshness cycle). A stamp advance clears suppression. */
-    private fun playSessionBlockable(
-        session: PackageInstaller.SessionInfo
-    ): Boolean {
-        if (!playSessionAbandonable(session)) return false
-        val suppressedAt = sessionStaleSuppressed[session.sessionId]
-            ?: return true
-        if (sessionUpdatedMillis(session) != suppressedAt) {
-            sessionStaleSuppressed.remove(session.sessionId)
-            sessionStaleSuppressedAt.remove(session.sessionId)
-            return true
-        }
-        // API 26-28 stamp never advances (first-seen): expire the
-        // suppression after 10 min and re-check from a fresh
-        // first-seen, instead of suppressing the session forever.
-        if (Build.VERSION.SDK_INT < 29) {
-            val at = sessionStaleSuppressedAt[session.sessionId] ?: 0L
-            if (SystemClock.uptimeMillis() - at >= 600_000) {
-                sessionStaleSuppressed.remove(session.sessionId)
-                sessionStaleSuppressedAt.remove(session.sessionId)
-                sessionFirstSeenAt.remove(session.sessionId)
-                return true
-            }
-        }
-        return false
-    }
 
     /** Batch 2 re-verify (item 8): a labelled session only
      *  identifies the target when its OWNER matches the
@@ -4026,69 +3857,15 @@ class PowerBlockService : AccessibilityService() {
         return installerLike(owner) && installerLike(foregroundPkg)
     }
 
-    /** Abandon a Play Store session, at most once per 3 s per
-     *  session (the Store owns it, so this may be refused - the
-     *  overlay-while-session-exists check is the other half). */
-    private fun abandonPlaySession(session: PackageInstaller.SessionInfo) {
-        val now = SystemClock.uptimeMillis()
-        val last = sessionAbandonAt[session.sessionId] ?: 0L
-        if (now - last < 3000) return
-        if (sessionAbandonAt.size > 100) {
-            val it = sessionAbandonAt.entries.iterator()
-            while (it.hasNext()) {
-                if (now - it.next().value > 60000) it.remove()
-            }
-        }
-        sessionAbandonAt[session.sessionId] = now
-        try {
-            packageManager.packageInstaller.abandonSession(session.sessionId)
-        } catch (ex: Exception) {
-            Log.e(TAG, "abandon Play Store session failed", ex)
-        }
-    }
 
-    /** Build 195: one pass over Store-staged install sessions.
-     *  Batch 2 (item 8): no 30 s silent window any more. The old
-     *  background path showed the overlay for 3 s, then suppressed
-     *  re-overlay for 30 s while the session (and download) lived
-     *  on. Now the overlay stays while the session exists (see
-     *  installSessionHideChecked), and a repeat check that finds
-     *  its own session overlay already up leaves it - and its
-     *  checked-hide timer - exactly as it is. */
-    private fun checkPlayStoreSessions(background: Boolean = false) {
-        // Build 241: Play Store sessions are never blocked/abandoned.
-        return
-        if (!installGuardOn || !protectingOrArmed()) return
-        // Abandon ALL abandonable sessions in one pass (even
-        // stale-suppressed ones); only blockable ones overlay.
-        val all = installSessions()
-            .filter { playSessionAbandonable(it) }
-        for (session in all) abandonPlaySession(session)
-        val blockable = all.filter { playSessionBlockable(it) }
-        if (blockable.isEmpty()) return
-        val top = overlayStack.lastOrNull()
-        if (top != null && top.guard && top.installSessionId >= 0 &&
-            blockable.any { it.sessionId == top.installSessionId } &&
-            installSessionOverlayId == top.installSessionId &&
-            isBlockOverlayAttached()
-        ) return // its checked-hide timer owns the screen
-        val session = blockable.first()
-        blockInstall(
-            "com.android.vending",
-            session.appLabel?.toString()?.takeIf { it.isNotEmpty() }
-                ?: session.appPackageName ?: "New app",
-            pressBack = !background,
-            sessionId = session.sessionId
-        )
-    }
 
     /**
      * New-app install block (build 120): during a lock, a new app cannot be
      * installed and PowerLock itself cannot be updated — updating it mid-lock
      * would remove the lock (the user caught this hole: build a lock-free
-     * PowerLock update and the lock is gone). Build 195 (audit A1, user
-     * choice): Play Store NEW installs are blocked too, updates still
-     * run — see onPlayStoreInstall. Updates to
+     * PowerLock update and the lock is gone). Play Store is fully
+     * free (Build 241) — only third-party APK installs are guarded.
+     * Updates to
      * other already-installed apps are allowed — the user's GitHub APKs are
      * updates — and packages on the install allowlist can be installed or
      * updated. Lock-gated: only fires while protecting(). Toggle:
@@ -4584,7 +4361,6 @@ class PowerBlockService : AccessibilityService() {
             sessions.distinctBy { it.sessionId }
                 .filter { !it.appPackageName.isNullOrEmpty() }
         } catch (e: Exception) {
-            Log.e(TAG, "installer session list failed", e)
             emptyList()
         }
     }
@@ -4731,7 +4507,6 @@ class PowerBlockService : AccessibilityService() {
                 detail, guard = true, installSessionId = sessionId
             )
         } catch (ex: Exception) {
-            Log.e(TAG, "install block overlay failed", ex)
             if (pressBack) pressBackForPkg(pkg)
             return
         }
@@ -4743,14 +4518,7 @@ class PowerBlockService : AccessibilityService() {
             handler.removeCallbacks(installBack)
             handler.postDelayed({ pressBackForPkg(pkg) }, 100)
         }
-        // Batch 2 (item 8): a Play Store session block stays up
-        // while the session exists; other install blocks keep the
-        // 3 s guard hide (which now rescans before hiding).
-        if (sessionId >= 0) {
-            scheduleInstallSessionHideChecked(sessionId)
-        } else {
-            scheduleBlockOverlayHide()
-        }
+        scheduleBlockOverlayHide()
         // Build 237: log after the block is up, not before.
         Extra.logAttempt(this, "install", pkg, detail)
     }
@@ -4778,9 +4546,12 @@ class PowerBlockService : AccessibilityService() {
         // like protecting - Clear storage/Force stop/admin removal
         // there would delete the armed lock before it engages.
         if (!protectingOrArmed()) return
-        // Build 143: respect the "Protect app settings" toggle — when the
-        // user turned it OFF before the lock, the App info page must stay
-        // open during the lock (guardOn is the session snapshot s_guard).
+        // Build 247 (user correction): own App info page block
+        // follows the "Protect app settings" toggle
+        // (অ্যাপ সেটিংস সুরক্ষা). ON: page blocked during lock
+        // (Build 245 behaviour). OFF: page opens normally so
+        // permissions can be given; tapping Uninstall there
+        // still hits the confirm-dialog block.
         if (!guardOn) return
         val pkg = e.packageName?.toString() ?: return
         if (!pkg.contains("settings")) return
@@ -4824,7 +4595,12 @@ class PowerBlockService : AccessibilityService() {
         // One of the dangerous actions on the App info page (English, plus
         // Bengali where Settings shows it): Clear storage / Clear data /
         // Clear cache / Force stop / Device admin.
-        val isAppInfoPage = pageText.contains("clearstorage") ||
+        val isAppInfoPage = pageText.contains("uninstall") ||
+            pageText.contains(normaliseName("আনইনস্টল")) ||
+            pageText.contains("appinfo") ||
+            pageText.contains(normaliseName("অ্যাপের তথ্য")) ||
+            pageText.contains(normaliseName("অ্যাপ তথ্য")) ||
+            pageText.contains("clearstorage") ||
             pageText.contains("cleardata") ||
             pageText.contains("clearcache") ||
             pageText.contains("forcestop") ||
@@ -4861,7 +4637,6 @@ class PowerBlockService : AccessibilityService() {
         try {
             showBlockOverlay(pkg, L.t("App settings are blocked during a lock", "লক চলাকালীন অ্যাপ সেটিংস ব্লক করা আছে"), "PowerLock 2", guard = true)
         } catch (ex: Exception) {
-            Log.e(TAG, "app-info block overlay failed", ex)
             pressBackForWindow(rootWindowId(root))
             return
         }
@@ -5109,10 +4884,6 @@ class PowerBlockService : AccessibilityService() {
         try {
             val now = SystemClock.uptimeMillis()
             rollUsageDay(now)
-            // Build 222 (A1): even with no accessibility events (static
-            // screen), a background-staged Play Store install is checked
-            // on this 30 s ticker (throttled inside).
-            maybeCheckBackgroundInstallSessions()
             // Verification edges (item 2): ticker backstop for a
             // system-detached block view on a static screen - the
             // bounded detach retries may already have given up.
@@ -5220,7 +4991,6 @@ class PowerBlockService : AccessibilityService() {
                 }
             }
         } catch (e: Exception) {
-            Log.e(TAG, "limit ticker failed", e)
         }
         handler.postDelayed(limitTicker, 30_000)
     }
@@ -5232,7 +5002,6 @@ class PowerBlockService : AccessibilityService() {
             usageToday.clear()
             usageToday.putAll(Extra.usageTodayAll(this))
         } catch (e: Exception) {
-            Log.e(TAG, "loadUsage failed", e)
         }
     }
 
@@ -5278,7 +5047,6 @@ class PowerBlockService : AccessibilityService() {
                 usagePausedPkg = null // a live slice supersedes any pause
             }
         } catch (e: Exception) {
-            Log.e(TAG, "trackUsage failed", e)
         }
     }
 
@@ -5479,7 +5247,6 @@ class PowerBlockService : AccessibilityService() {
                 ic.scaleY = 1f
             }
         } catch (ex: Exception) {
-            Log.e(TAG, "showBlockOverlay failed", ex)
             blockOverlayAttached = false
             // The entry stays on the stack; retry the attach a
             // bounded number of times instead of leaving a static
@@ -5551,9 +5318,7 @@ class PowerBlockService : AccessibilityService() {
         blockOverlayGen++
         handler.removeCallbacks(uninstallOverlayHide)
         handler.removeCallbacks(uninstallOverlayHideChecked)
-        handler.removeCallbacks(installSessionHideChecked)
-        if (installSessionId < 0) installSessionOverlayId = -1
-        hideOverlay() // never stack the power-menu shield under the block screen
+        if (installSessionId < 0)        hideOverlay() // never stack the power-menu shield under the block screen
         if (guard) {
             // Batch 2 re-verify (item 2): TWO guards stack. The
             // old single guard slot meant a second guard (DNS
@@ -5632,19 +5397,10 @@ class PowerBlockService : AccessibilityService() {
     }
 
     /** Is a guard entry still a live block (detach restore)?
-     *  A Play-session guard lives while its session is
-     *  blockable, wherever the user is; other guards need
-     *  their package still on screen, or a short Home/SystemUI
-     *  transition grace - never resurrection over Home long
-     *  after Back already left the guard page (item 2). */
+     *  Guards need their package still on screen, or a short
+     *  Home/SystemUI transition grace - never resurrection over
+     *  Home long after Back already left the guard page (item 2). */
     private fun guardEntryValid(entry: OverlayEntry): Boolean {
-        if (entry.installSessionId >= 0) {
-            if (!installGuardOn || !protectingOrArmed()) return false
-            return installSessions().any {
-                it.sessionId == entry.installSessionId &&
-                    playSessionBlockable(it)
-            }
-        }
         if (!protecting() && !entry.limitActive) return false
         if (pkgStillVisible(entry.pkg)) return true
         val fg = lastForegroundPkg
@@ -5735,24 +5491,18 @@ class PowerBlockService : AccessibilityService() {
         blockOverlayGen++
         handler.removeCallbacks(uninstallOverlayHide)
         handler.removeCallbacks(uninstallOverlayHideChecked)
-        handler.removeCallbacks(installSessionHideChecked)
-        installSessionOverlayId = -1
         overlayStack.removeAt(overlayStack.size - 1)
         restoreTopPersistentOrHide()
         // Verification edges (item 2): EVERY pop rescans. The
         // page/app/site under the guard may still be there on a
-        // static screen (Back failed, other split pane, staged
-        // session) with no event coming to re-block it; the
-        // rescan also re-checks a displaced Play session, so the
-        // old bgsession-only recheck is subsumed.
+        // static screen (Back failed, other split pane) with no
+        // event coming to re-block it.
         scheduleGuardRecheck("rescan", top.pkg, -1, 250)
     }
 
     /** Re-arm a restored guard entry's own auto-hide. */
     private fun rearmGuardHide(entry: OverlayEntry) {
         when {
-            entry.installSessionId >= 0 ->
-                scheduleInstallSessionHideChecked(entry.installSessionId)
             entry.hideKind == "checked" -> {
                 uninstallHideDeadline =
                     SystemClock.uptimeMillis() + 10000
@@ -5857,8 +5607,6 @@ class PowerBlockService : AccessibilityService() {
         blockOverlayGen++
         handler.removeCallbacks(uninstallOverlayHide)
         handler.removeCallbacks(uninstallOverlayHideChecked)
-        handler.removeCallbacks(installSessionHideChecked)
-        installSessionOverlayId = -1
         val hiddenPkg = blockedPkg ?: ""
         overlayStack.clear()
         // Lock-end / event hide uncovers a static page: rescan
@@ -5896,7 +5644,6 @@ class PowerBlockService : AccessibilityService() {
             dailyLimitOverlayPkg = null // build 221
             resetSiteCheckDedup()
         } catch (ex: Exception) {
-            Log.e(TAG, "hideBlockOverlay failed", ex)
             // removal failed: the view may still be up, so keep the
             // flag - isBlockOverlayAttached() reconciles it with
             // the view on the next check
@@ -5998,7 +5745,6 @@ class PowerBlockService : AccessibilityService() {
             Extra.logAttempt(this, reason, fg, detail ?: domain)
             return true
         } catch (ex: Exception) {
-            Log.e(TAG, "site block overlay failed", ex)
             return false
         }
     }
@@ -6039,7 +5785,6 @@ class PowerBlockService : AccessibilityService() {
             val text = e.text?.joinToString("") ?: return
             maybeCheckUrl(e.packageName?.toString() ?: return, text)
         } catch (ex: Exception) {
-            Log.e(TAG, "browser text check failed", ex)
         }
     }
 
@@ -6058,7 +5803,6 @@ class PowerBlockService : AccessibilityService() {
                 e.packageName?.toString() ?: return, text, allowAnyApp = true
             )
         } catch (ex: Exception) {
-            Log.e(TAG, "address-bar text check failed", ex)
         }
     }
 
@@ -6141,7 +5885,6 @@ class PowerBlockService : AccessibilityService() {
                 }
             }
         } catch (ex: Exception) {
-            Log.e(TAG, "address-bar node scan failed", ex)
         } finally {
             while (stack.isNotEmpty()) {
                 val x = stack.removeFirst()
@@ -6175,7 +5918,6 @@ class PowerBlockService : AccessibilityService() {
                 }
             }
         } catch (ex: Exception) {
-            Log.e(TAG, "address-bar window scan failed", ex)
         }
     }
 
@@ -6281,7 +6023,6 @@ class PowerBlockService : AccessibilityService() {
             }
             }
         } catch (ex: Exception) {
-            Log.e(TAG, "browser window scan failed", ex)
         }
     }
 
@@ -6388,7 +6129,7 @@ class PowerBlockService : AccessibilityService() {
                     onAppInfoGuard(e, root)
                     if (protectingOrArmed() && isGuarded(pkg)) {
                         onAccessibilityGuard(e, root)
-                        if (guardOn) onGuarded(e, root)
+                        onGuarded(e, root)
                     }
                     // App routing, same order/exclusions as events.
                     if (pkg.contains("systemui")) {
@@ -6453,15 +6194,7 @@ class PowerBlockService : AccessibilityService() {
                     try { root.recycle() } catch (_: Exception) { }
                 }
             }
-            // Staged Play Store sessions even when the Store window
-            // is not visible (background install while armed or
-            // protecting). Foreground Store: Back is allowed;
-            // background: overlay only, no Back into another app.
-            if (installGuardOn && protectingOrArmed()) {
-                checkPlayStoreSessions(background = !storeSeen)
-            }
         } catch (ex: Exception) {
-            Log.e(TAG, "foreground rescan failed", ex)
         }
     }
 
@@ -6477,7 +6210,6 @@ class PowerBlockService : AccessibilityService() {
                 scanVisibleTextForKeywords(pkg, attempt = 1)
             }
         } catch (ex: Exception) {
-            Log.e(TAG, "lock-start browser scan failed", ex)
         }
     }
 
@@ -6530,7 +6262,6 @@ class PowerBlockService : AccessibilityService() {
                 }
             }
         } catch (ex: Exception) {
-            Log.e(TAG, "url-like text scan failed", ex)
         } finally {
             while (stack.isNotEmpty()) {
                 val x = stack.removeFirst()
@@ -6661,7 +6392,6 @@ class PowerBlockService : AccessibilityService() {
         val kw = try {
             KeywordBlock.findMatch(applicationContext, text, Extra.siteKeywords(applicationContext))
         } catch (ex: Exception) {
-            Log.e(TAG, "keyword check failed", ex)
             null
         }
         if (kw != null) {
@@ -6803,12 +6533,10 @@ class PowerBlockService : AccessibilityService() {
                                 lastCheckedUrl = ""
                             }
                         } catch (ex: Exception) {
-                            Log.e(TAG, "site overlay post failed", ex)
                         }
                     }
                 }
             } catch (ex: Exception) {
-                Log.e(TAG, "url check failed", ex)
             } finally {
                 urlCheckRunning = false
             }
@@ -6901,7 +6629,6 @@ class PowerBlockService : AccessibilityService() {
             // no debounce, no throttle (the match itself is microseconds)
             maybeCheckTypedKeywords(e.packageName?.toString() ?: return, text)
         } catch (ex: Exception) {
-            Log.e(TAG, "typed keyword check failed", ex)
         }
     }
 
@@ -6936,7 +6663,6 @@ class PowerBlockService : AccessibilityService() {
                 }
             }
         } catch (ex: Exception) {
-            Log.e(TAG, "foreground typed-field scan failed", ex)
         }
     }
 
@@ -6979,7 +6705,6 @@ class PowerBlockService : AccessibilityService() {
                 }
             }
         } catch (ex: Exception) {
-            Log.e(TAG, "typed field scan failed", ex)
         }
     }
 
@@ -6996,7 +6721,6 @@ class PowerBlockService : AccessibilityService() {
         val kw = try {
             KeywordBlock.findMatch(applicationContext, text, Extra.siteKeywords(applicationContext))
         } catch (ex: Exception) {
-            Log.e(TAG, "typed keyword match failed", ex)
             return
         }
         if (kw != null) {
@@ -7115,7 +6839,6 @@ class PowerBlockService : AccessibilityService() {
                 val kw = try {
                     KeywordBlock.findMatch(applicationContext, sb.toString(), Extra.siteKeywords(applicationContext))
                 } catch (ex: Exception) {
-                    Log.e(TAG, "visible text keyword match failed", ex)
                     return
                 }
                 if (kw != null) {
@@ -7157,7 +6880,6 @@ class PowerBlockService : AccessibilityService() {
                 }
             }
         } catch (ex: Exception) {
-            Log.e(TAG, "visible text keyword scan failed", ex)
         }
     }
 
@@ -7219,7 +6941,6 @@ class PowerBlockService : AccessibilityService() {
                 }
             }
         } catch (ex: Exception) {
-            Log.e(TAG, "visible text collect failed", ex)
         }
     }
 
@@ -7683,7 +7404,6 @@ class PowerBlockService : AccessibilityService() {
                 }
             }
         } catch (ex: Exception) {
-            Log.e(TAG, "focused search field failed", ex)
         } finally {
             if (owned) recycleRoots(roots)
         }
@@ -8236,7 +7956,6 @@ class PowerBlockService : AccessibilityService() {
             wm.addView(v, params)
             overlayAttached = true
         } catch (ex: Exception) {
-            Log.e(TAG, "showOverlay failed", ex)
             overlayAttached = false
         }
     }
@@ -8258,7 +7977,6 @@ class PowerBlockService : AccessibilityService() {
             // only now is the shield really gone
             overlayAttached = false
         } catch (ex: Exception) {
-            Log.e(TAG, "hideOverlay failed", ex)
             // removal failed: the view may still be up — isShieldAttached()
             // reconciles the flag with the view on the next check
         }
@@ -8280,11 +7998,7 @@ class PowerBlockService : AccessibilityService() {
         visibleKwGiveUpAt.clear()
         pendingKwUrl.clear()
         pendingUrl.clear()
-        sessionStaleSuppressed.clear()
-        sessionStaleSuppressedAt.clear()
         sessionFirstSeenAt.clear()
-        sessionAbandonAt.clear()
-        installSessionOverlayId = -1
         detachRetryAttempts = 0
         resetSiteCheckDedup()
         lastUrlCheckAt = 0L
@@ -8310,7 +8024,6 @@ class PowerBlockService : AccessibilityService() {
             try {
                 unregisterReceiver(closeDialogsReceiver)
             } catch (ex: Exception) {
-                Log.e(TAG, "unregister close-dialogs failed", ex)
             }
         }
         if (siteReceiverOn) {
@@ -8318,18 +8031,15 @@ class PowerBlockService : AccessibilityService() {
             try {
                 unregisterReceiver(siteBlockedReceiver)
             } catch (ex: Exception) {
-                Log.e(TAG, "unregister site-blocked failed", ex)
             }
         }
         try {
             Store.lock(this).unregisterOnSharedPreferenceChangeListener(prefsListener)
         } catch (ex: Exception) {
-            Log.e(TAG, "unregister failed", ex)
         }
         try {
             Store.settings(this).unregisterOnSharedPreferenceChangeListener(prefsListener)
         } catch (ex: Exception) {
-            Log.e(TAG, "unregister settings failed", ex)
         }
     }
 
@@ -8439,17 +8149,16 @@ class PowerBlockService : AccessibilityService() {
                 }, 1200)
             }
         } catch (ex: Exception) {
-            Log.e(TAG, "restoreBlockOverlayAfterRecents failed", ex)
         }
     }
 
     override fun onUnbind(intent: Intent?): Boolean {
-        try { cleanup() } catch (ex: Exception) { Log.e(TAG, "onUnbind cleanup failed", ex) }
+        try { cleanup() } catch (ex: Exception) { }
         return super.onUnbind(intent)
     }
 
     override fun onDestroy() {
-        try { cleanup() } catch (ex: Exception) { Log.e(TAG, "onDestroy cleanup failed", ex) }
+        try { cleanup() } catch (ex: Exception) { }
         super.onDestroy()
     }
 }

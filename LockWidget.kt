@@ -6,7 +6,6 @@ import android.appwidget.AppWidgetProvider
 import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
-import android.util.Log
 import android.widget.RemoteViews
 
 /**
@@ -35,7 +34,6 @@ class LockWidget : AppWidgetProvider() {
                 val ids = mgr.getAppWidgetIds(ComponentName(ctx, LockWidget::class.java))
                 for (id in ids) updateOne(ctx, mgr, id)
             } catch (e: Exception) {
-                Log.e(TAG, "widget refresh failed", e)
             }
         }
 
@@ -94,7 +92,6 @@ class LockWidget : AppWidgetProvider() {
                 views.setOnClickPendingIntent(R.id.widget_root, pi)
                 mgr.updateAppWidget(id, views)
             } catch (e: Exception) {
-                Log.e(TAG, "widget update failed", e)
             }
         }
     }
