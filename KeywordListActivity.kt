@@ -5,6 +5,7 @@ import android.app.Activity
 import android.os.Bundle
 import android.text.Editable
 import android.text.TextWatcher
+import android.util.Log
 import android.view.Gravity
 import android.view.MotionEvent
 import android.view.View
@@ -102,9 +103,10 @@ class KeywordListActivity : Activity() {
 
         val root = LinearLayout(this)
         root.orientation = LinearLayout.VERTICAL
+        root.fitsSystemWindows = true
         root.setBackgroundColor(C.bg)
-        // targetSdk 36 edge-to-edge (see Ui.applyEdgeToEdge)
-        applyEdgeToEdge(root)
+        window.statusBarColor = C.bg
+        window.navigationBarColor = C.bg
 
         val header = LinearLayout(this)
         header.orientation = LinearLayout.HORIZONTAL
@@ -316,6 +318,7 @@ class KeywordListActivity : Activity() {
                     filter(searchEt.text.toString())
                 }
             } catch (e: Exception) {
+                Log.e(TAG, "keyword viewer load failed", e)
                 if (!destroyed) runOnUiThread {
                     if (destroyed) return@runOnUiThread
                     countTv.text = L.t("Could not load the keywords", "কিওয়ার্ড লোড করা যায়নি")

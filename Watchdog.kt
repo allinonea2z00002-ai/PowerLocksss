@@ -1,6 +1,7 @@
 package com.powerlock.app
 
 import android.content.Context
+import android.util.Log
 import androidx.work.ExistingPeriodicWorkPolicy
 import androidx.work.PeriodicWorkRequestBuilder
 import androidx.work.WorkManager
@@ -28,9 +29,9 @@ class WatchdogWorker(ctx: Context, params: WorkerParameters) : Worker(ctx, param
             // was denied/delayed past the window start, this 15-minute
             // check still starts the schedule lock inside its window
             // instead of losing the whole day.
-            try { Scheduler.onAlarm(c) } catch (e: Exception) { }
-            try { Scheduler.armSessionEnd(c) } catch (e: Exception) { }
-            try { Dnd.restoreIfPending(c) } catch (e: Exception) { }
+            try { Scheduler.onAlarm(c) } catch (e: Exception) { Log.e(TAG, "watchdog schedule failed", e) }
+            try { Scheduler.armSessionEnd(c) } catch (e: Exception) { Log.e(TAG, "watchdog end alarm failed", e) }
+            try { Dnd.restoreIfPending(c) } catch (e: Exception) { Log.e(TAG, "watchdog dnd failed", e) }
             LockWidget.refresh(c) // keep the widget countdown fresh (at least every 15 min)
             if (Store.isActive(c) || Store.isLocProtecting(c)) {
                 // startForegroundService from a background worker throws on Android 12+,
@@ -42,6 +43,7 @@ class WatchdogWorker(ctx: Context, params: WorkerParameters) : Worker(ctx, param
             }
             Result.success()
         } catch (e: Exception) {
+            Log.e(TAG, "Watchdog failed", e)
             Result.retry()
         }
     }
@@ -56,6 +58,7 @@ object Watchdog {
             val req = PeriodicWorkRequestBuilder<WatchdogWorker>(15, TimeUnit.MINUTES).build()
             WorkManager.getInstance(ctx).enqueueUniquePeriodicWork(NAME, ExistingPeriodicWorkPolicy.KEEP, req)
         } catch (e: Exception) {
+            Log.e(TAG, "Watchdog enqueue failed", e)
         }
     }
 }

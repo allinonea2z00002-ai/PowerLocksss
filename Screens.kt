@@ -1,10 +1,16 @@
 package com.powerlock.app
 
 import android.animation.ArgbEvaluator
+import android.animation.ObjectAnimator
 import android.animation.ValueAnimator
+import android.app.AlertDialog
 import android.app.TimePickerDialog
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.Context
 import android.content.Intent
 import android.graphics.Color
+import android.graphics.Typeface
 import android.graphics.drawable.Drawable
 import android.graphics.drawable.GradientDrawable
 import android.location.Location
@@ -13,13 +19,16 @@ import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import android.provider.Settings
+import android.util.Log
 import android.view.DragEvent
 import android.view.Gravity
 import android.view.View
+import android.view.ViewGroup
 import android.widget.FrameLayout
 import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.ScrollView
+import android.widget.SeekBar
 import android.widget.TextView
 import java.util.Calendar
 import java.util.Locale
@@ -286,6 +295,7 @@ class HomeScreen(private val a: MainActivity) {
             UnlockTarget(o.getDouble("la"), o.getDouble("lo"), o.getInt("r"), o.getString("n"))
         } catch (e: Exception) {
             backupCorruptJson(Store.settings(a), "unlock_dest", raw)
+            Log.e(TAG, "unlock dest read failed", e)
             null
         }
     }
@@ -890,6 +900,7 @@ class HomeScreen(private val a: MainActivity) {
                     try {
                         a.startActivity(Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS))
                     } catch (e: Exception) {
+                        Log.e(TAG, "battery settings", e)
                     }
                 },
                 lp(MATCH, WRAP, b = a.dp(8))
@@ -1999,6 +2010,7 @@ class StatsScreen(private val a: MainActivity) {
             refreshFocusScore()
             if (::recordCard.isInitialized) buildRecordBoardBody()
         } catch (e: Exception) {
+            Log.e(TAG, "stats tick failed", e)
         }
     }
 
@@ -2463,6 +2475,7 @@ class SettingsScreen(private val a: MainActivity) {
         try {
             a.startActivity(intent)
         } catch (e: Exception) {
+            Log.e(TAG, "open settings failed", e)
         }
     }
 
@@ -2500,6 +2513,108 @@ class SettingsScreen(private val a: MainActivity) {
         }, cur / 60, cur % 60, false).also { a.showDialogSafe(it) }
     }
 
+    /** Pick the lock sound, mix sounds together, or hear today's quote spoken. */
+    private fun focusSoundDialog() {
+        val body = LinearLayout(a)
+        body.orientation = LinearLayout.VERTICAL
+        body.setPadding(a.dp(20), a.dp(12), a.dp(20), a.dp(4))
+
+        // --- lock sound (single choice, plays during a lock) ---
+        body.addView(a.section(L.t("Lock sound", "লকের সাউন্ড")))
+        val choices = listOf(FocusSound.OFF, FocusSound.WHITE, FocusSound.BROWN, FocusSound.RAIN)
+        val markers = HashMap<String, TextView>()
+        fun refreshMarkers() {
+            for ((ch, m) in markers) {
+                val sel = ch == FocusSound.choice(a)
+                m.text = if (sel) "●" else "○"
+                m.setTextColor(if (sel) C.primary else C.muted)
+            }
+        }
+        for (ch in choices) {
+            val marker = a.tv("○", 16f, C.muted, 1)
+            markers[ch] = marker
+            body.addView(
+                a.row(FocusSound.label(ch), null, marker) {
+                    FocusSound.setChoice(a, ch)
+                    if (ch == FocusSound.OFF) {
+                        FocusSound.stop()
+                    } else if (Store.isSessionProtecting(a) || Store.isLocProtecting(a)) {
+                        // explicit choice: start even on silent/vibrate;
+                        // armed waiting must stay silent. Build 203: a
+                        // location lock counts too, not only a session.
+                        FocusSound.startExplicit(a)
+                    }
+                    refreshMarkers()
+                }
+            )
+        }
+        refreshMarkers()
+
+        // --- mixer: play sounds together, each with its own volume ---
+        body.addView(a.section(L.t("Sound mixer", "সাউন্ড মিক্সার")), lp(MATCH, WRAP, t = a.dp(18)))
+        body.addView(
+            a.tv(L.t("Play sounds together — each with its own volume.", "সাউন্ডগুলো একসাথে বাজান — প্রতিটার আলাদা ভলিউম।"), 12f, C.muted),
+            lp(MATCH, WRAP, t = a.dp(4))
+        )
+        val mix = FocusSound.mixVolumes(a)
+        for (ch in FocusSound.SOUNDS) {
+            val vol = mix[ch] ?: 0.6f
+            val row = LinearLayout(a)
+            row.gravity = Gravity.CENTER_VERTICAL
+            row.setPadding(0, a.dp(10), 0, a.dp(10))
+            row.addView(a.tv(FocusSound.label(ch), 15f, C.text, 1), lp(0, WRAP, weight = 1f))
+            lateinit var sw: PremiumSwitch
+            val seek = SeekBar(a)
+            seek.max = 100
+            seek.progress = (vol * 100).toInt()
+            seek.visibility = if (mix.containsKey(ch) && FocusSound.isActuallyPlaying(ch)) View.VISIBLE else View.GONE
+            sw = a.toggle(mix.containsKey(ch) && FocusSound.isActuallyPlaying(ch)) { v ->
+                if (v) {
+                    val started = FocusSound.startMixSound(a, ch, seek.progress / 100f)
+                    if (!started) {
+                        sw.setCheckedImmediate(false)
+                        a.toast(L.t("Could not play — another app is using audio", "বাজানো যায়নি — অন্য অ্যাপ অডিও ব্যবহার করছে"))
+                    } else {
+                        seek.visibility = View.VISIBLE
+                    }
+                } else {
+                    FocusSound.stopMixSound(a, ch)
+                    seek.visibility = View.GONE
+                }
+            }
+            row.addView(sw)
+            body.addView(row)
+            seek.setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
+                override fun onProgressChanged(sb: SeekBar, progress: Int, fromUser: Boolean) {
+                    if (fromUser) FocusSound.setMixVolume(a, ch, progress / 100f)
+                }
+
+                override fun onStartTrackingTouch(sb: SeekBar) {}
+                override fun onStopTrackingTouch(sb: SeekBar) {}
+            })
+            body.addView(seek, lp(MATCH, WRAP))
+        }
+
+        // --- voice quote: today's quote, spoken aloud ---
+        body.addView(a.section(L.t("Voice quote", "ভয়েস উক্তি")), lp(MATCH, WRAP, t = a.dp(18)))
+        val quoteBtn = a.primaryBtn(L.t("Play today's quote", "আজকের উক্তি শুনুন"))
+        quoteBtn.setOnClickListener { VoiceQuotes.speak(a) }
+        body.addView(quoteBtn, lp(MATCH, a.dp(52), t = a.dp(10)))
+        body.addView(
+            a.tv(L.t("Spoken in Bengali when a Bengali voice is installed, otherwise in English.", "বাংলা ভয়েস থাকলে বাংলায়, না থাকলে ইংরেজিতে শোনাবে।"), 12f, C.muted),
+            lp(MATCH, WRAP, t = a.dp(8))
+        )
+
+        // the body is tall: wrap it in a ScrollView so small screens can reach the bottom
+        val scroll = ScrollView(a)
+        scroll.addView(body)
+        a.dlg()
+            .setTitle(L.t("Focus sounds", "ফোকাস সাউন্ড"))
+            .setView(scroll)
+            .setPositiveButton(L.t("Done", "ঠিক আছে"), null)
+            .setOnDismissListener { a.go(3) }
+            .show()
+    }
 
     /** Pick a gallery photo as the Home background, or remove it. */
     private fun wallpaperDialog() {
@@ -2890,6 +3005,7 @@ class SettingsScreen(private val a: MainActivity) {
                 try {
                     a.startActivity(Intent(Settings.ACTION_NOTIFICATION_POLICY_ACCESS_SETTINGS))
                 } catch (e: Exception) {
+                    Log.e(TAG, "DND settings failed", e)
                 }
                 return@toggle
             }
@@ -3015,7 +3131,9 @@ class SettingsScreen(private val a: MainActivity) {
         val about = a.card()
         about.addView(a.section(L.t("About PowerLock 2", "PowerLock 2 সম্পর্কে")))
         about.addView(a.tv("PowerLock 2", 18f, C.text, 1), lp(MATCH, WRAP, t = a.dp(10)))
+        about.addView(a.tv(L.t("Version ", "সংস্করণ ") + L.num(APP_VERSION), 13f, C.muted))
         about.addView(a.tv(L.t("Build ", "বিল্ড ") + L.num(Extra.BUILD_ID), 13f, C.muted))
+        about.addView(a.tv(a.packageName, 12f, C.muted))
         about.addView(
             a.tv(
                 L.t(

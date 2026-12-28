@@ -3,6 +3,7 @@ package com.powerlock.app
 import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
+import android.util.Log
 
 /** Runs after reboot, app update and time changes: restores the protection state and schedules. */
 class BootReceiver : BroadcastReceiver() {
@@ -11,7 +12,7 @@ class BootReceiver : BroadcastReceiver() {
         // step used to abort all the rest, leaving schedules, the
         // watchdog or the service unrestored after a reboot.
         fun step(name: String, block: () -> Unit) {
-            try { block() } catch (e: Exception) { }
+            try { block() } catch (e: Exception) { Log.e(TAG, "BootReceiver step $name failed", e) }
         }
         step("lang") { L.load(context) }
         step("resume") { Store.resumeAfterReboot(context) } // build 193 (A8): resume countdown from checkpoint, no NTP wait
@@ -24,6 +25,7 @@ class BootReceiver : BroadcastReceiver() {
             if (Store.isActive(context) || Store.isLocProtecting(context)) Store.kickService(context)
         }
         step("sound") {
+            if (Store.isSessionProtecting(context) || Store.isLocProtecting(context)) FocusSound.restoreMix(context)
         }
         step("dnd") { Dnd.restoreIfPending(context) }
         step("widget") { LockWidget.refresh(context) }

@@ -1,8 +1,6 @@
 package com.powerlock.app
 
 import android.graphics.PixelFormat
-import android.view.WindowInsets
-import android.app.Activity
 import android.graphics.ColorFilter
 import android.animation.ArgbEvaluator
 import android.animation.ValueAnimator
@@ -10,6 +8,7 @@ import android.app.AlertDialog
 import android.content.Context
 import android.content.DialogInterface
 import android.os.Build
+import android.util.Log
 import android.content.res.ColorStateList
 import android.graphics.Canvas
 import android.graphics.Color
@@ -35,54 +34,11 @@ import android.view.animation.Interpolator
 import android.view.animation.LinearInterpolator
 import android.view.animation.PathInterpolator
 import android.widget.EditText
+import android.widget.FrameLayout
 import android.widget.LinearLayout
 import android.widget.ScrollView
+import android.widget.Switch
 import android.widget.TextView
-
-/**
- * Edge-to-edge (targetSdk 35+ enforced, 36 has no opt-out): the app draws
- * behind the status/navigation bars, so the root view takes the system-bar
- * (and display-cutout) insets as padding — header, bottom nav and buttons
- * are never under the clock/battery line or the gesture bar. The bars
- * themselves stay transparent over the app background, with light icons
- * because every PowerLock theme background is dark. Below API 30 the old
- * fitsSystemWindows path is kept (minSdk 26).
- */
-fun Activity.applyEdgeToEdge(root: View) {
-    try {
-        @Suppress("DEPRECATION")
-        window.statusBarColor = Color.TRANSPARENT
-        @Suppress("DEPRECATION")
-        window.navigationBarColor = Color.TRANSPARENT
-        if (Build.VERSION.SDK_INT >= 30) {
-            window.insetsController?.let {
-                it.setSystemBarsAppearance(
-                    0,
-                    android.view.WindowInsetsController.APPEARANCE_LIGHT_STATUS_BARS or
-                        android.view.WindowInsetsController.APPEARANCE_LIGHT_NAVIGATION_BARS
-                )
-            }
-            // Re-applying (theme change) must not stack the insets on
-            // top of themselves: only the first call sets the listener.
-            if (root.tag == "powerlock-edge-to-edge") return
-            root.tag = "powerlock-edge-to-edge"
-            val baseL = root.paddingLeft; val baseT = root.paddingTop
-            val baseR = root.paddingRight; val baseB = root.paddingBottom
-            root.setOnApplyWindowInsetsListener { v, insets ->
-                val bars = insets.getInsets(
-                    WindowInsets.Type.systemBars() or WindowInsets.Type.displayCutout()
-                )
-                v.setPadding(baseL + bars.left, baseT + bars.top, baseR + bars.right, baseB + bars.bottom)
-                insets
-            }
-            root.requestApplyInsets()
-        } else {
-            root.fitsSystemWindows = true
-        }
-    } catch (e: Exception) {
-        try { root.fitsSystemWindows = true } catch (_: Exception) { }
-    }
-}
 
 const val MATCH = ViewGroup.LayoutParams.MATCH_PARENT
 const val WRAP = ViewGroup.LayoutParams.WRAP_CONTENT
@@ -441,6 +397,7 @@ class GuardedDialogBuilder(private val ctx: Context) :
         val d = try {
             super.show()
         } catch (e: Exception) {
+            Log.e(TAG, "dialog show failed", e)
             return super.create()
         }
         lastDialog = java.lang.ref.WeakReference(d)
@@ -518,6 +475,7 @@ fun android.app.Activity.showDialogSafe(
         registerDialog(this, d, callerDismiss)
         true
     } catch (e: Exception) {
+        Log.e(TAG, "picker show failed", e)
         false
     }
 }
@@ -1271,6 +1229,94 @@ class PremiumSwitch(ctx: Context) : View(ctx) {
     }
 }
 
+/** Two-or-more option selector with a thumb that slides between the options. */
+class SegmentedControl(
+    ctx: Context,
+    labels: List<String>,
+    private var index: Int,
+    private val onPick: (Int) -> Unit,
+    private val onDone: (Int) -> Unit
+) : FrameLayout(ctx) {
+    private val n = labels.size
+    private val pad = ctx.dp(4)
+    private val thumb = View(ctx)
+    private val views = ArrayList<TextView>()
+    private var thumbW = 0
+    private val ev = ArgbEvaluator()
+
+    init {
+        background = rounded(C.chipFill, ctx.dp(18).toFloat(), C.border, ctx.dp(1))
+        thumb.background = rounded(C.selFill, ctx.dp(14).toFloat(), C.primary, ctx.dp(1))
+        addView(thumb, FrameLayout.LayoutParams(0, 0))
+        val row = LinearLayout(ctx)
+        row.orientation = LinearLayout.HORIZONTAL
+        row.setPadding(pad, pad, pad, pad)
+        for ((i, l) in labels.withIndex()) {
+            val t = ctx.tv(l, 15f, if (i == index) C.text else C.muted, 1)
+            t.gravity = Gravity.CENTER
+            t.setPadding(0, ctx.dp(13), 0, ctx.dp(13))
+            val s = if (i == index) 1.04f else 1f
+            t.scaleX = s
+            t.scaleY = s
+            t.setOnClickListener { select(i) }
+            // build 226: TalkBack button role + selected state
+            t.isSelected = i == index
+            t.talkBackButton(
+                l,
+                if (i == index) L.t("selected", "নির্বাচিত") else L.t("not selected", "নির্বাচিত নয়")
+            )
+            views.add(t)
+            row.addView(t, lp(0, WRAP, weight = 1f))
+        }
+        addView(row, FrameLayout.LayoutParams(MATCH, WRAP))
+    }
+
+    override fun onSizeChanged(w: Int, h: Int, ow: Int, oh: Int) {
+        super.onSizeChanged(w, h, ow, oh)
+        if (n == 0) return
+        thumbW = (w - 2 * pad) / n
+        val p = FrameLayout.LayoutParams(thumbW, h - 2 * pad)
+        p.leftMargin = pad
+        p.topMargin = pad
+        thumb.layoutParams = p
+        thumb.translationX = index * thumbW.toFloat()
+    }
+
+    private fun select(i: Int) {
+        if (i == index) return
+        val old = index
+        index = i
+        // build 226: keep TalkBack selected states in step
+        for ((j, v) in views.withIndex()) {
+            v.isSelected = j == i
+            v.talkBackButton(
+                v.text?.toString() ?: "",
+                if (j == i) L.t("selected", "নির্বাচিত") else L.t("not selected", "নির্বাচিত নয়")
+            )
+        }
+        onPick(i)
+        thumb.scaleX = 0.94f
+        thumb.scaleY = 0.94f
+        thumb.animate()
+            .translationX(i * thumbW.toFloat())
+            .scaleX(1f)
+            .scaleY(1f)
+            .setDuration(Motion.MED + 40)
+            .setInterpolator(Motion.EASE)
+            .withEndAction { onDone(i) }
+            .start()
+        val an = ValueAnimator.ofFloat(0f, 1f)
+        an.duration = Motion.MED
+        an.addUpdateListener {
+            val t = it.animatedFraction
+            views[i].setTextColor(ev.evaluate(t, C.muted, C.text) as Int)
+            views[old].setTextColor(ev.evaluate(t, C.text, C.muted) as Int)
+        }
+        an.start()
+        views[i].animate().scaleX(1.04f).scaleY(1.04f).setDuration(Motion.MED).start()
+        views[old].animate().scaleX(1f).scaleY(1f).setDuration(Motion.MED).start()
+    }
+}
 
 // =====================================================================
 // GLOW CARD BORDER

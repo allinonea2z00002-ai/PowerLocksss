@@ -16,6 +16,7 @@ import android.media.ExifInterface
 import android.net.Uri
 import android.os.Build
 import android.speech.tts.TextToSpeech
+import android.util.Log
 import android.view.View
 import android.widget.FrameLayout
 import android.widget.ImageView
@@ -71,6 +72,7 @@ object FocusNotes {
             // (getString itself throws): back up its string form.
             backupCorruptJson(Store.settings(ctx), KEY,
                 raw ?: Store.settings(ctx).all[KEY]?.toString())
+            Log.e(TAG, "focus notes read failed", e)
         }
         return out
     }
@@ -103,6 +105,7 @@ object FocusNotes {
             }
             Store.settings(ctx).edit().putString(KEY, arr.toString()).apply()
         } catch (e: Exception) {
+            Log.e(TAG, "focus notes save failed", e)
         }
     }
 }
@@ -261,6 +264,7 @@ object TimeCapsules {
             // (getString itself throws): back up its string form.
             backupCorruptJson(Store.settings(ctx), KEY,
                 raw ?: Store.settings(ctx).all[KEY]?.toString())
+            Log.e(TAG, "capsules read failed", e)
         }
         return out
     }
@@ -319,6 +323,7 @@ object TimeCapsules {
             }
             Store.settings(ctx).edit().putString(KEY, arr.toString()).commit()
         } catch (e: Exception) {
+            Log.e(TAG, "capsules save failed", e)
         }
     }
 }
@@ -362,6 +367,7 @@ object CapsuleAlarms {
                 am.setAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, trigger, pi)
             }
         } catch (e: Exception) {
+            Log.e(TAG, "capsule schedule failed", e)
         }
     }
 
@@ -370,6 +376,7 @@ object CapsuleAlarms {
             val am = ctx.getSystemService(Context.ALARM_SERVICE) as AlarmManager
             am.cancel(pending(ctx, id))
         } catch (e: Exception) {
+            Log.e(TAG, "capsule cancel failed", e)
         }
     }
 
@@ -408,6 +415,7 @@ object CapsuleAlarms {
             nm.notify(NOTIF_ID + (id % 10000).toInt(), nb.build())
             TimeCapsules.markNotified(ctx, id) // build 226: once only
         } catch (e: Exception) {
+            Log.e(TAG, "capsule notify failed", e)
         }
     }
 }
@@ -418,6 +426,7 @@ class CapsuleReceiver : BroadcastReceiver() {
             val id = intent?.data?.host?.toLongOrNull() ?: return
             CapsuleAlarms.fire(context, id)
         } catch (e: Exception) {
+            Log.e(TAG, "CapsuleReceiver failed", e)
         }
     }
 }
@@ -492,15 +501,18 @@ object Wallpaper {
             } catch (_: Exception) { bmp }
         } catch (e: SecurityException) {
             // permission revoked: forget the URI, fall back to plain background
+            Log.e(TAG, "wallpaper permission lost", e)
             Store.settings(ctx).edit().remove(KEY).apply()
             return null
         } catch (e: java.io.FileNotFoundException) {
             // Build 170: the photo itself was deleted from the gallery -
             // forget the dead link so Settings stops saying "photo set".
             // (Other IO errors are kept: they may be transient.)
+            Log.e(TAG, "wallpaper photo deleted", e)
             Store.settings(ctx).edit().remove(KEY).apply()
             return null
         } catch (e: Exception) {
+            Log.e(TAG, "wallpaper load failed", e)
             return null
         }
     }
@@ -583,6 +595,7 @@ object VoiceQuotes {
                             ).show()
                         }
                     } catch (e: Exception) {
+                        Log.e(TAG, "voice quote init failed", e)
                     }
                 }
                 return
@@ -593,6 +606,7 @@ object VoiceQuotes {
             }
             pickAndSpeak(ctx)
         } catch (e: Exception) {
+            Log.e(TAG, "voice quote failed", e)
             Toast.makeText(
                 ctx,
                 L.t("Text-to-speech is not available on this phone", "এই ফোনে টেক্সট-টু-স্পিচ নেই"),
@@ -624,6 +638,7 @@ object VoiceQuotes {
                 t.speak(en, TextToSpeech.QUEUE_FLUSH, null, "quote")
             }
         } catch (e: Exception) {
+            Log.e(TAG, "voice quote speak failed", e)
             ready = false
             try { t.shutdown() } catch (_: Exception) { }
             tts = null // next tap retries

@@ -1,6 +1,5 @@
 package com.powerlock.app
 
-import android.window.OnBackInvokedCallback
 import android.app.Activity
 import android.content.Intent
 import android.content.pm.PackageManager
@@ -10,6 +9,7 @@ import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
+import android.util.Log
 import android.view.Gravity
 import android.view.View
 import android.view.ViewGroup
@@ -62,6 +62,7 @@ class MainActivity : Activity() {
                     LockWidget.refresh(this@MainActivity)
                 }
             } catch (e: Exception) {
+                Log.e(TAG, "tick failed", e)
             }
             handler.postDelayed(this, 1000)
         }
@@ -115,10 +116,7 @@ class MainActivity : Activity() {
         frame = FrameLayout(this)
         root = LinearLayout(this)
         root.orientation = LinearLayout.VERTICAL
-        // targetSdk 36: edge-to-edge is enforced, root takes the
-        // system-bar insets as padding (see Ui.applyEdgeToEdge)
-        applyEdgeToEdge(root)
-        registerBackCallback()
+        root.fitsSystemWindows = true
         content = FrameLayout(this)
         navHolder = FrameLayout(this)
         root.addView(content, lp(MATCH, 0, weight = 1f))
@@ -133,6 +131,7 @@ class MainActivity : Activity() {
         go(tab, false)
         Store.kickService(this) // restart the foreground service if it was swiped away
         SiteBlockService.sync(this) // restart the site-block VPN if a lock is running
+        FocusSound.restoreMix(this) // mixer sounds left on before a restart
         Dnd.restoreIfPending(this) // DND access re-granted while no lock runs: unstick the stored mode
         Watchdog.enqueue(this) // safety net: restart the service every 15 min if it dies
         CapsuleAlarms.rescheduleAll(this) // re-arm time-capsule alarms (force-stop cancels them)
@@ -187,6 +186,7 @@ class MainActivity : Activity() {
                             uri, Intent.FLAG_GRANT_READ_URI_PERMISSION
                         )
                     } catch (e: Exception) {
+                        Log.e(TAG, "pdf persistable permission failed", e)
                     }
                     if (!PdfBooks.rememberPendingCopy(this, uri)) {
                         toast(
@@ -208,6 +208,7 @@ class MainActivity : Activity() {
                         Wallpaper.setUri(this, uri)
                         toast(L.t("Wallpaper set", "ওয়ালপেপার দেওয়া হয়েছে"))
                     } catch (e: Exception) {
+                        Log.e(TAG, "wallpaper permission failed", e)
                         toast(L.t("Could not use that photo", "এই ছবিটা ব্যবহার করা যায়নি"))
                     }
                 }
@@ -234,6 +235,7 @@ class MainActivity : Activity() {
             }
             startActivityForResult(intent, REQ_APK_ALLOW)
         } catch (e: Exception) {
+            Log.e(TAG, "apk picker failed", e)
             toast(L.t("Could not open the file picker", "ফাইল বাছাই খোলা যায়নি"))
         }
     }
@@ -272,6 +274,7 @@ class MainActivity : Activity() {
                     }
                 }
             } catch (e: Exception) {
+                Log.e(TAG, "apk allow read failed", e)
             } finally {
                 try { tmp?.delete() } catch (_: Exception) { }
             }
@@ -321,6 +324,7 @@ class MainActivity : Activity() {
             }
             startActivityForResult(intent, REQ_PDF_ADD)
         } catch (e: Exception) {
+            Log.e(TAG, "pdf picker failed", e)
             toast(L.t("Could not open the file picker", "ফাইল বাছাই খোলা যায়নি"))
         }
     }
@@ -335,6 +339,7 @@ class MainActivity : Activity() {
             }
             startActivityForResult(intent, REQ_WALLPAPER)
         } catch (e: Exception) {
+            Log.e(TAG, "wallpaper picker failed", e)
             toast(L.t("Could not open the gallery", "গ্যালারি খোলা যায়নি"))
         }
     }
@@ -378,6 +383,7 @@ class MainActivity : Activity() {
             PdfBooks.cleanupStaleParts(this)
             PdfBooks.takeCopyError(this)?.let { toast(it) }
         } catch (e: Exception) {
+            Log.e(TAG, "pdf resume failed", e)
             pdfCopyWatching = false
         }
     }
@@ -433,6 +439,7 @@ class MainActivity : Activity() {
             if (tab == 1 || tab == 3 || tab == 4) go(tab, false)
             home?.tick()
         } catch (e: Exception) {
+            Log.e(TAG, "permission result handling failed", e)
         }
     }
 
@@ -460,47 +467,13 @@ class MainActivity : Activity() {
         super.onPause()
     }
 
-    private fun handleBack() {
-        if (tab != 0) go(0) else finish()
-    }
-
     /** Build 215 (audit C): Back from any tab goes Home first; Back on Home exits. */
     @Deprecated("Deprecated in Java")
     override fun onBackPressed() {
-        // Pre-Android 13 path only; on 13+ the callback below runs.
-        handleBack()
-    }
-
-    /**
-     * Predictive back (targetSdk 36 on Android 16: onBackPressed is not
-     * called and KEYCODE_BACK is not dispatched). The callback keeps the
-     * exact old behaviour: any tab -> Home first, Home -> exit. Normal
-     * back still works everywhere it worked; nothing new is blocked.
-     */
-    private var backCallback: OnBackInvokedCallback? = null
-
-    private fun registerBackCallback() {
-        if (Build.VERSION.SDK_INT < 33) return
-        try {
-            val cb = OnBackInvokedCallback { handleBack() }
-            backCallback = cb
-            onBackInvokedDispatcher.registerOnBackInvokedCallback(
-                android.window.OnBackInvokedDispatcher.PRIORITY_DEFAULT, cb
-            )
-        } catch (e: Exception) {
-        }
-    }
-
-    private fun unregisterBackCallback() {
-        if (Build.VERSION.SDK_INT < 33) return
-        try {
-            backCallback?.let { onBackInvokedDispatcher.unregisterOnBackInvokedCallback(it) }
-        } catch (_: Exception) { }
-        backCallback = null
+        if (tab != 0) go(0) else super.onBackPressed()
     }
 
     override fun onDestroy() {
-        unregisterBackCallback()
         dismissAllDialogs(this) // build 234 item 45: no leaked windows
         // build 215 (audit C): no ticker/animator outlives the activity
         handler.removeCallbacksAndMessages(null)
@@ -526,10 +499,8 @@ class MainActivity : Activity() {
 
     private fun applyChrome() {
         root.setBackgroundColor(C.bg)
-        // targetSdk 35+: status/navigation bar colours are ignored
-        // (edge-to-edge); applyEdgeToEdge keeps the bars transparent
-        // over this background with light icons.
-        applyEdgeToEdge(root)
+        window.statusBarColor = C.bg
+        window.navigationBarColor = C.bg
     }
 
     /**
@@ -553,6 +524,7 @@ class MainActivity : Activity() {
                 overlay = iv
             }
         } catch (t: Throwable) {
+            Log.e(TAG, "snapshot failed", t)
         }
         change()
         rebuildAll()

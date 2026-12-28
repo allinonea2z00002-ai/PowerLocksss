@@ -5,6 +5,7 @@ import android.app.admin.DevicePolicyManager
 import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
+import android.util.Log
 
 /**
  * Device Admin receiver for the uninstall block. It does nothing on its own:
@@ -18,6 +19,7 @@ import android.content.Intent
  */
 class DeviceAdmin : DeviceAdminReceiver() {
     override fun onEnabled(context: Context, intent: Intent) {
+        Log.e(TAG, "device admin enabled")
         super.onEnabled(context, intent)
     }
 
@@ -44,12 +46,13 @@ class DeviceAdmin : DeviceAdminReceiver() {
     }
 
     override fun onDisabled(context: Context, intent: Intent) {
+        Log.e(TAG, "device admin disabled")
         try {
             if (Store.isActive(context) || Store.isLocProtecting(context)) {
                 L.load(context)
                 val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as android.app.NotificationManager
                 nm.createNotificationChannel(
-                    android.app.NotificationChannel("powerlock_alert", L.t("Boundary alerts", "সীমানা সতর্কতা"), android.app.NotificationManager.IMPORTANCE_DEFAULT)
+                    android.app.NotificationChannel("powerlock_alert", "Boundary alerts", android.app.NotificationManager.IMPORTANCE_DEFAULT)
                 )
                 val nb = android.app.Notification.Builder(context, "powerlock_alert")
                     .setSmallIcon(android.R.drawable.ic_lock_lock)
@@ -59,6 +62,7 @@ class DeviceAdmin : DeviceAdminReceiver() {
                 nm.notify(9, nb.build())
             }
         } catch (e: Exception) {
+            Log.e(TAG, "device admin disabled notify failed", e)
         }
         super.onDisabled(context, intent)
     }
@@ -76,6 +80,7 @@ object UninstallBlock {
         return try {
             dpm(ctx).isAdminActive(component(ctx))
         } catch (e: Exception) {
+            Log.e(TAG, "device admin check failed", e)
             false
         }
     }
@@ -106,6 +111,7 @@ object UninstallBlock {
             dpm(ctx).removeActiveAdmin(component(ctx))
             true
         } catch (e: Exception) {
+            Log.e(TAG, "device admin remove failed", e)
             false
         }
     }

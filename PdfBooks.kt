@@ -16,6 +16,7 @@ import android.os.Looper
 import android.os.ParcelFileDescriptor
 import android.provider.OpenableColumns
 import android.text.TextUtils
+import android.util.Log
 import android.view.GestureDetector
 import android.view.Gravity
 import android.view.MotionEvent
@@ -142,6 +143,7 @@ object PdfBooks {
                 .remove(COPY_ERROR_KEY)
                 .commit()
         } catch (e: Exception) {
+            Log.e(TAG, "pdf pending save failed", e)
         }
     }
 
@@ -162,6 +164,7 @@ object PdfBooks {
             PendingPdf(o.optString("title"), o.optString("file"), o.optInt("pages", 0))
         } catch (e: Exception) {
             backupCorruptJson(Store.settings(ctx), PENDING_BOOK_KEY, raw)
+            Log.e(TAG, "pdf pending read failed", e)
             null
         }
         if (pending == null || pending.fileName.isEmpty()) {
@@ -261,6 +264,7 @@ object PdfBooks {
             // back up its string form instead of crashing/losing it.
             backupCorruptJson(Store.settings(ctx), KEY,
                 raw ?: Store.settings(ctx).all[KEY]?.toString())
+            Log.e(TAG, "pdf books load failed", e)
         }
         return out.filter { it.id.isNotEmpty() && it.fileName.isNotEmpty() }
             .sortedByDescending { it.addedAt }
@@ -286,6 +290,7 @@ object PdfBooks {
             return Store.settings(ctx).edit()
                 .putString(KEY, arr.toString()).commit()
         } catch (e: Exception) {
+            Log.e(TAG, "pdf books save failed", e)
             return false
         }
     }
@@ -314,6 +319,7 @@ object PdfBooks {
             // wrong-type value, crashing out of the catch block.
             backupCorruptJson(Store.settings(ctx), FOLDERS_KEY,
                 raw ?: Store.settings(ctx).all[FOLDERS_KEY]?.toString())
+            Log.e(TAG, "pdf folders load failed", e)
         }
         // Build 238: self-healing - a book whose folder name is
         // missing from the folder list (corrupt JSON, rename
@@ -344,6 +350,7 @@ object PdfBooks {
             return Store.settings(ctx).edit()
                 .putString(FOLDERS_KEY, arr.toString()).commit()
         } catch (e: Exception) {
+            Log.e(TAG, "pdf folder save failed", e)
             return false
         }
     }
@@ -355,6 +362,7 @@ object PdfBooks {
             Store.settings(ctx).edit()
                 .putString(FOLDERS_KEY, arr.toString()).commit()
         } catch (e: Exception) {
+            Log.e(TAG, "pdf folders save failed", e)
             false
         }
     }
@@ -475,6 +483,44 @@ object PdfBooks {
         return removed
     }
 
+    fun pageCountOf(file: File): Int {
+        // Build 213: exact count from the renderer first; the /Count
+        // scan below is only a fallback (it could over/under-count).
+        try {
+            ParcelFileDescriptor.open(file, ParcelFileDescriptor.MODE_READ_ONLY).use { pfd ->
+                PdfRenderer(pfd).use { r -> if (r.pageCount > 0) return r.pageCount }
+            }
+        } catch (e: Exception) {
+            Log.e(TAG, "pdf renderer count failed, falling back", e)
+        }
+        return try {
+            val buf = ByteArray(262_144)
+            val n = FileInputStream(file).use { it.read(buf) }
+            if (n <= 0) return 0
+            val text = String(buf, 0, n, Charsets.ISO_8859_1)
+            var best = 0
+            var i = 0
+            while (true) {
+                val at = text.indexOf("/Count", i)
+                if (at < 0) break
+                var j = at + 6
+                while (j < n && (text[j] == ' ' || text[j] == '\t' || text[j] == '\r' || text[j] == '\n')) j++
+                var v = 0
+                var digits = 0
+                while (j < n && text[j] in '0'..'9') {
+                    v = v * 10 + (text[j] - '0')
+                    j++
+                    digits++
+                }
+                if (digits > 0 && v > best) best = v
+                i = at + 6
+            }
+            best
+        } catch (e: Exception) {
+            Log.e(TAG, "pdf count failed", e)
+            0
+        }
+    }
 
     /**
      * Copies a picked PDF (Storage Access Framework URI) into the app's
@@ -602,6 +648,7 @@ object PdfBooks {
                     PdfRenderer(pfd).use { r -> r.pageCount }
                 }
             } catch (e: Exception) {
+                Log.e(TAG, "pdf validation failed", e)
                 out.delete()
                 lastCopyError = L.t(
                     "This PDF cannot be opened — it may be damaged or password-locked",
@@ -633,6 +680,7 @@ object PdfBooks {
             outFile = null
             pending
         } catch (e: Exception) {
+            Log.e(TAG, "pdf copy failed", e)
             try { outFile?.delete() } catch (_: Exception) { }
             null
         }
@@ -1187,8 +1235,10 @@ fun MainActivity.openPdfReader(book: PdfBook) {
     try {
         PdfReader(this, book).show()
     } catch (e: OutOfMemoryError) {
+        Log.e(TAG, "pdf reader OOM", e)
         toast(L.t("Not enough memory to open this PDF", "মেমরি কম থাকায় এই পিডিএফটি খোলা যায়নি"))
     } catch (e: Exception) {
+        Log.e(TAG, "pdf reader failed", e)
         toast(L.t("Could not open this PDF", "এই পিডিএফটি খোলা যায়নি"))
     }
 }
@@ -2069,6 +2119,7 @@ private class PdfReader(private val act: MainActivity, private val book: PdfBook
                             page.render(bmp, null, null, PdfRenderer.Page.RENDER_MODE_FOR_DISPLAY)
                             result = bmp
                         } catch (oom: OutOfMemoryError) {
+                            Log.e(TAG, "pdf render OOM at 1/$divisor", oom)
                             try { bmp?.recycle() } catch (_: Exception) { }
                             divisor *= 2
                         } catch (e: Exception) {
@@ -2084,6 +2135,7 @@ private class PdfReader(private val act: MainActivity, private val book: PdfBook
                     }
                 }
             } catch (e: Exception) {
+                Log.e(TAG, "pdf render failed", e)
                 null
             }
         }
@@ -2992,10 +3044,12 @@ private class PdfReader(private val act: MainActivity, private val book: PdfBook
             pfd = ParcelFileDescriptor.open(file, ParcelFileDescriptor.MODE_READ_ONLY)
             renderer = PdfRenderer(pfd!!)
         } catch (e: OutOfMemoryError) {
+            Log.e(TAG, "pdf open OOM", e)
             cleanup()
             act.toast(L.t("Not enough memory to open this PDF", "মেমরি কম থাকায় এই পিডিএফটি খোলা যায়নি"))
             return
         } catch (e: Exception) {
+            Log.e(TAG, "pdf open failed", e)
             cleanup()
             act.toast(L.t("Could not open this PDF", "এই পিডিএফটি খোলা যায়নি"))
             return
@@ -3027,10 +3081,12 @@ private class PdfReader(private val act: MainActivity, private val book: PdfBook
         try {
             buildUi()
         } catch (e: OutOfMemoryError) {
+            Log.e(TAG, "pdf reader UI OOM", e)
             cleanup()
             act.toast(L.t("Not enough memory to open this PDF", "মেমরি কম থাকায় এই পিডিএফটি খোলা যায়নি"))
             return
         } catch (e: Exception) {
+            Log.e(TAG, "pdf reader UI failed", e)
             cleanup()
             act.toast(L.t("Could not open this PDF", "এই পিডিএফটি খোলা যায়নি"))
             return

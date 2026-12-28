@@ -10,6 +10,7 @@ import android.content.Context
 import android.content.Intent
 import android.os.Build
 import android.os.SystemClock
+import android.util.Log
 import java.util.Calendar
 
 const val ACTION_SCHEDULE = "com.powerlock.app.SCHEDULE_TICK"
@@ -97,6 +98,7 @@ object Scheduler {
                 am.setWindow(AlarmManager.ELAPSED_REALTIME_WAKEUP, at, 5 * 60_000L, pi)
             }
         } catch (e: Exception) {
+            Log.e(TAG, "untrusted retry arm failed", e)
         }
     }
 
@@ -130,6 +132,7 @@ object Scheduler {
                 am.setWindow(AlarmManager.RTC_WAKEUP, at, 10 * 60_000L, pi)
             }
         } catch (e: Exception) {
+            Log.e(TAG, "reschedule failed", e)
         }
     }
 
@@ -165,6 +168,7 @@ object Scheduler {
                 Store.startSession(ctx, w - now, "schedule")
             }
         } catch (e: Exception) {
+            Log.e(TAG, "onAlarm failed", e)
         }
         reschedule(ctx)
     }
@@ -196,6 +200,7 @@ object Scheduler {
                 am.setWindow(AlarmManager.ELAPSED_REALTIME_WAKEUP, at, 60_000L, pi)
             }
         } catch (e: Exception) {
+            Log.e(TAG, "armSessionEnd failed", e)
         }
     }
 
@@ -204,6 +209,7 @@ object Scheduler {
             val am = ctx.getSystemService(Context.ALARM_SERVICE) as AlarmManager
             am.cancel(sessionEndPending(ctx))
         } catch (e: Exception) {
+            Log.e(TAG, "cancelSessionEnd failed", e)
         }
     }
 }
@@ -222,6 +228,7 @@ class ScheduleReceiver : BroadcastReceiver() {
             }
             Scheduler.onAlarm(context)
         } catch (e: Exception) {
+            Log.e(TAG, "ScheduleReceiver failed", e)
         }
     }
 }
@@ -294,6 +301,7 @@ object MorningReminder {
                 am.setAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, at, pi)
             }
         } catch (e: Exception) {
+            Log.e(TAG, "morning reschedule failed", e)
         }
     }
 
@@ -317,6 +325,7 @@ object MorningReminder {
                 .setContentIntent(open)
             nm.notify(NOTIF_ID, nb.build())
         } catch (e: Exception) {
+            Log.e(TAG, "morning notify failed", e)
         }
         reschedule(ctx)
     }
@@ -328,6 +337,7 @@ class MorningReceiver : BroadcastReceiver() {
             if (!MorningReminder.isOn(context)) return
             MorningReminder.fire(context)
         } catch (e: Exception) {
+            Log.e(TAG, "MorningReceiver failed", e)
         }
     }
 }

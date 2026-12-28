@@ -1,11 +1,23 @@
 package com.powerlock.app
 
+import android.animation.Animator
+import android.animation.AnimatorListenerAdapter
+import android.animation.ValueAnimator
 import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
 import android.content.Context
 import android.content.Intent
+import android.graphics.Canvas
+import android.graphics.Color
+import android.graphics.Paint
+import android.graphics.Path
+import android.graphics.RectF
+import android.graphics.Typeface
+import android.util.Log
+import android.view.View
+import android.view.animation.DecelerateInterpolator
 import org.json.JSONArray
 import org.json.JSONObject
 
@@ -152,6 +164,7 @@ object Routine {
             // (getString itself throws): back up its string form.
             backupCorruptJson(Store.settings(ctx), KEY_TASKS,
                 raw ?: Store.settings(ctx).all[KEY_TASKS]?.toString())
+            Log.e(TAG, "routine tasks read failed", e)
         }
         return out
     }
@@ -168,6 +181,7 @@ object Routine {
             }
             Store.settings(ctx).edit().putString(KEY_TASKS, arr.toString()).apply()
         } catch (e: Exception) {
+            Log.e(TAG, "routine tasks save failed", e)
         }
         // Any edit changes what "today's tasks" means: re-snapshot at once.
         snapshotToday(ctx, list)
@@ -232,6 +246,7 @@ object Routine {
         } catch (e: Exception) {
             backupCorruptJson(Store.settings(ctx), key,
                 raw ?: Store.settings(ctx).all[key]?.toString())
+            Log.e(TAG, "routine $key read failed", e)
         }
         return out
     }
@@ -248,6 +263,7 @@ object Routine {
             }
             Store.settings(ctx).edit().putString(key, obj.toString()).apply()
         } catch (e: Exception) {
+            Log.e(TAG, "routine $key save failed", e)
         }
     }
 
@@ -356,6 +372,7 @@ object Routine {
         } catch (e: Exception) {
             backupCorruptJson(Store.settings(ctx), KEY_SETTLED,
                 raw ?: Store.settings(ctx).all[KEY_SETTLED]?.toString())
+            Log.e(TAG, "routine settled read failed", e)
         }
         return out
     }
@@ -373,6 +390,7 @@ object Routine {
             if (!ok) Store.settings(ctx).edit().putString(KEY_SETTLED, oldRaw).apply()
             ok
         } catch (e: Exception) {
+            Log.e(TAG, "routine settled save failed", e)
             false
         }
     }
@@ -389,6 +407,7 @@ object Routine {
                 Store.settings(ctx).edit().putString(KEY_SETTLED, oldRaw).apply()
             }
         } catch (e: Exception) {
+            Log.e(TAG, "routine settled rollback failed", e)
         }
     }
 
@@ -497,6 +516,7 @@ object Routine {
                 unmarkSettled(ctx, yday)
             }
         } catch (e: Exception) {
+            Log.e(TAG, "routine day-end check failed", e)
         }
     }
 
@@ -533,8 +553,263 @@ object Routine {
                 .setContentIntent(open)
             nm.notify(NOTIF_ID, nb.build())
         } catch (e: Exception) {
+            Log.e(TAG, "routine notify failed", e)
         }
     }
+}
+
+// =====================================================================
+// LUCKY WHEEL — 1 spin per completed lock, max 5 banked. Rewards are
+// cosmetic only: a garden plant, a pet treat, a lucky quote, a fun fact,
+// or a lucky star. NEVER break minutes, NEVER lock time — a reward must
+// not be able to weaken any protection.
+// =====================================================================
+
+/** One wheel segment: short labels, so the text fits inside its slice. */
+data class WheelReward(
+    val id: String,
+    val color: Int,
+    val labelEn: String,
+    val labelBn: String
+)
+
+object LuckyWheel {
+    /** Spins stop banking here: complete locks to earn more, spin to spend. */
+    const val MAX_BANKED = 5
+    private const val KEY_SPINS = "wheel_spins"
+    private const val KEY_SEEN = "wheel_seen"
+    private const val KEY_STARS = "wheel_stars"
+    private const val KEY_LAST = "wheel_last"
+
+    val REWARDS = listOf(
+        WheelReward("flower", Color.parseColor("#F472B6"), "Flower", "ফুল"),
+        WheelReward("treat", Color.parseColor("#FBBF24"), "Treat", "ট্রিট"),
+        WheelReward("quote", Color.parseColor("#38BDF8"), "Quote", "উক্তি"),
+        WheelReward("fact", Color.parseColor("#A78BFA"), "Fact", "তথ্য"),
+        WheelReward("bush", Color.parseColor("#2E9E5B"), "Bush", "ঝোপ"),
+        WheelReward("star", Color.parseColor("#FF9F43"), "Star", "তারা")
+    )
+
+    private val LUCKY_LINES = listOf(
+        Pair(
+            "A small step today is a big journey tomorrow.",
+            "আজকের ছোট পদক্ষেপ, কালকের বড় যাত্রা।"
+        ),
+        Pair(
+            "Luck favours the focused.",
+            "ভাগ্য ফোকাস করা মানুষের পক্ষে থাকে।"
+        ),
+        Pair(
+            "Your future self is already proud of you.",
+            "তোমার ভবিষ্যতের তুমি ইতিমধ্যে তোমাকে নিয়ে গর্বিত।"
+        ),
+        Pair(
+            "Calm is a superpower — you are building it daily.",
+            "শান্ত থাকা একটা সুপারপাওয়ার — তুমি প্রতিদিন তা গড়ছো।"
+        ),
+        Pair(
+            "The best time to focus was yesterday. The second best is now.",
+            "ফোকাস করার সেরা সময় ছিল গতকাল। দ্বিতীয় সেরা এখন।"
+        ),
+        Pair(
+            "Every lock is a promise you kept to yourself.",
+            "প্রতিটি লক নিজের কাছে রাখা একটা প্রতিশ্রুতি।"
+        )
+    )
+
+    /** Spins banked right now. Syncs first: every completed lock since the
+     * last sync earns one spin, up to the cap. Old locks backfill at once. */
+    fun spinsAvailable(ctx: Context): Int {
+        val st = Store.settings(ctx)
+        val completed = Store.focusStats(ctx).completed
+        var seen = st.getInt(KEY_SEEN, 0)
+        val banked = st.getInt(KEY_SPINS, 0)
+        // Build 217 (audit C): completed went backwards (history reset) —
+        // reset seen too, or no new spin would ever bank until completed
+        // climbed past the old seen value.
+        val reset = completed < seen
+        if (reset) seen = completed
+        val add = (completed - seen).coerceAtLeast(0)
+        val total = (banked + add).coerceAtMost(MAX_BANKED)
+        if (reset || add > 0 || total != banked) {
+            st.edit().putInt(KEY_SEEN, completed).putInt(KEY_SPINS, total).apply()
+        }
+        return total
+    }
+
+    /** Spends one banked spin. Returns false when none is left. */
+    fun useSpin(ctx: Context): Boolean {
+        val n = spinsAvailable(ctx)
+        if (n <= 0) return false
+        Store.settings(ctx).edit().putInt(KEY_SPINS, n - 1).apply()
+        return true
+    }
+
+    /** Refund a spin spent at start when animation was cancelled. */
+    fun refundSpin(ctx: Context) {
+        val n = spinsAvailable(ctx)
+        Store.settings(ctx).edit().putInt(KEY_SPINS, (n + 1).coerceAtMost(MAX_BANKED)).apply()
+    }
+
+    /** Lucky stars won so far (cosmetic counter). */
+    fun stars(ctx: Context): Int = Store.settings(ctx).getInt(KEY_STARS, 0)
+
+    /** Last reward: reward id + time won, or null when never spun. */
+    fun lastReward(ctx: Context): Pair<String, Long>? {
+        return try {
+            val raw = Store.settings(ctx).getString(KEY_LAST, null) ?: return null
+            val o = JSONObject(raw)
+            Pair(o.getString("id"), o.getLong("t"))
+        } catch (e: Exception) {
+            backupCorruptJson(Store.settings(ctx), KEY_LAST, rawPrefValue(Store.settings(ctx), KEY_LAST))
+            null
+        }
+    }
+
+    /**
+     * Applies a reward and returns the line shown in the result dialog.
+     * Every effect is isolated to its own feature: a garden plant (via
+     * Garden.addBonus, which never touches lock plants), a pet treat
+     * (a feeding that does not reset the meal cooldown), a lucky star
+     * counter, or text only (quote / fun fact).
+     */
+    fun applyReward(ctx: Context, reward: WheelReward): String {
+        var gardenFull = false
+        try {
+            when (reward.id) {
+                // Build 217 (audit C): a full garden adds nothing — the
+                // result line below must not claim a plant bloomed.
+                "flower" -> gardenFull = !Garden.addBonus(ctx, "flower")
+                "bush" -> gardenFull = !Garden.addBonus(ctx, "bush")
+                "treat" -> Pet.treat(ctx)
+                "star" -> {
+                    val st = Store.settings(ctx)
+                    st.edit().putInt(KEY_STARS, st.getInt(KEY_STARS, 0) + 1).apply()
+                }
+                else -> { /* quote + fact are text only; shown in the dialog */ }
+            }
+            val o = JSONObject()
+            o.put("id", reward.id)
+            o.put("t", System.currentTimeMillis())
+            Store.settings(ctx).edit().putString(KEY_LAST, o.toString()).apply()
+        } catch (e: Exception) {
+            Log.e(TAG, "wheel reward failed", e)
+        }
+        if (gardenFull) {
+            return L.t(
+                "Your garden is full (" + Garden.MAX + " plants), so this one could not be planted.",
+                "তোমার বাগান ভরে গেছে (" + L.num(Garden.MAX.toString()) + "টি গাছ), তাই এটা লাগানো গেল না।"
+            )
+        }
+        return when (reward.id) {
+            "flower" -> L.t("A new flower blooms in your garden!", "তোমার বাগানে একটা নতুন ফুল ফুটল!")
+            "bush" -> L.t("A new bush grows in your garden!", "তোমার বাগানে একটা নতুন ঝোপ গজাল!")
+            "treat" -> L.t("Mimi got a tasty treat!", "মিমি একটা মজার ট্রিট পেল!")
+            "star" -> L.t("A lucky star is yours now.", "একটা ভাগ্যের তারা এখন তোমার।")
+            "fact" -> FunFacts.next(ctx)
+            else -> {
+                val q = LUCKY_LINES.random()
+                L.t(q.first, q.second)
+            }
+        }
+    }
+}
+
+// =====================================================================
+// FOCUS JOURNEY — Dhaka to Cox's Bazar, 400 km. Progress is cumulative
+// travelled distance from the route plumbing (Store.distanceForDay).
+// Each day's distance is counted once; days pruned from the 30-day
+// route store are banked, so progress is never lost.
+// =====================================================================
+
+/** One stop on the road to Cox's Bazar, at [km] from Dhaka. */
+data class JourneyStop(val km: Int, val nameEn: String, val nameBn: String)
+
+object Journey {
+    /** Dhaka to Cox's Bazar by road, in kilometres. */
+    const val TOTAL_KM = 400
+    private const val KEY_DAYS = "journey_days"
+    private const val KEY_BANKED = "journey_banked_m"
+
+    val STOPS = listOf(
+        JourneyStop(0, "Dhaka", "ঢাকা"),
+        JourneyStop(20, "Narayanganj", "নারায়ণগঞ্জ"),
+        JourneyStop(55, "Daudkandi", "দাউদকান্দি"),
+        JourneyStop(100, "Cumilla", "কুমিল্লা"),
+        JourneyStop(160, "Feni", "ফেনী"),
+        JourneyStop(250, "Chattogram", "চট্টগ্রাম"),
+        JourneyStop(275, "Patiya", "পটিয়া"),
+        JourneyStop(330, "Chakaria", "চকরিয়া"),
+        JourneyStop(400, "Cox's Bazar", "কক্সবাজার")
+    )
+
+    /** Total travelled distance in km. Syncs first: today's distance is
+     * re-read (it still grows), past days are frozen once counted, and
+     * days pruned from route storage move their metres into the bank. */
+    fun totalKm(ctx: Context): Double {
+        try {
+            val st = Store.settings(ctx)
+            val days = Store.routeDays(ctx).toSet()
+            val obj = try {
+                JSONObject(st.getString(KEY_DAYS, "{}"))
+            } catch (e: Exception) {
+                backupCorruptJson(st, KEY_DAYS, rawPrefValue(st, KEY_DAYS))
+                JSONObject()
+            }
+            var banked = st.getLong(KEY_BANKED, 0L)
+            var changed = false
+            // Days gone from route storage: bank their distance, drop them.
+            val keys = ArrayList<String>()
+            val it = obj.keys()
+            while (it.hasNext()) keys.add(it.next())
+            for (k in keys) {
+                if (k !in days) {
+                    banked += obj.optLong(k, 0L)
+                    obj.remove(k)
+                    changed = true
+                }
+            }
+            // Count each stored day once; only today can still grow.
+            val today = Store.realDayKey(ctx, 0)
+            val yesterday = Store.realDayKey(ctx, 1)
+            for (d in days) {
+                // Build 175: yesterday may have been counted mid-day and
+                // then frozen partial - recount it once complete
+                if (d != today && d != yesterday && obj.has(d)) continue
+                // Build 217 (audit C): today/yesterday are re-read and
+                // overwritten — never let a re-read shrink a day's
+                // counted distance (route pruning, clock change).
+                val m = maxOf(obj.optLong(d, 0L), Store.distanceForDay(ctx, d).toLong())
+                if (obj.optLong(d, -1L) != m) {
+                    obj.put(d, m)
+                    changed = true
+                }
+            }
+            if (changed) {
+                st.edit().putString(KEY_DAYS, obj.toString()).putLong(KEY_BANKED, banked).apply()
+            }
+            var total = banked
+            val it2 = obj.keys()
+            while (it2.hasNext()) total += obj.optLong(it2.next(), 0L)
+            return total / 1000.0
+        } catch (e: Exception) {
+            Log.e(TAG, "journey sync failed", e)
+            return 0.0
+        }
+    }
+
+    /**
+     * Km as shown to the user: floored to 0.1 and capped at the total,
+     * so 399.96 km reads "399.9 / 400" — never "400.0" before arrival.
+     */
+    fun displayKm(km: Double): Double =
+        minOf(Math.floor(km.coerceAtLeast(0.0) * 10.0) / 10.0, TOTAL_KM.toDouble())
+
+    /** Stops already reached at [km]. */
+    fun reached(km: Double): List<JourneyStop> = STOPS.filter { km >= it.km }
+
+    /** The next stop ahead, or null at the destination. */
+    fun nextStop(km: Double): JourneyStop? = STOPS.firstOrNull { km < it.km }
 }
 
 // =====================================================================
@@ -584,4 +859,187 @@ object MiniGames {
 // (no image assets).
 // =====================================================================
 
+/** The lucky wheel: one coloured segment per reward, with a fixed pointer
+ * at the top. Spins with a decelerating animation and lands exactly on
+ * a chosen segment. */
+class WheelView(ctx: Context, private val rewards: List<WheelReward>) : View(ctx) {
+    private val p = Paint(Paint.ANTI_ALIAS_FLAG)
+    private val textP = Paint(Paint.ANTI_ALIAS_FLAG)
+    private var wheelAngle = 0f
+    private var animator: ValueAnimator? = null
 
+    val isSpinning: Boolean get() = animator?.isRunning == true
+
+    override fun onDetachedFromWindow() {
+        animator?.cancel()
+        super.onDetachedFromWindow()
+    }
+
+    /**
+     * Segment index under the top pointer for a wheel angle. Segments
+     * start at the top and run clockwise, so rotating the wheel by
+     * [angle] moves segment 0's start [angle] clockwise, and the pointer
+     * sees segment floor((360 - angle mod 360) / 60).
+     */
+    private fun segmentAt(angle: Float): Int {
+        val norm = ((360f - (angle % 360f)) % 360f + 360f) % 360f
+        return (norm / 60f).toInt().coerceIn(0, rewards.size - 1)
+    }
+
+    /** Wheel angle (mod 360) whose pointer lands on the centre of [segment]. */
+    private fun angleFor(segment: Int): Float {
+        return ((330f - segment * 60f) % 360f + 360f) % 360f
+    }
+
+    /**
+     * Spins the wheel and lands on [target]. [onEnd] runs on the UI thread
+     * when the wheel stops. Ignored while already spinning; if the view is
+     * detached mid-spin the animation cancels and [onEnd] never runs, so
+     * no reward is granted for a spin the user never saw land.
+     */
+    fun spinTo(target: Int, onCancel: () -> Unit = {}, onEnd: () -> Unit) {
+        if (isSpinning) return
+        val t = target.coerceIn(0, rewards.size - 1)
+        val start = wheelAngle
+        val targetMod = angleFor(t)
+        val curMod = ((start % 360f) + 360f) % 360f
+        val delta = ((targetMod - curMod) % 360f + 360f) % 360f
+        val end = start + 5 * 360f + delta
+        val anim = ValueAnimator.ofFloat(start, end)
+        anim.duration = 4000
+        anim.interpolator = DecelerateInterpolator()
+        anim.addUpdateListener {
+            wheelAngle = it.animatedValue as Float
+            invalidate()
+        }
+        // Build 217 (audit C): cancel() fires onAnimationCancel AND then
+        // onAnimationEnd — without this guard a cancelled spin refunded
+        // the spin and still granted the reward. Exactly one of
+        // onCancel / onEnd may run.
+        var settled = false
+        anim.addListener(object : AnimatorListenerAdapter() {
+            override fun onAnimationEnd(animation: Animator) {
+                if (settled) return
+                settled = true
+                // Normalise to the same visual position (segmentAt checks out:
+                // the pointer now sits on the target segment's centre).
+                wheelAngle = ((end % 360f) + 360f) % 360f
+                invalidate()
+                animator = null
+                // Landed somewhere unexpected: refund like a cancel
+                // instead of silently keeping the spent spin.
+                if (segmentAt(wheelAngle) == t) onEnd() else onCancel()
+            }
+
+            override fun onAnimationCancel(animation: Animator) {
+                if (settled) return
+                settled = true
+                animator = null
+                onCancel()
+            }
+        })
+        animator = anim
+        anim.start()
+    }
+
+    override fun onDraw(cv: Canvas) {
+        super.onDraw(cv)
+        val w = width.toFloat()
+        val h = height.toFloat()
+        if (w <= 0f || h <= 0f) return
+        val cx = w / 2f
+        val cy = h / 2f
+        val r = minOf(w, h) / 2f - 8f
+        if (r <= 0f) return
+        val oval = RectF(cx - r, cy - r, cx + r, cy + r)
+        cv.save()
+        cv.rotate(wheelAngle, cx, cy)
+        // segments
+        p.style = Paint.Style.FILL
+        for (i in rewards.indices) {
+            p.color = rewards[i].color
+            cv.drawArc(oval, -90f + i * 60f, 60f, true, p)
+        }
+        // dividers
+        p.color = Color.parseColor("#0A1510")
+        p.style = Paint.Style.STROKE
+        p.strokeWidth = 3f
+        for (i in rewards.indices) {
+            val a = Math.toRadians((-90 + i * 60).toDouble())
+            cv.drawLine(cx, cy, cx + (Math.cos(a) * r).toFloat(), cy + (Math.sin(a) * r).toFloat(), p)
+        }
+        // labels, centred in each segment (short labels fit horizontally)
+        textP.color = Color.parseColor("#0A1510")
+        textP.textSize = r * 0.15f
+        textP.textAlign = Paint.Align.CENTER
+        textP.typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
+        for (i in rewards.indices) {
+            val mid = Math.toRadians((-90 + i * 60 + 30).toDouble())
+            val tx = cx + (Math.cos(mid) * r * 0.62f).toFloat()
+            val ty = cy + (Math.sin(mid) * r * 0.62f).toFloat() + textP.textSize * 0.35f
+            cv.drawText(L.t(rewards[i].labelEn, rewards[i].labelBn), tx, ty, textP)
+        }
+        cv.restore()
+        // rim
+        p.style = Paint.Style.STROKE
+        p.color = Color.parseColor("#F2FBF6")
+        p.strokeWidth = 5f
+        cv.drawCircle(cx, cy, r, p)
+        // hub
+        p.style = Paint.Style.FILL
+        p.color = C.primary
+        cv.drawCircle(cx, cy, r * 0.12f, p)
+        // pointer, fixed at the top
+        p.color = Color.parseColor("#F2FBF6")
+        val pw = r * 0.10f
+        val ph = r * 0.16f
+        val ptr = Path()
+        ptr.moveTo(cx - pw, cy - r - 4f)
+        ptr.lineTo(cx + pw, cy - r - 4f)
+        ptr.lineTo(cx, cy - r + ph)
+        ptr.close()
+        cv.drawPath(ptr, p)
+    }
+}
+
+/** The Dhaka to Cox's Bazar route: a horizontal track with a dot per stop
+ * and a gold marker at the current position. */
+class JourneyTrackView(ctx: Context, private val km: Double) : View(ctx) {
+    private val p = Paint(Paint.ANTI_ALIAS_FLAG)
+
+    override fun onDraw(cv: Canvas) {
+        super.onDraw(cv)
+        val w = width.toFloat()
+        val h = height.toFloat()
+        if (w <= 0f || h <= 0f) return
+        val pad = w * 0.04f
+        val x0 = pad
+        val x1 = w - pad
+        val y = h * 0.5f
+        fun xFor(stopKm: Int): Float =
+            x0 + (x1 - x0) * (stopKm.toFloat() / Journey.TOTAL_KM)
+        // track
+        p.style = Paint.Style.STROKE
+        p.strokeWidth = h * 0.06f
+        p.strokeCap = Paint.Cap.ROUND
+        p.color = C.card2
+        cv.drawLine(x0, y, x1, y, p)
+        // travelled part
+        val prog = (km / Journey.TOTAL_KM).coerceIn(0.0, 1.0).toFloat()
+        p.color = C.primary
+        cv.drawLine(x0, y, x0 + (x1 - x0) * prog, y, p)
+        // stops
+        p.style = Paint.Style.FILL
+        for (s in Journey.STOPS) {
+            val reached = km >= s.km
+            p.color = if (reached) C.primary else C.muted
+            cv.drawCircle(xFor(s.km), y, h * 0.10f, p)
+        }
+        // you-are-here marker
+        val mx = x0 + (x1 - x0) * prog
+        p.color = Color.parseColor("#FFD66B")
+        cv.drawCircle(mx, y, h * 0.16f, p)
+        p.color = Color.parseColor("#0A1510")
+        cv.drawCircle(mx, y, h * 0.07f, p)
+    }
+}
