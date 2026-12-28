@@ -28,9 +28,6 @@ import android.view.accessibility.AccessibilityEvent
 import android.view.accessibility.AccessibilityNodeInfo
 import android.widget.LinearLayout
 import java.net.IDN
-import java.text.SimpleDateFormat
-import java.util.Date
-import java.util.Locale
 
 /**
  * Power menu protection engine (event driven, no polling).
@@ -70,13 +67,6 @@ class PowerBlockService : AccessibilityService() {
     companion object {
         // Build 205 (audit B): crash handler installed once per process.
         @Volatile var crashCatcherInstalledStatic = false
-        /** Diagnostic log: what the service sees on reels screens. Read by the
-         * Protection screen's Diagnostic card. Capped at 120 lines. */
-        val debugLog = mutableListOf<String>()
-
-        /** Plain-language summary of the same scans (2 lines per scan), shown
-         * in the Diagnostic card so it reads simply. Capped at 60 lines. */
-        val debugSummary = mutableListOf<String>()
 
     }
 
@@ -185,7 +175,6 @@ class PowerBlockService : AccessibilityService() {
 
 
     private var lastAppBlockAction = 0L
-    private var lastDebugScan = 0L
     private var lastReelsBack = 0L // cooldown after a reels Back (the close animation)
     private var lastMsgAction = 0L
 
@@ -2175,7 +2164,7 @@ class PowerBlockService : AccessibilityService() {
 
     /**
      * Build 151: dedicated fast path for the Accessibility service
-     * details page (Settings → Accessibility → PowerLock 2) — the
+     * details page (Settings → Accessibility → PowerLock) — the
      * master kill-switch. [onGuarded] is gated on the app-settings
      * guard snapshot and waits 300 ms between HOME presses, so a fast
      * tap can switch the service off; this path runs whenever ANY lock
@@ -3075,7 +3064,7 @@ class PowerBlockService : AccessibilityService() {
     ): Boolean {
         val type = e.eventType
         // Build 245: long-press on our own launcher icon. The event
-        // text/description carries the icon label ("PowerLock 2").
+        // text/description carries the icon label ("PowerLock").
         // service_config now requests typeViewLongClicked - before,
         // this event never reached the service at all.
         if (type == AccessibilityEvent.TYPE_VIEW_LONG_CLICKED) {
@@ -3096,7 +3085,7 @@ class PowerBlockService : AccessibilityService() {
             val lpNorm = normaliseName(lpText.toString())
             // Own icon first, no label-cache rebuild on the race path.
             val lpLabels = if (lpNorm.contains("powerlock")) {
-                mapOf(packageName to "PowerLock 2")
+                mapOf(packageName to "PowerLock")
             } else {
                 uninstallProtectLabels()
             }
@@ -4590,7 +4579,7 @@ class PowerBlockService : AccessibilityService() {
         collectVisibleText(root, sb)
         if (sb.isEmpty()) return
         val pageText = normaliseName(sb.toString())
-        // The app's own label on the page ("PowerLock 2" -> "powerlock2").
+        // The app's own label on the page ("PowerLock" -> "powerlock2").
         if (!pageText.contains("powerlock")) return
         // One of the dangerous actions on the App info page (English, plus
         // Bengali where Settings shows it): Clear storage / Clear data /
@@ -4635,7 +4624,7 @@ class PowerBlockService : AccessibilityService() {
         Extra.logAttempt(this, "appdata", pkg, "App info")
         limitBlockActive = true
         try {
-            showBlockOverlay(pkg, L.t("App settings are blocked during a lock", "লক চলাকালীন অ্যাপ সেটিংস ব্লক করা আছে"), "PowerLock 2", guard = true)
+            showBlockOverlay(pkg, L.t("App settings are blocked during a lock", "লক চলাকালীন অ্যাপ সেটিংস ব্লক করা আছে"), "PowerLock", guard = true)
         } catch (ex: Exception) {
             pressBackForWindow(rootWindowId(root))
             return
@@ -5727,7 +5716,7 @@ class PowerBlockService : AccessibilityService() {
             showBlockOverlay(
                 fg,
                 L.t("This site is blocked while the lock runs", "লক চলাকালীন এই সাইট ব্লক করা আছে"),
-                titleOverride = domain, guard = true
+                guard = true
             )
             scheduleBlockOverlayHide()
             // navigate away from the blocked page: Android has no API to
@@ -7138,12 +7127,6 @@ class PowerBlockService : AccessibilityService() {
             stampGuardScan("reels", pkg, wid)
         }
         val detected = looksLikeReels(e, rootOverride)
-        // diagnostic: every 3s, record what the service actually sees on this
-        // screen, so a missed block can be traced instead of guessed
-        if (now - lastDebugScan >= 3000) {
-            lastDebugScan = now
-            debugScanReels(e.packageName?.toString() ?: "?", e, detected)
-        }
         if (!detected) return
         if (now - lastAppBlockAction < 500) {
             scheduleGuardRecheck("reels", pkg, wid,
@@ -7165,124 +7148,6 @@ class PowerBlockService : AccessibilityService() {
         // Batch 1 (item 13): reels in the non-focused pane/PiP -
         // Back would hit the focused app, so Home/dismiss instead.
         pressBackForPkg(e.packageName?.toString())
-    }
-
-    /**
-     * Diagnostic: records what the service actually sees on a reels app's
-     * screen — which signals are present (marker text, counts, action labels,
-     * viewer view IDs) and how many nodes were scanned. Written to
-     * [debugLog], shown in the Protection screen's Diagnostic card. The log
-     * is capped so it never grows without bound.
-     */
-    private fun debugScanReels(pkg: String, e: AccessibilityEvent, detected: Boolean) {
-        val lines = mutableListOf<String>()
-        val time = SimpleDateFormat("HH:mm:ss", Locale.US).format(Date())
-        lines.add("[$time] $pkg detected=$detected event=${e.eventType} cls=${e.className}")
-        val countRe = Regex("^[0-9,]+(\\.[0-9]+)?[km]?$")
-        val roots = mutableListOf<AccessibilityNodeInfo>()
-        try {
-            val wins = windows ?: emptyList()
-            for (w in wins) {
-                try { w.root?.let { roots.add(it) } } catch (_: Exception) { }
-            }
-            lines.add("  windows=${roots.size}")
-            var total = 0
-            val markers = mutableListOf<String>()
-            val counts = mutableListOf<String>()
-            val actions = mutableListOf<String>()
-            val viewIds = mutableListOf<String>()
-            for (root in roots.asReversed()) {
-                val stack = ArrayDeque<AccessibilityNodeInfo>()
-                stack.add(root)
-                var used = 0
-                while (stack.isNotEmpty() && used < 800) {
-                    val n = stack.removeFirst()
-                    used++
-                    total++
-                    try {
-                        val lt = (n.text?.toString() ?: "").lowercase()
-                        val lc = (n.contentDescription?.toString() ?: "").lowercase()
-                        val cls = n.className?.toString() ?: ""
-                        if (reelsMarkersLower.any { lt.contains(it) || lc.contains(it) }) {
-                            if (markers.size < 5) {
-                                val r = Rect()
-                                n.getBoundsInScreen(r)
-                                // build 215 (audit C): never store screen text -
-                                // only its length/kind, so the log is safe to share
-                                markers.add("marker cls=$cls tLen=${lt.length} cdLen=${lc.length} sel=${n.isSelected} chk=${n.isChecked} b=(${r.left},${r.top}-${r.right},${r.bottom})")
-                            }
-                        }
-                        if (countRe.matches(lt)) {
-                            if (counts.size < 8) {
-                                val r = Rect()
-                                n.getBoundsInScreen(r)
-                                counts.add("count len=${lt.length} b=(${r.left},${r.top}-${r.right},${r.bottom})")
-                            }
-                        }
-                        val label = lt.trim().ifEmpty { lc.trim() }
-                        if (label.startsWith("like") || label.startsWith("comment") || label.startsWith("share")) {
-                            if (actions.size < 8) {
-                                val r = Rect()
-                                n.getBoundsInScreen(r)
-                                val kind = when {
-                                    label.startsWith("like") -> "like"
-                                    label.startsWith("comment") -> "comment"
-                                    else -> "share"
-                                }
-                                actions.add("action kind=$kind len=${label.length} b=(${r.left},${r.top}-${r.right},${r.bottom})")
-                            }
-                        }
-                        val vid = n.viewIdResourceName ?: ""
-                        if (vid.isNotEmpty() && (vid.contains("viewer") || vid.contains("player")) && reelsMarkersLower.any { vid.contains(it) }) {
-                            if (viewIds.size < 5) viewIds.add("viewId len=${vid.length}")
-                        }
-                        for (i in 0 until n.childCount) {
-                            try { n.getChild(i)?.let { stack.add(it) } } catch (_: Exception) { }
-                        }
-                    } catch (_: Exception) {
-                    } finally {
-                        if (n !== root) {
-                            try { n.recycle() } catch (_: Exception) { }
-                        }
-                    }
-                }
-                while (stack.isNotEmpty()) {
-                    val x = stack.removeFirst()
-                    if (x !== root) {
-                        try { x.recycle() } catch (_: Exception) { }
-                    }
-                }
-            }
-            lines.add("  nodes=$total markers=${markers.size} counts=${counts.size} actions=${actions.size} viewIds=${viewIds.size}")
-            markers.forEach { lines.add("  $it") }
-            counts.forEach { lines.add("  $it") }
-            actions.forEach { lines.add("  $it") }
-            viewIds.forEach { lines.add("  $it") }
-            // plain-language summary (2 lines per scan) for the Diagnostic card
-            val label = try {
-                val ai = packageManager.getApplicationInfo(pkg, 0)
-                packageManager.getApplicationLabel(ai).toString()
-            } catch (_: Exception) {
-                pkg
-            }
-            val status = if (detected) L.t("Reels detected ✓", "রিলস ধরা পড়েছে ✓") else L.t("Reels not detected ✗", "রিলস ধরা পড়েনি ✗")
-            debugSummary.add("[${time.take(5)}] $label — $status")
-            debugSummary.add(
-                "  " + L.t("Reels text", "Reels লেখা") + ": ${markers.size} • " +
-                    L.t("counts", "সংখ্যা") + ": ${counts.size} • " +
-                    L.t("buttons", "বোতাম") + ": ${actions.size} • " +
-                    L.t("viewer", "ভিউয়ার") + ": " + if (viewIds.isNotEmpty()) L.t("yes", "আছে") else L.t("no", "নেই")
-            )
-            while (debugSummary.size > 30) debugSummary.removeAt(0)
-        } catch (ex: Exception) {
-            lines.add("  debug error: ${ex.message}")
-        } finally {
-            for (r in roots) {
-                try { r.recycle() } catch (_: Exception) { }
-            }
-        }
-        debugLog.addAll(lines)
-        while (debugLog.size > 60) debugLog.removeAt(0)
     }
 
     /**
@@ -7899,7 +7764,7 @@ class PowerBlockService : AccessibilityService() {
         root.setBackgroundColor(Color.argb(245, 8, 16, 12))
         root.isClickable = true
         root.addView(IconView(this, Ic.SHIELD, C.primary), lp(dp(84), dp(84)))
-        val title = tv(L.t("PowerLock 2 is active", "PowerLock 2 সক্রিয়"), 24f, C.text, 1)
+        val title = tv(L.t("PowerLock is active", "PowerLock সক্রিয়"), 24f, C.text, 1)
         title.gravity = Gravity.CENTER
         root.addView(title, lp(WRAP, WRAP, t = dp(16)))
         val sub = tv("", 15f, C.muted)

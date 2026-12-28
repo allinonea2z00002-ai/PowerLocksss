@@ -102,10 +102,9 @@ class KeywordListActivity : Activity() {
 
         val root = LinearLayout(this)
         root.orientation = LinearLayout.VERTICAL
-        root.fitsSystemWindows = true
         root.setBackgroundColor(C.bg)
-        window.statusBarColor = C.bg
-        window.navigationBarColor = C.bg
+        // targetSdk 36 edge-to-edge (see Ui.applyEdgeToEdge)
+        applyEdgeToEdge(root)
 
         val header = LinearLayout(this)
         header.orientation = LinearLayout.HORIZONTAL

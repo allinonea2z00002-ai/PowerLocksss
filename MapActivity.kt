@@ -1,5 +1,7 @@
 package com.powerlock.app
 
+import android.window.OnBackInvokedCallback
+import android.os.Build
 import android.Manifest
 import android.app.Activity
 import android.content.pm.PackageManager
@@ -118,6 +120,10 @@ class MapActivity : Activity() {
         /** Build 171: remember the map style across visits. */
         @JavascriptInterface
         fun onStyleChanged(mode: String) {
+            // Whitelist: only known style names are stored, so a bad
+            // script can never plant a value that later gets spliced
+            // into evaluateJavascript on restore.
+            if (mode != "positron" && mode != "satellite" && mode != "osm") return
             try {
                 Store.settings(this@MapActivity).edit().putString("map_style", mode).apply()
                 satOn = mode == "satellite"
@@ -141,6 +147,10 @@ class MapActivity : Activity() {
         root.orientation = LinearLayout.VERTICAL
         root.setBackgroundColor(C.bg)
         setContentView(root)
+        // targetSdk 36 edge-to-edge: header/panel stay clear of the
+        // status and navigation bars (see Ui.applyEdgeToEdge)
+        applyEdgeToEdge(root)
+        registerBackCallback()
 
         // header: back + title + my-location
         val head = LinearLayout(this)
@@ -204,7 +214,7 @@ class MapActivity : Activity() {
                 sentRoutePts = emptyList()
                 // Build 171: restore the remembered map style
                 val savedStyle = Store.settings(this@MapActivity).getString("map_style", "positron")
-                if (savedStyle != null && savedStyle != "positron") {
+                if (savedStyle == "satellite" || savedStyle == "osm") {
                     try { web.evaluateJavascript("setStyleMode('$savedStyle');", null) } catch (_: Exception) { }
                 }
                 for (js in pendingJs) {
@@ -420,6 +430,12 @@ class MapActivity : Activity() {
     }
 
     override fun onDestroy() {
+        if (Build.VERSION.SDK_INT >= 33) {
+            try {
+                backCallback?.let { onBackInvokedDispatcher.unregisterOnBackInvokedCallback(it) }
+            } catch (_: Exception) { }
+            backCallback = null
+        }
         dismissAllDialogs(this) // build 234 item 45
         handler.removeCallbacks(tick)
         try {
@@ -429,8 +445,33 @@ class MapActivity : Activity() {
         super.onDestroy()
     }
 
+    /** Back: map history first, then leave — same as before. */
+    private fun handleBack() {
+        if (::web.isInitialized && web.canGoBack()) web.goBack() else finish()
+    }
+
+    @Deprecated("Deprecated in Java")
     override fun onBackPressed() {
-        if (web.canGoBack()) web.goBack() else super.onBackPressed()
+        // Pre-Android 13 path only; on 13+ the callback below runs.
+        handleBack()
+    }
+
+    /**
+     * Predictive back (targetSdk 36 on Android 16: onBackPressed is not
+     * called). Registered in onCreate after the WebView exists.
+     */
+    private var backCallback: OnBackInvokedCallback? = null
+
+    private fun registerBackCallback() {
+        if (Build.VERSION.SDK_INT < 33) return
+        try {
+            val cb = OnBackInvokedCallback { handleBack() }
+            backCallback = cb
+            onBackInvokedDispatcher.registerOnBackInvokedCallback(
+                android.window.OnBackInvokedDispatcher.PRIORITY_DEFAULT, cb
+            )
+        } catch (e: Exception) {
+        }
     }
 
     override fun onRequestPermissionsResult(code: Int, perms: Array<String>, res: IntArray) {

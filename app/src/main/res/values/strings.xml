@@ -1,0 +1,4 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="accessibility_service_description">PowerLock watches screen and app changes only to block the apps, sites, keywords and uninstall attempts you chose, during a lock you started yourself. What it sees stays on your phone: PowerLock has no account, no ads and no server of its own.</string>
+</resources>

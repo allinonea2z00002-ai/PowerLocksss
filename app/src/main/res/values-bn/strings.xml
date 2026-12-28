@@ -1,0 +1,4 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="accessibility_service_description">PowerLock শুধু আপনার বেছে নেওয়া অ্যাপ, সাইট, keyword আর uninstall আটকানোর জন্য screen ও অ্যাপ বদল দেখে, তাও শুধু আপনার নিজের শুরু করা lock চলার সময়। যা দেখে তা আপনার ফোনেই থাকে: PowerLock-এর কোনো account, বিজ্ঞাপন বা নিজের server নেই।</string>
+</resources>

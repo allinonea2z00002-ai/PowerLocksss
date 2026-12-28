@@ -80,7 +80,7 @@ class KeepAliveService : Service() {
     private fun minimalNotification(): Notification =
         Notification.Builder(this, "powerlock")
             .setSmallIcon(android.R.drawable.ic_lock_lock)
-            .setContentTitle("PowerLock 2")
+            .setContentTitle("PowerLock")
             .setOngoing(true)
             .build()
 
@@ -245,15 +245,21 @@ class KeepAliveService : Service() {
     }
 
     /**
-     * Go foreground with the explicit dataSync type (build 217, audit C —
-     * same pattern as SiteBlockService). The manifest already declares
-     * foregroundServiceType="dataSync"; naming it here too keeps the
-     * service valid if targetSdk is raised later, where an untyped
-     * startForeground is rejected. dataSync needs no runtime permission.
+     * Go foreground with the explicit specialUse type (same pattern as
+     * SiteBlockService). This service guards a lock the user started
+     * themselves, for as long as that lock runs — it is not a data
+     * sync. Android 15+ caps dataSync foreground services at 6 hours
+     * per 24 hours and blocks starting them from BOOT_COMPLETED, which
+     * would kill a long lock's guard mid-session and after a reboot;
+     * specialUse has neither limit and needs no runtime permission.
+     * The manifest declares foregroundServiceType="specialUse" with the
+     * subtype explanation; naming the type here too keeps the service
+     * valid at targetSdk 36, where an untyped startForeground is
+     * rejected.
      */
     private fun goForeground(n: Notification) {
         if (Build.VERSION.SDK_INT >= 29) {
-            startForeground(1, n, ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC)
+            startForeground(1, n, ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE)
         } else {
             startForeground(1, n)
         }
@@ -264,7 +270,7 @@ class KeepAliveService : Service() {
             L.load(this)
             val nm = getSystemService(NOTIFICATION_SERVICE) as NotificationManager
             nm.createNotificationChannel(
-                NotificationChannel("powerlock", "PowerLock 2", NotificationManager.IMPORTANCE_LOW)
+                NotificationChannel("powerlock", "PowerLock", NotificationManager.IMPORTANCE_LOW)
             )
             // Build 226 (batch 5): wake-up heartbeat alarm (deep
             // sleep paused the handler). Go foreground first with
@@ -288,14 +294,14 @@ class KeepAliveService : Service() {
             // reaching its own startForeground at the end. refresh()
             // replaces this notification with the real one.
             goForeground(minimalNotification())
-            val done = NotificationChannel("powerlock_done", "Session finished", NotificationManager.IMPORTANCE_HIGH)
+            val done = NotificationChannel("powerlock_done", L.t("Session finished", "সেশন শেষ"), NotificationManager.IMPORTANCE_HIGH)
             done.enableVibration(true)
             nm.createNotificationChannel(done)
             nm.createNotificationChannel(
-                NotificationChannel("powerlock_done_quiet", "Session finished (quiet)", NotificationManager.IMPORTANCE_LOW)
+                NotificationChannel("powerlock_done_quiet", L.t("Session finished (quiet)", "সেশন শেষ (নীরব)"), NotificationManager.IMPORTANCE_LOW)
             )
             nm.createNotificationChannel(
-                NotificationChannel("powerlock_alert", "Boundary alerts", NotificationManager.IMPORTANCE_DEFAULT)
+                NotificationChannel("powerlock_alert", L.t("Boundary alerts", "সীমানা সতর্কতা"), NotificationManager.IMPORTANCE_DEFAULT)
             )
             refresh()
             handler.removeCallbacks(heartbeatTask)
@@ -401,11 +407,11 @@ class KeepAliveService : Service() {
             try {
                 val nm2 = getSystemService(NOTIFICATION_SERVICE) as NotificationManager
                 nm2.createNotificationChannel(
-                    NotificationChannel("powerlock_idle", "PowerLock 2 (idle)", NotificationManager.IMPORTANCE_MIN)
+                    NotificationChannel("powerlock_idle", L.t("PowerLock (idle)", "PowerLock (অপেক্ষমাণ)"), NotificationManager.IMPORTANCE_MIN)
                 )
             } catch (e: Exception) { }
             b.setChannelId("powerlock_idle")
-            b.setContentTitle(L.t("PowerLock 2 is ready", "PowerLock 2 প্রস্তুত"))
+            b.setContentTitle(L.t("PowerLock is ready", "PowerLock প্রস্তুত"))
                 .setContentText(L.t("Protection is off", "প্রটেকশন বন্ধ আছে"))
         }
         val shown = b.build()
@@ -538,6 +544,23 @@ class KeepAliveService : Service() {
             } catch (e: Exception) {
             }
         }
+    }
+
+    /**
+     * Defensive only: specialUse has no system time limit, so this
+     * should never fire. If a future Android version does time this
+     * service out, stop cleanly and ask the restart alarm to bring
+     * the guard back instead of dying with the lock unguarded.
+     */
+    override fun onTimeout(startId: Int) {
+        try {
+            if (Store.isActive(this) || Store.isLocProtecting(this)) {
+                scheduleRestart(1000)
+            }
+            stopForeground(STOP_FOREGROUND_REMOVE)
+        } catch (e: Exception) {
+        }
+        stopSelf()
     }
 
     override fun onDestroy() {

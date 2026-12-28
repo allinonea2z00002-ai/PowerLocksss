@@ -12,7 +12,7 @@
         android:id="@+id/widget_title"
         android:layout_width="wrap_content"
         android:layout_height="wrap_content"
-        android:text="PowerLock 2"
+        android:text="PowerLock"
         android:textColor="#1FCB85"
         android:textSize="14sp"
         android:textStyle="bold" />

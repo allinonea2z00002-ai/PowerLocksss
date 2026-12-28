@@ -1,5 +1,6 @@
 package com.powerlock.app
 
+import android.window.OnBackInvokedCallback
 import android.app.Activity
 import android.content.Intent
 import android.content.pm.PackageManager
@@ -84,6 +85,8 @@ class MainActivity : Activity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+            // Build 250: strip matched names older builds stored
+            Extra.purgeAttemptDetails(this)
         // Build 175: a crash/force-stop while the art section was open
         // must not leave it revealed on the next start
         try {
@@ -114,7 +117,10 @@ class MainActivity : Activity() {
         frame = FrameLayout(this)
         root = LinearLayout(this)
         root.orientation = LinearLayout.VERTICAL
-        root.fitsSystemWindows = true
+        // targetSdk 36: edge-to-edge is enforced, root takes the
+        // system-bar insets as padding (see Ui.applyEdgeToEdge)
+        applyEdgeToEdge(root)
+        registerBackCallback()
         content = FrameLayout(this)
         navHolder = FrameLayout(this)
         root.addView(content, lp(MATCH, 0, weight = 1f))
@@ -456,13 +462,47 @@ class MainActivity : Activity() {
         super.onPause()
     }
 
+    private fun handleBack() {
+        if (tab != 0) go(0) else finish()
+    }
+
     /** Build 215 (audit C): Back from any tab goes Home first; Back on Home exits. */
     @Deprecated("Deprecated in Java")
     override fun onBackPressed() {
-        if (tab != 0) go(0) else super.onBackPressed()
+        // Pre-Android 13 path only; on 13+ the callback below runs.
+        handleBack()
+    }
+
+    /**
+     * Predictive back (targetSdk 36 on Android 16: onBackPressed is not
+     * called and KEYCODE_BACK is not dispatched). The callback keeps the
+     * exact old behaviour: any tab -> Home first, Home -> exit. Normal
+     * back still works everywhere it worked; nothing new is blocked.
+     */
+    private var backCallback: OnBackInvokedCallback? = null
+
+    private fun registerBackCallback() {
+        if (Build.VERSION.SDK_INT < 33) return
+        try {
+            val cb = OnBackInvokedCallback { handleBack() }
+            backCallback = cb
+            onBackInvokedDispatcher.registerOnBackInvokedCallback(
+                android.window.OnBackInvokedDispatcher.PRIORITY_DEFAULT, cb
+            )
+        } catch (e: Exception) {
+        }
+    }
+
+    private fun unregisterBackCallback() {
+        if (Build.VERSION.SDK_INT < 33) return
+        try {
+            backCallback?.let { onBackInvokedDispatcher.unregisterOnBackInvokedCallback(it) }
+        } catch (_: Exception) { }
+        backCallback = null
     }
 
     override fun onDestroy() {
+        unregisterBackCallback()
         dismissAllDialogs(this) // build 234 item 45: no leaked windows
         // build 215 (audit C): no ticker/animator outlives the activity
         handler.removeCallbacksAndMessages(null)
@@ -488,8 +528,10 @@ class MainActivity : Activity() {
 
     private fun applyChrome() {
         root.setBackgroundColor(C.bg)
-        window.statusBarColor = C.bg
-        window.navigationBarColor = C.bg
+        // targetSdk 35+: status/navigation bar colours are ignored
+        // (edge-to-edge); applyEdgeToEdge keeps the bars transparent
+        // over this background with light icons.
+        applyEdgeToEdge(root)
     }
 
     /**

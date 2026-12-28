@@ -25,13 +25,13 @@ run {
 
 android {
     namespace = "com.powerlock.app"
-    compileSdk = 34
+    compileSdk = 36
 
     defaultConfig {
         applicationId = "com.powerlock.app"
         minSdk = 26
-        targetSdk = 34
-        versionCode = 158
+        targetSdk = 36
+        versionCode = 159
         versionName = "3.0"
     }
 
@@ -57,7 +57,14 @@ android {
             isDebuggable = false
         }
         release {
+            // Build 250: shipped APK is now the release build type, but
+            // signed with the SAME fixed key as every debug build before
+            // it (debug.keystore / androiddebugkey), so it installs over
+            // Build 249 as an update with all settings kept. Minify stays
+            // off (separate later step).
+            isDebuggable = false
             isMinifyEnabled = false
+            signingConfig = signingConfigs.getByName("debug")
         }
     }
     compileOptions {

@@ -25,7 +25,8 @@ object FocusCardShare {
     fun share(activity: MainActivity) {
         try {
             val bmp = render(activity)
-            val file = File(activity.cacheDir, "focus_card.png")
+            val dir = File(activity.cacheDir, "shared").apply { mkdirs() }
+            val file = File(dir, "focus_card.png")
             FileOutputStream(file).use { out ->
                 bmp.compress(Bitmap.CompressFormat.PNG, 100, out)
             }
@@ -38,7 +39,7 @@ object FocusCardShare {
                 putExtra(Intent.EXTRA_STREAM, uri)
                 putExtra(
                     Intent.EXTRA_TEXT,
-                    L.t("My focus today — PowerLock 2", "আজ আমার ফোকাস — PowerLock 2")
+                    L.t("My focus today — PowerLock", "আজ আমার ফোকাস — PowerLock")
                 )
                 addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
             }
@@ -83,7 +84,7 @@ object FocusCardShare {
         title.typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
         title.textAlign = Paint.Align.CENTER
         title.letterSpacing = 0.12f
-        cv.drawText("POWERLOCK 2", W / 2f, 285f, title)
+        cv.drawText("POWERLOCK", W / 2f, 285f, title)
 
         val datePaint = Paint(Paint.ANTI_ALIAS_FLAG)
         datePaint.color = C.muted

@@ -1,6 +1,8 @@
 package com.powerlock.app
 
 import android.graphics.PixelFormat
+import android.view.WindowInsets
+import android.app.Activity
 import android.graphics.ColorFilter
 import android.animation.ArgbEvaluator
 import android.animation.ValueAnimator
@@ -36,6 +38,51 @@ import android.widget.EditText
 import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
+
+/**
+ * Edge-to-edge (targetSdk 35+ enforced, 36 has no opt-out): the app draws
+ * behind the status/navigation bars, so the root view takes the system-bar
+ * (and display-cutout) insets as padding — header, bottom nav and buttons
+ * are never under the clock/battery line or the gesture bar. The bars
+ * themselves stay transparent over the app background, with light icons
+ * because every PowerLock theme background is dark. Below API 30 the old
+ * fitsSystemWindows path is kept (minSdk 26).
+ */
+fun Activity.applyEdgeToEdge(root: View) {
+    try {
+        @Suppress("DEPRECATION")
+        window.statusBarColor = Color.TRANSPARENT
+        @Suppress("DEPRECATION")
+        window.navigationBarColor = Color.TRANSPARENT
+        if (Build.VERSION.SDK_INT >= 30) {
+            window.insetsController?.let {
+                it.setSystemBarsAppearance(
+                    0,
+                    android.view.WindowInsetsController.APPEARANCE_LIGHT_STATUS_BARS or
+                        android.view.WindowInsetsController.APPEARANCE_LIGHT_NAVIGATION_BARS
+                )
+            }
+            // Re-applying (theme change) must not stack the insets on
+            // top of themselves: only the first call sets the listener.
+            if (root.tag == "powerlock-edge-to-edge") return
+            root.tag = "powerlock-edge-to-edge"
+            val baseL = root.paddingLeft; val baseT = root.paddingTop
+            val baseR = root.paddingRight; val baseB = root.paddingBottom
+            root.setOnApplyWindowInsetsListener { v, insets ->
+                val bars = insets.getInsets(
+                    WindowInsets.Type.systemBars() or WindowInsets.Type.displayCutout()
+                )
+                v.setPadding(baseL + bars.left, baseT + bars.top, baseR + bars.right, baseB + bars.bottom)
+                insets
+            }
+            root.requestApplyInsets()
+        } else {
+            root.fitsSystemWindows = true
+        }
+    } catch (e: Exception) {
+        try { root.fitsSystemWindows = true } catch (_: Exception) { }
+    }
+}
 
 const val MATCH = ViewGroup.LayoutParams.MATCH_PARENT
 const val WRAP = ViewGroup.LayoutParams.WRAP_CONTENT
