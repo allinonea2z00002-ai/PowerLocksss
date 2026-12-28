@@ -51,7 +51,7 @@
         android:allowBackup="false"
         android:icon="@mipmap/powerlock2_icon"
         android:roundIcon="@mipmap/powerlock2_icon"
-        android:label="PowerLock"
+        android:label="PowerLock 2"
         android:theme="@android:style/Theme.DeviceDefault.NoActionBar">
 
         <activity
@@ -171,7 +171,7 @@
         <receiver
             android:name=".LockWidget"
             android:exported="true"
-            android:label="PowerLock">
+            android:label="PowerLock 2">
             <intent-filter>
                 <action android:name="android.appwidget.action.APPWIDGET_UPDATE" />
             </intent-filter>

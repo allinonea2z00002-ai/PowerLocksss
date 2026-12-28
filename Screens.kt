@@ -76,7 +76,7 @@ class HomeScreen(private val a: MainActivity) {
         header.addView(tile, lp(a.dp(52), a.dp(52)))
         val names = LinearLayout(a)
         names.orientation = LinearLayout.VERTICAL
-        names.addView(a.tv("PowerLock", 24f, C.text, 1))
+        names.addView(a.tv("PowerLock 2", 24f, C.text, 1))
         val sub = a.tv(L.t("PREMIUM EDITION", "প্রিমিয়াম এডিশন"), 12f, C.muted, 1)
         sub.letterSpacing = 0.1f
         names.addView(sub)
@@ -885,7 +885,7 @@ class HomeScreen(private val a: MainActivity) {
                 warnCard(
                     "!",
                     L.t("Battery optimization is on", "ব্যাটারি অপটিমাইজেশন চালু"),
-                    L.t("The system may stop PowerLock. Tap to allow.", "সিস্টেম PowerLock বন্ধ করে দিতে পারে। অনুমতি দিতে চাপুন।")
+                    L.t("The system may stop PowerLock 2. Tap to allow.", "সিস্টেম PowerLock 2 বন্ধ করে দিতে পারে। অনুমতি দিতে চাপুন।")
                 ) {
                     try {
                         a.startActivity(Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS))
@@ -1605,6 +1605,7 @@ class StatsScreen(private val a: MainActivity) {
         qSummaries["lockCal"] = L.num(lockedDays.toString()) + L.t(" days locked", " দিন লক")
         qSummaries["focus7"] = L.t("Total ", "মোট ") + fmtDur(focus7Min * 60000L)
         qSummaries["record"] = L.t("Best: ", "সেরা: ") + fmtDur(longest)
+        qSummaries["diag"] = L.t("Today: ", "আজ ") + L.num(blocksToday.toString()) + L.t(" blocks", "টি ব্লক")
         qSummaries["score"] = L.num(scoreToday.score.toString()) + " / " + L.num("100")
         qSummaries["chart"] = L.t("Best: ", "সেরা: ") + bestDayLab + " · " + fmtDur(bestDayVal)
         qSummaries["week"] = L.t("This week: ", "এই সপ্তাহ: ") + fmtDur(thisWeekFocus)
@@ -1688,6 +1689,9 @@ class StatsScreen(private val a: MainActivity) {
                 buildRecordBoardBody()
                 a.showSectionDialog(L.t("Record board", "রেকর্ড বোর্ড"), recordCard)
             }
+            "diag" -> iconCard(key, Ic.SHIELD, C.danger, L.t("Diagnostics", "ডায়াগনস্টিক"), s) {
+                a.showDiagDialog()
+            }
             "score" -> iconCard(key, Ic.CHECK, C.mint, L.t("Focus score today", "আজকের ফোকাস স্কোর"), s) {
                 a.showSectionDialog(L.t("Focus score today", "আজকের ফোকাস স্কোর"), buildFocusScoreCard())
             }
@@ -1710,7 +1714,7 @@ class StatsScreen(private val a: MainActivity) {
     /** Default quick-card order (top to bottom, left to right). */
     private fun defaultCardOrder(): ArrayList<String> = arrayListOf(
         "session", "tree", "usageLog", "appUsage", "badges", "lockCal",
-        "focus7", "record", "score", "chart", "week", "games", "stories"
+        "focus7", "record", "diag", "score", "chart", "week", "games", "stories"
     )
 
     /** Saved quick-card order, merged with the default (new cards append at the end). */
@@ -2527,8 +2531,8 @@ class SettingsScreen(private val a: MainActivity) {
             col.addView(
                 a.tv(
                     L.t(
-                        "⚠ Android refused to start the protection service in the background. Opening the app restarts it; allowing autostart/battery for PowerLock prevents this.",
-                        "⚠ Android পেছনে সুরক্ষা service চালু করতে দেয়নি। অ্যাপ খুললে আবার চালু হবে; PowerLock-এর autostart/battery অনুমতি দিলে এটা হবে না।"
+                        "⚠ Android refused to start the protection service in the background. Opening the app restarts it; allowing autostart/battery for PowerLock 2 prevents this.",
+                        "⚠ Android পেছনে সুরক্ষা service চালু করতে দেয়নি। অ্যাপ খুললে আবার চালু হবে; PowerLock 2-এর autostart/battery অনুমতি দিলে এটা হবে না।"
                     ),
                     13f, C.warn
                 ),
@@ -3009,8 +3013,8 @@ class SettingsScreen(private val a: MainActivity) {
 
         // about
         val about = a.card()
-        about.addView(a.section(L.t("About PowerLock", "PowerLock সম্পর্কে")))
-        about.addView(a.tv("PowerLock", 18f, C.text, 1), lp(MATCH, WRAP, t = a.dp(10)))
+        about.addView(a.section(L.t("About PowerLock 2", "PowerLock 2 সম্পর্কে")))
+        about.addView(a.tv("PowerLock 2", 18f, C.text, 1), lp(MATCH, WRAP, t = a.dp(10)))
         about.addView(a.tv(L.t("Version ", "সংস্করণ ") + L.num(APP_VERSION), 13f, C.muted))
         about.addView(a.tv(L.t("Build ", "বিল্ড ") + L.num(Extra.BUILD_ID), 13f, C.muted))
         about.addView(a.tv(a.packageName, 12f, C.muted))
@@ -3047,6 +3051,7 @@ class ProtectionScreen(private val a: MainActivity) {
         col.addView(a.installAllowCard(), lp(MATCH, WRAP, b = a.dp(12)))
         col.addView(a.dailyLimitsCard(), lp(MATCH, WRAP, b = a.dp(12)))
         col.addView(a.appGroupsCard(), lp(MATCH, WRAP, b = a.dp(12)))
+        col.addView(a.diagnosticCard(), lp(MATCH, WRAP, b = a.dp(12)))
         return sv
     }
 }

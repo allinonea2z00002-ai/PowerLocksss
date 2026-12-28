@@ -80,7 +80,7 @@ class KeepAliveService : Service() {
     private fun minimalNotification(): Notification =
         Notification.Builder(this, "powerlock")
             .setSmallIcon(android.R.drawable.ic_lock_lock)
-            .setContentTitle("PowerLock")
+            .setContentTitle("PowerLock 2")
             .setOngoing(true)
             .build()
 
@@ -270,7 +270,7 @@ class KeepAliveService : Service() {
             L.load(this)
             val nm = getSystemService(NOTIFICATION_SERVICE) as NotificationManager
             nm.createNotificationChannel(
-                NotificationChannel("powerlock", "PowerLock", NotificationManager.IMPORTANCE_LOW)
+                NotificationChannel("powerlock", "PowerLock 2", NotificationManager.IMPORTANCE_LOW)
             )
             // Build 226 (batch 5): wake-up heartbeat alarm (deep
             // sleep paused the handler). Go foreground first with
@@ -407,11 +407,11 @@ class KeepAliveService : Service() {
             try {
                 val nm2 = getSystemService(NOTIFICATION_SERVICE) as NotificationManager
                 nm2.createNotificationChannel(
-                    NotificationChannel("powerlock_idle", L.t("PowerLock (idle)", "PowerLock (অপেক্ষমাণ)"), NotificationManager.IMPORTANCE_MIN)
+                    NotificationChannel("powerlock_idle", L.t("PowerLock 2 (idle)", "PowerLock 2 (অপেক্ষমাণ)"), NotificationManager.IMPORTANCE_MIN)
                 )
             } catch (e: Exception) { }
             b.setChannelId("powerlock_idle")
-            b.setContentTitle(L.t("PowerLock is ready", "PowerLock প্রস্তুত"))
+            b.setContentTitle(L.t("PowerLock 2 is ready", "PowerLock 2 প্রস্তুত"))
                 .setContentText(L.t("Protection is off", "প্রটেকশন বন্ধ আছে"))
         }
         val shown = b.build()

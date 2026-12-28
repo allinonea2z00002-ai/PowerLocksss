@@ -3,6 +3,8 @@ package com.powerlock.app
 import android.Manifest
 import android.animation.ObjectAnimator
 import android.annotation.SuppressLint
+import android.content.ClipData
+import android.content.ClipboardManager
 import android.app.AlertDialog
 import android.app.DatePickerDialog
 import android.app.Notification
@@ -43,7 +45,9 @@ import android.widget.Toast
 import org.json.JSONArray
 import kotlin.math.sqrt
 import org.json.JSONObject
+import java.text.SimpleDateFormat
 import java.util.Calendar
+import java.util.Date
 import java.util.Locale
 
 // =====================================================================
@@ -168,7 +172,7 @@ object Extra {
     // re-parse up to 1000 JSON entries on the accessibility thread for
     // every block; now the parsed array is kept and reused while the
     // stored string is unchanged. Guarded by @Synchronized on the
-    // logAttempt/attempts/purgeAttemptDetails methods.
+    // logAttempt/attempts/attemptsFull/clearAttempts methods.
     private var attemptsCacheRaw: String? = null
     private var attemptsCacheArr: JSONArray? = null
     // Build 222 (A3): serialize + commit off the calling (main /
@@ -200,11 +204,16 @@ object Extra {
         return arr
     }
 
+    /** One diagnostics log entry: when, which check caught it, which app, what matched. */
+    data class DiagEvent(val t: Long, val k: String, val p: String, val d: String)
+
     /**
-     * Build 250: only the time and the block kind are recorded, for
-     * aggregate counts. [pkg] and [detail] (the matched keyword/domain)
-     * are accepted so callers stay unchanged, but are never stored or
-     * shown.
+     * kind: "power", "settings", "focus", "appblock", "reels", "msgsearch", "limit",
+     * "uninstall", "site" (DNS), "url" (address-bar URL), "kw_url" (keyword in a URL),
+     * "kw_typed" (keyword typed in a text field) or "kw_visible" (keyword in
+     * visible screen text). At most one entry per kind every 3 seconds.
+     * [pkg] is the app the user was kicked out of; [detail] is what matched
+     * (the domain, the keyword or the host). Old rows have neither.
      */
     @Synchronized
     fun logAttempt(ctx: Context, kind: String, pkg: String = "", detail: String = "") {
@@ -222,20 +231,12 @@ object Extra {
             val old = attemptsArray(p) // build 200: cached parse
             val out = JSONArray()
             val from = if (old.length() >= 1000) old.length() - 999 else 0
-            // Strip any package/detail an older build stored, so matched
-            // names do not linger on the phone after this update.
-            for (i in from until old.length()) {
-                try {
-                    val oo = old.getJSONObject(i)
-                    val clean = JSONObject()
-                    clean.put("t", oo.getLong("t"))
-                    clean.put("k", oo.getString("k"))
-                    out.put(clean)
-                } catch (_: Exception) { continue }
-            }
+            for (i in from until old.length()) out.put(old.get(i))
             val o = JSONObject()
             o.put("t", now)
             o.put("k", kind)
+            o.put("p", pkg)
+            o.put("d", detail)
             out.put(o)
             // lifetime block counter (the attempts list is capped at 1000): seeds once from the list
             // Build 222 (A3): counter kept in memory (the disk copy lags
@@ -281,39 +282,38 @@ object Extra {
         return out
     }
 
-    /**
-     * Build 250 privacy purge: older builds stored the matched
-     * keyword/domain and the app package with each block. Strip those
-     * fields from the stored rows (counts by time/kind are kept) and
-     * drop any corrupt-backup copies of the old log. Safe to call on
-     * every app start; it does nothing once the rows are clean.
-     */
+    /** Full diagnostics rows (time, kind, app package, what matched). Old rows yield "" for p/d. */
     @Synchronized
-    fun purgeAttemptDetails(ctx: Context) {
+    fun attemptsFull(ctx: Context): List<DiagEvent> {
+        val out = ArrayList<DiagEvent>()
+        val raw = Store.safeString(Store.lock(ctx), "attempts", "[]")
         try {
-            val p = Store.lock(ctx)
-            val old = attemptsArray(p)
-            var dirty = p.contains("attempts_corrupt") || p.contains("attempts_corrupt2")
-            val out = JSONArray()
-            for (i in 0 until old.length()) {
+            val arr = attemptsArray(Store.lock(ctx))
+            for (i in 0 until arr.length()) {
                 try {
-                    val oo = old.getJSONObject(i)
-                    if (oo.has("p") || oo.has("d")) dirty = true
-                    val clean = JSONObject()
-                    clean.put("t", oo.getLong("t"))
-                    clean.put("k", oo.getString("k"))
-                    out.put(clean)
-                } catch (_: Exception) { dirty = true; continue }
+                    val o = arr.getJSONObject(i)
+                    out.add(DiagEvent(o.getLong("t"), o.getString("k"), o.optString("p", ""), o.optString("d", "")))
+                } catch (_: Exception) { continue }
             }
-            if (!dirty) return
-            attemptsCacheArr = out
+        } catch (e: Exception) {
+            backupCorruptJson(Store.lock(ctx), "attempts", raw)
+        }
+        return out
+    }
+
+    /** Wipes the diagnostics log (the lifetime blocks_total counter is kept). */
+    @Synchronized
+    fun clearAttempts(ctx: Context) {
+        try {
+            // Build 222 (A3): cache clears at once (reads see empty);
+            // the disk remove queues after any pending log write, so a
+            // queued write cannot resurrect the cleared log.
+            attemptsCacheRaw = "[]"
+            attemptsCacheArr = JSONArray()
             val appCtx = ctx.applicationContext
             attemptsWriter.execute {
                 try {
-                    val outRaw = out.toString()
-                    Store.lock(appCtx).edit().putString("attempts", outRaw)
-                        .remove("attempts_corrupt").remove("attempts_corrupt2").commit()
-                    synchronized(Extra) { attemptsCacheRaw = outRaw }
+                    Store.lock(appCtx).edit().remove("attempts").commit()
                 } catch (e: Exception) {
                 }
             }
@@ -2721,8 +2721,8 @@ fun MainActivity.uninstallBlockCard(): View {
     c.addView(
         tv(
             L.t(
-                "Enabling this makes PowerLock a device admin (Android asks once). It requests no policies — it only stops uninstalls.",
-                "এটি চালু করলে PowerLock ডিভাইস অ্যাডমিন হবে (Android একবার জিজ্ঞেস করবে)। কোনো পলিসি চাওয়া হয় না — শুধু আনইনস্টল আটকায়।"
+                "Enabling this makes PowerLock 2 a device admin (Android asks once). It requests no policies — it only stops uninstalls.",
+                "এটি চালু করলে PowerLock 2 ডিভাইস অ্যাডমিন হবে (Android একবার জিজ্ঞেস করবে)। কোনো পলিসি চাওয়া হয় না — শুধু আনইনস্টল আটকায়।"
             ),
             12f, C.muted
         ),
@@ -2773,7 +2773,7 @@ fun MainActivity.uninstallBlockCard(): View {
 // Pick the apps; if someone tries to uninstall one of them, the uninstall
 // dialog is blocked the moment it appears (the service watches the
 // installer, not the lock). This is separate from the device-admin
-// uninstall block above, which only protects PowerLock itself.
+// uninstall block above, which only protects PowerLock 2 itself.
 fun MainActivity.uninstallProtectCard(): View {
     val c = card()
     c.addView(section(L.t("Uninstall protection", "আনইনস্টল সুরক্ষা")))
@@ -3861,6 +3861,53 @@ private fun MainActivity.showAppBlockPicker(
         .show()
 }
 
+/** Diagnostic card: what the service sees on a reels screen, so a missed block
+ * can be traced instead of guessed. The log is viewed here and copied to the
+ * clipboard to be sent for analysis. */
+fun MainActivity.diagnosticCard(): View {
+    val c = card()
+    c.addView(section(L.t("Diagnostic", "ডায়াগনস্টিক")), lp(MATCH, WRAP, b = dp(6)))
+    c.addView(tv(L.t("When a reels app is open during a lock, the service records a simple summary of what it sees on screen. Open the log, copy it and send it to find out why a reel was not blocked.", "লক চলাকালীন রিলস অ্যাপ খুললে সার্ভিস স্ক্রিনে কী দেখছে তার সহজ সারাংশ এখানে দেখা যাবে। লগ দেখে কপি করে পাঠালে বোঝা যাবে কেন রিলস ব্লক হয়নি।"), 13f, C.muted), lp(MATCH, WRAP, b = dp(10)))
+    val row = LinearLayout(this)
+    row.orientation = LinearLayout.HORIZONTAL
+    val viewBtn = outlineBtn(L.t("View log", "লগ দেখুন"), C.primary)
+    viewBtn.setOnClickListener {
+        // the dialog shows the plain summary; copying includes the full
+        // technical log too, so the details are available when sent for analysis
+        val summary = PowerBlockService.debugSummary
+        val text = if (summary.isEmpty()) L.t("No log yet — open a reels app during a lock first.", "এখনো লগ নেই — আগে লক চলাকালীন রিলস অ্যাপ খুলুন।") else summary.joinToString("\n")
+        val detail = PowerBlockService.debugLog.joinToString("\n")
+        val copyText = if (detail.isEmpty()) text else text + "\n\n--- " + L.t("Details", "বিস্তারিত") + " ---\n" + detail
+        val tvLog = tv(text, 11f, C.text)
+        val svLog = ScrollView(this)
+        svLog.addView(tvLog)
+        val body = LinearLayout(this)
+        body.orientation = LinearLayout.VERTICAL
+        body.setPadding(dp(20), dp(12), dp(20), dp(4))
+        body.addView(svLog, lp(MATCH, dp(400)))
+        dlg()
+            .setTitle(L.t("Diagnostic log", "ডায়াগনস্টিক লগ"))
+            .setView(body)
+            .setPositiveButton(L.t("Copy", "কপি করুন")) { _, _ ->
+                val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                cm.setPrimaryClip(ClipData.newPlainText("PowerLock debug", copyText))
+                Toast.makeText(this, L.t("Copied", "কপি হয়েছে"), Toast.LENGTH_SHORT).show()
+            }
+            .setNegativeButton(L.t("Close", "বন্ধ"), null)
+            .show()
+    }
+    row.addView(viewBtn, lp(0, WRAP, r = dp(8), weight = 1f))
+    val clearBtn = outlineBtn(L.t("Clear", "মুছুন"), C.primary)
+    clearBtn.setOnClickListener {
+        PowerBlockService.debugLog.clear()
+        PowerBlockService.debugSummary.clear()
+        Toast.makeText(this, L.t("Log cleared", "লগ মুছে ফেলা হয়েছে"), Toast.LENGTH_SHORT).show()
+    }
+    row.addView(clearBtn, lp(0, WRAP, weight = 1f))
+    c.addView(row)
+    return c
+}
+
 /** The live list of locked apps for one mode: [mode] is "full", "reels" or "msg". */
 fun MainActivity.lockedAppsCard(mode: String): View {
     val c = card()
@@ -4845,6 +4892,104 @@ fun MainActivity.attemptsCard(): View {
         lp(MATCH, WRAP, t = dp(10))
     )
     return c
+}
+
+// =====================================================================
+// UI: diagnostics log (which block fired, and what matched)
+// =====================================================================
+
+/** Bengali/English label for a log kind (see Extra.logAttempt). */
+private fun diagReasonLabel(kind: String): String = when (kind) {
+    "power" -> L.t("Power menu block", "পাওয়ার মেনু ব্লক")
+    "settings" -> L.t("Settings block", "সেটিংস ব্লক")
+    "accessibility" -> L.t("Accessibility page block", "অ্যাক্সেসিবিলিটি পাতা ব্লক")
+    "focus" -> L.t("Focus app block", "ফোকাস অ্যাপ ব্লক")
+    "appblock" -> L.t("App block", "অ্যাপ ব্লক")
+    "limit" -> L.t("Daily limit", "দৈনিক লিমিট")
+    "uninstall" -> L.t("Uninstall block", "আনইনস্টল ব্লক")
+    "dns" -> L.t("DNS change block", "DNS পরিবর্তন ব্লক")
+    "user" -> L.t("Guest user block", "Guest ইউজার ব্লক")
+    "whitelist" -> L.t("Whitelist block", "হোয়াইটলিস্ট ব্লক")
+    "install" -> L.t("Install block", "ইনস্টল ব্লক")
+    "appdata" -> L.t("App info block", "অ্যাপ তথ্য ব্লক")
+    "crash" -> L.t("Service crash", "সার্ভিস ক্র্যাশ")
+    "reels" -> L.t("Reels block", "রিলস ব্লক")
+    "msgsearch" -> L.t("Search block", "সার্চ ব্লক")
+    "site" -> L.t("Site block (DNS)", "সাইট ব্লক (DNS)")
+    "url" -> L.t("Site block (URL)", "সাইট ব্লক (URL)")
+    "kw_url" -> L.t("Keyword in URL", "কিওয়ার্ড (URL-এ)")
+    "kw_typed" -> L.t("Keyword typed", "কিওয়ার্ড (টাইপ করা)")
+    "kw_visible" -> L.t("Keyword on screen", "কিওয়ার্ড (স্ক্রিনে)")
+    else -> L.t("Block", "ব্লক")
+}
+
+private fun MainActivity.appLabelFor(pkg: String): String {
+    if (pkg.isBlank()) return L.t("Unknown app", "অজানা অ্যাপ")
+    return try {
+        packageManager.getApplicationLabel(packageManager.getApplicationInfo(pkg, 0)).toString()
+    } catch (_: Exception) {
+        // build 203: the stored allowlist name is finally read back
+        Extra.installAllowLabel(this, pkg) ?: pkg
+    }
+}
+
+/** "17:22" today, "23 Nov, 17:22" on earlier days (digits localized).
+ * Build 224: "today" is the real (NTP-corrected) day, matching the
+ * real-time stamps logAttempt writes (build 216). */
+private fun formatDiagTime(t: Long, realNow: Long): String {
+    val todayStart = Store.dayStart(realNow, 0)
+    val sdf = if (t >= todayStart) SimpleDateFormat("HH:mm", Locale.getDefault())
+    else SimpleDateFormat("d MMM, HH:mm", Locale.getDefault())
+    return L.num(sdf.format(Date(t)))
+}
+
+private fun MainActivity.diagRow(ev: Extra.DiagEvent): View {
+    val row = LinearLayout(this)
+    row.orientation = LinearLayout.VERTICAL
+    val top = LinearLayout(this)
+    top.orientation = LinearLayout.HORIZONTAL
+    top.gravity = Gravity.CENTER_VERTICAL
+    top.addView(tv(appLabelFor(ev.p), 15f, C.text, 1), lp(0, WRAP, weight = 1f))
+    top.addView(tv(formatDiagTime(ev.t, Store.realNow(this)), 12f, C.muted))
+    row.addView(top, lp(MATCH, WRAP))
+    // Build 118: also show the package name, so a blocked entry can be
+    // identified (the label alone does not say which app it is).
+    row.addView(tv(ev.p, 12f, C.muted), lp(MATCH, WRAP, t = dp(2)))
+    row.addView(tv(diagReasonLabel(ev.k), 13f, C.mint, 1), lp(MATCH, WRAP, t = dp(2)))
+    if (ev.d.isNotBlank()) {
+        row.addView(tv(L.t("Matched: ", "যা ধরা পড়লো: ") + ev.d, 13f, C.muted), lp(MATCH, WRAP, t = dp(2)))
+    }
+    return row
+}
+
+
+/** Full diagnostics log in a separate window (dialog): the last 100 blocks, newest first. */
+fun MainActivity.showDiagDialog() {
+    val list = Extra.attemptsFull(this).takeLast(100).reversed()
+    val body = LinearLayout(this)
+    body.orientation = LinearLayout.VERTICAL
+    val sv = ScrollView(this)
+    val inner = LinearLayout(this)
+    inner.orientation = LinearLayout.VERTICAL
+    inner.setPadding(dp(20), dp(4), dp(20), dp(4))
+    if (list.isEmpty()) {
+        inner.addView(tv(L.t("No blocks yet.", "এখনো কোনো ব্লক হয়নি।"), 14f, C.muted))
+    } else {
+        for (ev in list) {
+            inner.addView(diagRow(ev), lp(MATCH, WRAP, t = dp(10)))
+        }
+    }
+    sv.addView(inner)
+    body.addView(sv, lp(MATCH, dp(420)))
+    dlg()
+        .setTitle(L.t("Diagnostics", "ডায়াগনস্টিক"))
+        .setView(body)
+        .setPositiveButton(L.t("Clear log", "লগ মুছুন")) { _, _ ->
+            Extra.clearAttempts(this)
+            go(2)
+        }
+        .setNegativeButton(L.t("Close", "বন্ধ করুন"), null)
+        .show()
 }
 
 /** পরিসংখ্যানের লম্বা সেকশনগুলোর জন্য আলাদা উইন্ডো: ট্যাপ করলে খোলে। */

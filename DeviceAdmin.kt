@@ -29,17 +29,17 @@ class DeviceAdmin : DeviceAdminReceiver() {
             L.load(context)
             if (Store.isActive(context) || Store.isLocProtecting(context)) {
                 L.t(
-                    "A lock is running. Removing this lets PowerLock be uninstalled and ends the protection.",
-                    "লক চলছে। এটি সরালে PowerLock আনইনস্টল করা যাবে আর সুরক্ষা শেষ হয়ে যাবে।"
+                    "A lock is running. Removing this lets PowerLock 2 be uninstalled and ends the protection.",
+                    "লক চলছে। এটি সরালে PowerLock 2 আনইনস্টল করা যাবে আর সুরক্ষা শেষ হয়ে যাবে।"
                 )
             } else {
                 L.t(
-                    "Removing this lets PowerLock be uninstalled.",
-                    "এটি সরালে PowerLock আনইনস্টল করা যাবে।"
+                    "Removing this lets PowerLock 2 be uninstalled.",
+                    "এটি সরালে PowerLock 2 আনইনস্টল করা যাবে।"
                 )
             }
         } catch (e: Exception) {
-            "Removing this lets PowerLock be uninstalled."
+            "Removing this lets PowerLock 2 be uninstalled."
         }
     }
 
@@ -87,8 +87,8 @@ object UninstallBlock {
             .putExtra(
                 DevicePolicyManager.EXTRA_ADD_EXPLANATION,
                 L.t(
-                    "PowerLock will prevent its own uninstall while this is active. Remove the admin in Settings to uninstall.",
-                    "এটি চালু থাকলে PowerLock নিজের আনইনস্টল আটকাবে। আনইনস্টল করতে Settings থেকে অ্যাডমিন সরাতে হবে।"
+                    "PowerLock 2 will prevent its own uninstall while this is active. Remove the admin in Settings to uninstall.",
+                    "এটি চালু থাকলে PowerLock 2 নিজের আনইনস্টল আটকাবে। আনইনস্টল করতে Settings থেকে অ্যাডমিন সরাতে হবে।"
                 )
             )
     }

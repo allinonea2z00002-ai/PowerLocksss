@@ -578,7 +578,7 @@ class SiteBlockService : VpnService() {
     private fun establishTunnel(): Boolean {
         return try {
             val b = Builder()
-            b.setSession("PowerLock site block")
+            b.setSession("PowerLock 2 site block")
             b.addAddress("10.0.0.2", 24)
             b.addDnsServer(DNS_IP)
             b.addRoute(DNS_IP, 32)
@@ -1146,8 +1146,8 @@ class SiteBlockService : VpnService() {
             val n = Notification.Builder(this, WARN_CHANNEL_ID)
                 .setSmallIcon(android.R.drawable.stat_sys_warning)
                 .setContentTitle(L.t("Site block list failed to load", "সাইট ব্লকের তালিকা লোড হয়নি"))
-                .setContentText(L.t("Internet name lookups are held closed so blocked sites cannot open. Reinstall/update PowerLock if this stays.", "ব্লক করা সাইট যাতে না খোলে, ইন্টারনেটের নাম খোঁজা বন্ধ রাখা হয়েছে। থেকে গেলে PowerLock আবার install/update করুন।"))
-                .setStyle(Notification.BigTextStyle().bigText(L.t("Internet name lookups are held closed so blocked sites cannot open. Reinstall/update PowerLock if this stays.", "ব্লক করা সাইট যাতে না খোঁলে, ইন্টারনেটের নাম খোঁজা বন্ধ রাখা হয়েছে। থেকে গেলে PowerLock আবার install/update করুন।")))
+                .setContentText(L.t("Internet name lookups are held closed so blocked sites cannot open. Reinstall/update PowerLock 2 if this stays.", "ব্লক করা সাইট যাতে না খোলে, ইন্টারনেটের নাম খোঁজা বন্ধ রাখা হয়েছে। থেকে গেলে PowerLock 2 আবার install/update করুন।"))
+                .setStyle(Notification.BigTextStyle().bigText(L.t("Internet name lookups are held closed so blocked sites cannot open. Reinstall/update PowerLock 2 if this stays.", "ব্লক করা সাইট যাতে না খোঁলে, ইন্টারনেটের নাম খোঁজা বন্ধ রাখা হয়েছে। থেকে গেলে PowerLock 2 আবার install/update করুন।")))
                 .setOngoing(true)
                 .setOnlyAlertOnce(true)
                 .setContentIntent(open)

@@ -85,8 +85,6 @@ class MainActivity : Activity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-            // Build 250: strip matched names older builds stored
-            Extra.purgeAttemptDetails(this)
         // Build 175: a crash/force-stop while the art section was open
         // must not leave it revealed on the next start
         try {

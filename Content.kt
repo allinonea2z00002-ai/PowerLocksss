@@ -402,7 +402,7 @@ object CapsuleAlarms {
             val nb = Notification.Builder(ctx, CHANNEL_ID)
                 .setSmallIcon(android.R.drawable.ic_lock_idle_alarm)
                 .setContentTitle(L.t("Your time capsule is ready", "তোমার টাইম ক্যাপসুল প্রস্তুত"))
-                .setContentText(L.t("Open PowerLock to read the message you wrote to yourself.", "নিজেকে লেখা মেসেজটি পড়তে PowerLock খুলুন।"))
+                .setContentText(L.t("Open PowerLock 2 to read the message you wrote to yourself.", "নিজেকে লেখা মেসেজটি পড়তে PowerLock 2 খুলুন।"))
                 .setAutoCancel(true)
                 .setContentIntent(open)
             nm.notify(NOTIF_ID + (id % 10000).toInt(), nb.build())

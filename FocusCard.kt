@@ -39,7 +39,7 @@ object FocusCardShare {
                 putExtra(Intent.EXTRA_STREAM, uri)
                 putExtra(
                     Intent.EXTRA_TEXT,
-                    L.t("My focus today — PowerLock", "আজ আমার ফোকাস — PowerLock")
+                    L.t("My focus today — PowerLock 2", "আজ আমার ফোকাস — PowerLock 2")
                 )
                 addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
             }
@@ -84,7 +84,7 @@ object FocusCardShare {
         title.typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
         title.textAlign = Paint.Align.CENTER
         title.letterSpacing = 0.12f
-        cv.drawText("POWERLOCK", W / 2f, 285f, title)
+        cv.drawText("POWERLOCK 2", W / 2f, 285f, title)
 
         val datePaint = Paint(Paint.ANTI_ALIAS_FLAG)
         datePaint.color = C.muted
