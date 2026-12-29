@@ -378,6 +378,9 @@ class PowerBlockService : AccessibilityService() {
     private var settingsCoverSub: TextView? = null
     private var settingsCoverHost = ""
     private var settingsCoverHitAt = 0L
+    // Build 257 sticky: first time a confirmed non-Settings
+    // foreground was seen; hide only after >1 s of it.
+    private var settingsCoverAwaySince = 0L
     // Build 255: fast lightweight cover recheck (200 ms). The
     // 1.5 s full rescan left the uninstall dialog uncovered and
     // was too slow to re-cover. Targeted text search only.
@@ -396,12 +399,15 @@ class PowerBlockService : AccessibilityService() {
                 if (!isSettingsCoverAttached()) return
                 if (!protectingOrArmed()) { hideSettingsCover(); return }
                 val fg = lastForegroundPkg ?: ""
-                if (fg.isNotEmpty() && fg != packageName &&
+                val away = fg.isNotEmpty() && fg != packageName &&
                     !isSettingsLikePkg(fg) && !fg.contains("installer") &&
                     !fg.contains("systemui") && !fg.contains("inputmethod") &&
-                    !fg.contains("keyboard")) {
-                    hideSettingsCover(); return
-                }
+                    !fg.contains("keyboard")
+                if (away) {
+                    val nowC = SystemClock.uptimeMillis()
+                    if (settingsCoverAwaySince == 0L) settingsCoverAwaySince = nowC
+                    else if (nowC - settingsCoverAwaySince > 1000) { hideSettingsCover(); return }
+                } else settingsCoverAwaySince = 0L
                 handler.postDelayed(this, 500)
             } catch (_: Exception) {
                 try { handler.postDelayed(this, 500) } catch (_: Exception) { }
@@ -557,6 +563,7 @@ class PowerBlockService : AccessibilityService() {
     private fun showSettingsCover(host: String, title: String, sub: String) {
         settingsCoverHost = host
         settingsCoverHitAt = SystemClock.uptimeMillis()
+        settingsCoverAwaySince = 0L
         try {
             val v = ensureSettingsCover()
             settingsCoverTitle?.text = title
@@ -584,6 +591,7 @@ class PowerBlockService : AccessibilityService() {
     }
     private fun hideSettingsCover() {
         handler.removeCallbacks(settingsCoverCheck)
+        settingsCoverAwaySince = 0L
         settingsCoverHost = ""
         val v = settingsCover ?: return
         if (!isSettingsCoverAttached()) return
@@ -1329,7 +1337,7 @@ class PowerBlockService : AccessibilityService() {
         super.onServiceConnected()
         markLive(true) // Build 251 false-ON guard
         heartbeat(packageName, "connected", force = true)
-        try { Extra.logAttempt(this, "service", packageName, "connected Build 256 persistent cover guard") } catch (_: Exception) { }
+        try { Extra.logAttempt(this, "service", packageName, "connected Build 257 sticky cover guard") } catch (_: Exception) { }
         try {
             installCrashCatcher() // record any future crash in Diagnostics (kind "crash")
             L.load(this)
@@ -1783,15 +1791,20 @@ class PowerBlockService : AccessibilityService() {
             }
             // Build 254: cover lifts when a different app comes
             // to front (user's own Home/Back out of Settings).
+            // Build 257 sticky: Recents/launcher/transient events
+            // never hide at once (256 flicker). Only record; the
+            // cover check hides after >1 s confirmed away.
             if (isSettingsCoverAttached() &&
                 e.eventType == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED &&
                 pkg != settingsCoverHost && !pkg.contains("systemui") &&
                 !pkg.contains("inputmethod") && !pkg.contains("keyboard") &&
-                // Build 255: the uninstall dialog often comes from
-                // the installer package - that window must stay
-                // covered, not lift the cover.
                 !isSettingsLikePkg(pkg) && !pkg.contains("installer")
-            ) hideSettingsCover()
+            ) {
+                if (settingsCoverAwaySince == 0L)
+                    settingsCoverAwaySince = SystemClock.uptimeMillis()
+            } else if (isSettingsLikePkg(pkg) || pkg.contains("installer")) {
+                settingsCoverAwaySince = 0L
+            }
             // Build 255 fast path first, before heavy guards.
             if (fastSettingsCover(e)) return
             // Batch 1 (build 229): split-screen focus change / PiP

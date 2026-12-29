@@ -877,7 +877,7 @@ class HomeScreen(private val a: MainActivity) {
                 warnCard(
                     "!",
                     L.t("Protection is not working", "প্রটেকশন কাজ করছে না"),
-                    L.t("Accessibility shows ON but stopped. Tap, turn it off and on again.", "Accessibility ON দেখাচ্ছে কিন্তু থেমে গেছে। চাপ দিয়ে বন্ধ করে আবার চালু করুন।")
+                    L.t("Accessibility shows ON but stopped. The lock keeps running. Tap, turn it off and on again.", "Accessibility ON দেখাচ্ছে কিন্তু থেমে গেছে। লক চলতেই থাকবে। চাপ দিয়ে বন্ধ করে আবার চালু করুন।")
                 ) { a.startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS)) },
                 lp(MATCH, WRAP, b = a.dp(8))
             )
@@ -921,6 +921,20 @@ class HomeScreen(private val a: MainActivity) {
         }
         if (!Perm.accessibilityOn(a)) {
             a.toast(L.t("Enable Accessibility first", "আগে Accessibility চালু করুন"))
+            return
+        }
+        // Build 257: manual lock needs Device Admin (real wall).
+        if (!UninstallBlock.isActive(a)) {
+            a.dlg()
+                .setTitle(L.t("Turn on uninstall block first", "আগে আনইনস্টল ব্লক চালু করুন"))
+                .setMessage(L.t(
+                    "Without Device Admin, PowerLock 2 can be uninstalled during a lock. Turn it on, then start the lock.",
+                    "ডিভাইস অ্যাডমিন ছাড়া লক চলাকালীন PowerLock 2 আনইনস্টল করা যায়। আগে চালু করুন, তারপর লক শুরু করুন।"))
+                .setPositiveButton(L.t("Turn on", "চালু করুন")) { _, _ ->
+                    try { a.startActivity(UninstallBlock.enableIntent(a)) } catch (_: Exception) { }
+                }
+                .setNegativeButton(L.t("Cancel", "বাতিল"), null)
+                .show()
             return
         }
         val mode = unlockMode()

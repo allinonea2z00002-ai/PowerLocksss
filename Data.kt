@@ -1914,6 +1914,10 @@ object Store {
         rule: Int = PLACE_MODE_OUTSIDE, initiallyLocked: Boolean = true,
         startInside: Boolean = true, strictOverride: Boolean? = null
     ): Boolean {
+        // Build 257: Device Admin is the real uninstall wall.
+        // Manual lock refuses to start without it; scheduled/
+        // routine locks still start (warn below, never trap).
+        if (src == "manual" && !UninstallBlock.isActive(ctx)) return false
         if (isActive(ctx)) return false
         // Build 227: isActive finalizes an expired session and its
         // schedule catch-up may start a schedule lock in the same
