@@ -96,7 +96,7 @@ object Extra {
 
     /** Build number, bumped on every push — shown in Settings so the user can
      * confirm which build is installed. A String because L.num takes a String. */
-    const val BUILD_ID = "252"
+    const val BUILD_ID = "253"
 
     // ---------- extend time (never reduce) ----------
 
@@ -224,9 +224,14 @@ object Extra {
             // freezes or jumps with the wall clock.
             val now = Store.realNow(ctx)
             val mono = SystemClock.elapsedRealtime()
-            val last = lastLog[kind] ?: 0L
+            // Build 253: service start/stop and crash rows dedupe
+            // by detail too - a connect then unbind inside 3 s used
+            // to lose the unbind row, hiding why the service died.
+            val logKey = if (kind == "service" || kind == "crash")
+                kind + "|" + detail.take(60) else kind
+            val last = lastLog[logKey] ?: 0L
             if (last != 0L && mono - last < 3000L) return
-            lastLog[kind] = mono
+            lastLog[logKey] = mono
             val p = Store.lock(ctx)
             val old = attemptsArray(p) // build 200: cached parse
             val out = JSONArray()

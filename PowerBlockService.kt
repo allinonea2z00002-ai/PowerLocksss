@@ -347,6 +347,21 @@ class PowerBlockService : AccessibilityService() {
     // service. Lock-gated (only fires while protecting()); the uninstall
     // dialog is already covered by onUninstallAttempt.
     private var lastAppInfoBlock = 0L
+    // Build 253 silent guard: app-settings / uninstall hits press
+    // Back (or Home) ONCE with a strong cooldown and show NO
+    // overlay. Builds 251-252 still raised the WindowManager
+    // block overlay on every App-manager tap; with PowerLock
+    // itself in a floating/mini window that overlay attach/pop
+    // cycle kept generating window events until Accessibility
+    // died (~47 s in the Build 252 video). No overlay, no cycle.
+    private var lastSilentGuardAt = 0L
+    private var lastSilentGuardKey = ""
+    private fun silentGuardCooling(key: String): Boolean =
+        key == lastSilentGuardKey &&
+            SystemClock.uptimeMillis() - lastSilentGuardAt < 1200
+    private fun silentGuardCoolingForPkg(pkg: String): Boolean =
+        lastSilentGuardKey.contains("|$pkg") &&
+            SystemClock.uptimeMillis() - lastSilentGuardAt < 1200
     @Volatile
     private var urlCheckRunning = false
     private var siteReceiverOn = false
@@ -602,7 +617,7 @@ class PowerBlockService : AccessibilityService() {
                 // innocent focused pane.
                 val dialogState = if (labels.isEmpty()) -1
                     else uninstallDialogFocusState(labels)
-                if (dialogState >= 0 && uninstallBackTries < 20 &&
+                if (dialogState >= 0 && uninstallBackTries < 8 &&
                     SystemClock.uptimeMillis() < uninstallBackDeadline
                 ) {
                     uninstallBackTries++
@@ -611,7 +626,7 @@ class PowerBlockService : AccessibilityService() {
                     } else {
                         performGlobalAction(GLOBAL_ACTION_BACK)
                     }
-                    handler.postDelayed(this, 250)
+                    handler.postDelayed(this, 400) // Build 253: slower, bounded
                 }
                 // Dialog gone (or cap reached): stop. The block screen is taken
                 // down by uninstallOverlayHideChecked, not here.
@@ -660,7 +675,6 @@ class PowerBlockService : AccessibilityService() {
     private val dnsBack = Runnable { try { performGlobalAction(GLOBAL_ACTION_BACK) } catch (_: Exception) { } }
     private val userBack = Runnable { try { performGlobalAction(GLOBAL_ACTION_BACK) } catch (_: Exception) { } }
     private val installBack = Runnable { try { performGlobalAction(GLOBAL_ACTION_BACK) } catch (_: Exception) { } }
-    private val appInfoBack = Runnable { try { performGlobalAction(GLOBAL_ACTION_BACK) } catch (_: Exception) { } }
     // Build 107 "not working" fix (1 of 3): the uninstall block screen
     // auto-hides after 3 s. The screen is a WindowManager overlay, and
     // when Vivo force-stops the app on a Recents swipe the process dies
@@ -1085,7 +1099,7 @@ class PowerBlockService : AccessibilityService() {
         super.onServiceConnected()
         markLive(true) // Build 251 false-ON guard
         heartbeat(packageName, "connected", force = true)
-        try { Extra.logAttempt(this, "service", packageName, "connected") } catch (_: Exception) { }
+        try { Extra.logAttempt(this, "service", packageName, "connected Build 253 silent guard") } catch (_: Exception) { }
         try {
             installCrashCatcher() // record any future crash in Diagnostics (kind "crash")
             L.load(this)
@@ -1522,6 +1536,12 @@ class PowerBlockService : AccessibilityService() {
         try {
             heartbeat(pkg, e.className?.toString() ?: "")
             maybeReviveKeepAlive() // the system re-binds this service, so it revives the keep-alive service
+            // Build 253: our own windows (floating/mini countdown,
+            // overlay, main UI) need no guard scan - every guard
+            // already returns for our package, but the countdown
+            // content-event storm still walked the routing below
+            // on every tick while App manager was in front.
+            if (pkg == packageName) return
             // Batch 1 (build 229): split-screen focus change / PiP
             // appearing fires windows-changed, often with no window
             // state/content event for the newly focused pane - a
@@ -2166,7 +2186,7 @@ class PowerBlockService : AccessibilityService() {
         // Batch 2 (item 3): per-window 120 ms throttle; a dropped
         // content scan is rechecked, never lost on a static page.
         if (e.eventType == AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED) {
-            if (guardThrottled("guarded", pkg, wid, 120, force, cls)) return
+            if (guardThrottled("guarded", pkg, wid, 250, force, cls)) return
         } else {
             stampGuardScan("guarded", pkg, wid)
         }
@@ -2238,15 +2258,18 @@ class PowerBlockService : AccessibilityService() {
                 !shape.switchRowPowerLock
             ) return
             val now = SystemClock.uptimeMillis()
-            if (now - lastAction < 300) {
-                // action throttle drop: recheck, do not lose it
+            if (now - lastAction < 1200) {
+                // Build 253 strong cooldown; recheck at expiry so a
+                // page still open then is kicked, not lost.
                 scheduleGuardRecheck(
-                    "guarded", pkg, wid, 300 - (now - lastAction) + 20, cls
+                    "guarded", pkg, wid, 1200 - (now - lastAction) + 20, cls
                 )
                 return
             }
             lastAction = now
-            Extra.logAttempt(this, "settings", pkg)
+            lastSilentGuardAt = now
+            lastSilentGuardKey = "settings|$pkg"
+            Extra.logAttempt(this, "settings", pkg, "silent Home, no overlay")
             performGlobalAction(GLOBAL_ACTION_HOME)
         } finally {
             if (rootOverride == null) {
@@ -2374,7 +2397,7 @@ class PowerBlockService : AccessibilityService() {
         // Batch 2 (item 3): per-window 120 ms throttle; a dropped
         // content scan is rechecked, never lost on a static page.
         if (type == AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED) {
-            if (guardThrottled("a11y", pkg, wid, 120, force, clsEarly)) return
+            if (guardThrottled("a11y", pkg, wid, 250, force, clsEarly)) return
         } else {
             stampGuardScan("a11y", pkg, wid)
         }
@@ -2494,16 +2517,17 @@ class PowerBlockService : AccessibilityService() {
             !ownServiceDesc &&
             !(turnOffWord && (serviceWord || ownOnPage))) return
         val now = SystemClock.uptimeMillis()
-        if (now - lastA11yAction < 100) {
-            // Batch 2 (item 3): action-throttle drop is rechecked,
-            // not lost on a static page.
+        if (now - lastA11yAction < 800) {
+            // Build 253 strong cooldown; recheck at expiry.
             scheduleGuardRecheck(
-                "a11y", pkg, wid, 100 - (now - lastA11yAction) + 20, clsEarly
+                "a11y", pkg, wid, 800 - (now - lastA11yAction) + 20, clsEarly
             )
             return
         }
         lastA11yAction = now
-        Extra.logAttempt(this, "accessibility", pkg)
+        lastSilentGuardAt = now
+        lastSilentGuardKey = "a11y|$pkg"
+        Extra.logAttempt(this, "accessibility", pkg, "silent Home, no overlay")
         performGlobalAction(GLOBAL_ACTION_HOME)
     }
 
@@ -3298,8 +3322,9 @@ class PowerBlockService : AccessibilityService() {
                 !cPkg.contains("installer") &&
                 !isSettingsLikePkg(cPkg)) return false
             val clickTarget = recentProtectedPkg ?: packageName
-            try { performGlobalAction(GLOBAL_ACTION_HOME) }
-            catch (_: Exception) { }
+            // Build 253: silent single Back inside showUninstallBlock;
+            // the old Home + overlay + Back triple action fed the
+            // window-event cycle that killed Accessibility.
             return showUninstallBlock(
                 clickTarget, cPkg, guardWindowId(e, null), -1,
                 uninstallProtectLabels(), dialog = false)
@@ -3314,6 +3339,14 @@ class PowerBlockService : AccessibilityService() {
         val pkg = e.packageName?.toString() ?: return false
         if (pkg == packageName) return false
         val now = SystemClock.uptimeMillis()
+        // Build 253: during the silent-guard cooldown, content
+        // events from the same host are not rescanned at all -
+        // the Back already left the page, and rescanning the
+        // list/animation storm is what buried the service.
+        // State-changed (a page/dialog actually opening) still
+        // scans, so a fresh detail page is never skipped.
+        if (type == AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED &&
+            silentGuardCoolingForPkg(pkg)) return true
         val wid = guardWindowId(e, rootOverride)
         // Batch 2 (item 3): per-window 50 ms throttle + recheck.
         if (type == AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED) {
@@ -3612,67 +3645,37 @@ class PowerBlockService : AccessibilityService() {
         labels: Map<String, String>, dialog: Boolean = true
     ): Boolean {
         val now = SystemClock.uptimeMillis()
-        // Build 252 cooldown: the same guard screen is already up
-        // for this package - it covers the page, so re-showing,
-        // re-Backing and re-logging only feeds the event storm.
-        val topNow = overlayStack.lastOrNull()
-        if (topNow != null && topNow.guard && topNow.pkg == pkg &&
-            isBlockOverlayAttached() && now - lastUninstallBlock < 1500
-        ) return true
-        // 200 ms dedup (was 1000 ms): a fast re-tap must be blocked too.
-        // Batch 2 (item 3): a dedup drop is rechecked after the
-        // dedup expires, so a static dialog is not lost.
-        if (now - lastUninstallBlock < 200) {
-            if (dialog) scheduleGuardRecheck("uninstall", pkg, wid,
-                200 - (now - lastUninstallBlock) + 20,
-                "")
+        val key = "uninstall|$pkg|$target"
+        // Build 253 silent guard (replaces the overlay block):
+        // ONE Back, no WindowManager overlay, strong 1.2 s
+        // cooldown. The overlay attach/pop cycle - with
+        // PowerLock itself in a floating/mini window - kept
+        // firing window events and rescans until OriginOS
+        // killed Accessibility (Build 252 video, ~47 s).
+        // A detail/menu/Store page is left by that single Back;
+        // a confirm dialog gets Back plus a bounded repeat
+        // while it is verifiably still up. A hit inside the
+        // cooldown is rechecked at expiry, never lost.
+        if (silentGuardCooling(key)) {
+            scheduleGuardRecheck("uninstall", pkg, wid,
+                1200 - (now - lastSilentGuardAt) + 20, "")
             return true
         }
+        lastSilentGuardAt = now
+        lastSilentGuardKey = key
         lastUninstallBlock = now
-        // Build 237: log AFTER overlay+Back (logAttempt rebuilds a
-        // 1000-entry JSON; it used to delay the block screen).
-        // Instant block screen, like the power-menu shield: the screen covers
-        // the uninstall UI at once, with the protected app's name and a
-        // "হোমে ফিরুন" button. Back is pressed at once (0 ms, build 152)
-        // and repeated while the dialog is still there, so a fast Uninstall
-        // tap can never win — the Play Store page / dialog goes back behind
-        // the overlay. No automatic Home — that would hide the screen at
-        // once; the user taps the button to go Home.
-        // limitBlockActive keeps the screen up without a lock (same as a
-        // daily-limit block). The whole block action is try-caught: a throw
-        // here would kill the service and Android would show
-        // "This service is malfunctioning" — the block must never crash.
-        limitBlockActive = true
-        try {
-            showBlockOverlay(pkg, L.t("Uninstall is blocked", "আনইনস্টল ব্লক করা আছে"), labels[target] ?: target, guard = true)
-        } catch (ex: Exception) {
-            // overlay failed: still block so the uninstall cannot complete
-            pressBackForWindow(dialogWindowId)
-            Extra.logAttempt(this, "uninstall", target, labels[target] ?: target)
-            return true
-        }
-        // Build 152: Back at once (0 ms, was 300 ms) and again every 100 ms
-        // while the dialog is still there; the screen hides only once the
-        // dialog is gone (checked 3 s hide, see uninstallOverlayHideChecked).
-        // Batch 1: pressBackForWindow - Home instead of Back when the
-        // dialog sits in the non-focused split pane.
         handler.removeCallbacks(uninstallBack)
         handler.removeCallbacks(uninstallBackRepeat)
-        pressBackForWindow(dialogWindowId)
+        pressBackForWindow(if (dialogWindowId >= 0) dialogWindowId else wid)
         if (dialog) {
-            // Confirm dialog: repeat Back while it is still up.
             uninstallBackTries = 0
-            uninstallBackDeadline = now + 5000
-            uninstallHideDeadline = now + 10000
-            handler.postDelayed(uninstallBackRepeat, 250)
-            scheduleBlockOverlayHideChecked() // build 226: generation-armed
-        } else {
-            // Build 252: menu / App-info detail / Store page is not
-            // a dialog - one Back leaves it; the 100 ms repeat loop
-            // (all-window scans each tick) only stormed the service.
-            scheduleBlockOverlayHide()
+            uninstallBackDeadline = now + 4000
+            handler.postDelayed(uninstallBackRepeat, 400)
         }
-        Extra.logAttempt(this, "uninstall", target, labels[target] ?: target)
+        Extra.logAttempt(this, "uninstall", target,
+            (labels[target] ?: target) +
+                if (dialog) " - silent Back, dialog"
+                else " - silent Back, page")
         return true
     }
 
@@ -4703,7 +4706,7 @@ class PowerBlockService : AccessibilityService() {
         val wid = guardWindowId(e, rootOverride)
         // Batch 2 (item 3): per-window 50 ms throttle + recheck.
         if (type == AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED) {
-            if (guardThrottled("appinfo", pkg, wid, 80, force,
+            if (guardThrottled("appinfo", pkg, wid, 250, force,
                     e.className?.toString() ?: "")) return
         } else {
             stampGuardScan("appinfo", pkg, wid)
@@ -4788,28 +4791,21 @@ class PowerBlockService : AccessibilityService() {
         // that merely mentions PowerLock in an unrecognised system
         // app is not blocked.
         if (!knownHost && !titleOwn) return
-        // Build 252 cooldown: same guard screen already up.
-        val topAi = overlayStack.lastOrNull()
-        if (topAi != null && topAi.guard && topAi.pkg == pkg &&
-            isBlockOverlayAttached() && now - lastAppInfoBlock < 1500
-        ) return
-        if (now - lastAppInfoBlock < 200) {
+        // Build 253 silent guard: ONE Back, NO overlay, strong
+        // 1.2 s cooldown. The overlay attach/pop cycle on every
+        // App-manager tap (PowerLock in a floating window) is
+        // what killed Accessibility in Builds 251-252.
+        if (now - lastAppInfoBlock < 1200) {
             scheduleGuardRecheck("appinfo", pkg, wid,
-                200 - (now - lastAppInfoBlock) + 20, clsInfo)
+                1200 - (now - lastAppInfoBlock) + 20, clsInfo)
             return
         }
         lastAppInfoBlock = now
-        Extra.logAttempt(this, "appdata", pkg, "App info")
-        limitBlockActive = true
-        try {
-            showBlockOverlay(pkg, L.t("App settings are blocked during a lock", "লক চলাকালীন অ্যাপ সেটিংস ব্লক করা আছে"), "PowerLock 2", guard = true)
-        } catch (ex: Exception) {
-            pressBackForWindow(rootWindowId(root))
-            return
-        }
-        handler.removeCallbacks(appInfoBack)
-        scheduleGuardBack(rootWindowId(root))
-        scheduleBlockOverlayHide() // build 226: generation-armed
+        lastSilentGuardAt = now
+        lastSilentGuardKey = "appinfo|$pkg"
+        Extra.logAttempt(this, "appdata", pkg,
+            "App info - silent Back, no overlay")
+        pressBackForWindow(rootWindowId(root))
     }
 
     private fun onFocusApp(e: AccessibilityEvent) {
@@ -8443,14 +8439,14 @@ class PowerBlockService : AccessibilityService() {
 
     override fun onUnbind(intent: Intent?): Boolean {
         markLive(false) // Build 251 false-ON guard
-        try { Extra.logAttempt(this, "service", lastEventPkg, "unbind $lastEventClass") } catch (_: Exception) { }
+        try { Extra.logAttempt(this, "service", lastEventPkg, "unbind $lastEventClass lastGuard=$lastSilentGuardKey") } catch (_: Exception) { }
         try { cleanup() } catch (ex: Exception) { }
         return super.onUnbind(intent)
     }
 
     override fun onDestroy() {
         markLive(false) // Build 251 false-ON guard
-        try { Extra.logAttempt(this, "service", lastEventPkg, "destroy $lastEventClass") } catch (_: Exception) { }
+        try { Extra.logAttempt(this, "service", lastEventPkg, "destroy $lastEventClass lastGuard=$lastSilentGuardKey") } catch (_: Exception) { }
         try { cleanup() } catch (ex: Exception) { }
         super.onDestroy()
     }
