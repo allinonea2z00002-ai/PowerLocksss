@@ -332,6 +332,85 @@ class PowerBlockService : AccessibilityService() {
     // service. Lock-gated (only fires while protecting()); the uninstall
     // dialog is already covered by onUninstallAttempt.
     private var lastAppInfoBlock = 0L
+    // Build 251 (user's calm guard): own App-info / uninstall /
+    // Accessibility / Device-Admin pages during a lock show ONE
+    // stable block screen with a 5 s countdown (touch blocked
+    // behind it), then ONE Home action. No repeated Back, no
+    // overlay storm - fighting Settings is what made OriginOS
+    // unbind (kill) the Accessibility service in Builds 251-256
+    // of the previous attempt. While the countdown runs, repeat
+    // detections do nothing; a fresh entry after Home starts a
+    // fresh calm 5 s, so Home fires at most once per 5 s.
+    private var calmUntil = 0L
+    private var calmGen = 0
+    private var calmPkg: String? = null
+
+    private fun calmActive(): Boolean =
+        SystemClock.uptimeMillis() < calmUntil && isBlockOverlayAttached()
+
+    /** Show the calm 5 s block screen for an own-settings page.
+     *  Returns true always (the page is handled). */
+    private fun calmBlock(
+        pkg: String, title: String, subBase: String, kind: String
+    ): Boolean {
+        val now = SystemClock.uptimeMillis()
+        if (now < calmUntil && isBlockOverlayAttached()) return true
+        calmUntil = now + 5000
+        calmPkg = pkg
+        val gen = ++calmGen
+        limitBlockActive = true
+        // No guard auto-hide / Back-repeat may fight this screen.
+        handler.removeCallbacks(uninstallOverlayHide)
+        handler.removeCallbacks(uninstallOverlayHideChecked)
+        handler.removeCallbacks(uninstallBack)
+        handler.removeCallbacks(uninstallBackRepeat)
+        fun subFor(n: Int): String = subBase + "\n" + L.t(
+            "Going Home in " + n + "s",
+            L.num(n.toString()) + " সেকেন্ডে হোমে যাচ্ছে"
+        )
+        try {
+            showBlockOverlay(pkg, subFor(5), title, guard = true)
+        } catch (ex: Exception) {
+            // Overlay failed: ONE Home, never a Back loop.
+            calmUntil = 0L
+            try { performGlobalAction(GLOBAL_ACTION_HOME) } catch (_: Exception) { }
+            Extra.logAttempt(this, kind, pkg)
+            return true
+        }
+        // showBlockOverlay may have re-armed nothing, but a prior
+        // guard timer must not hide the calm screen at 3 s.
+        handler.removeCallbacks(uninstallOverlayHide)
+        handler.removeCallbacks(uninstallOverlayHideChecked)
+        Extra.logAttempt(this, kind, pkg)
+        val tick = object : Runnable {
+            override fun run() {
+                if (gen != calmGen) return
+                val left = calmUntil - SystemClock.uptimeMillis()
+                if (left <= 0) {
+                    val target = calmPkg
+                    calmUntil = 0L
+                    calmPkg = null
+                    try { hideBlockOverlay(rescanAfter = false) } catch (_: Exception) { }
+                    // One Home only if the guarded page is still in
+                    // front (or Home/Recents); if the user already
+                    // moved to another app, do not yank them Home.
+                    val fg = lastForegroundPkg
+                    if (fg == null || fg == target ||
+                        fg.contains("settings") || fg.contains("installer") ||
+                        resolveHomePkgs().contains(fg)
+                    ) {
+                        try { performGlobalAction(GLOBAL_ACTION_HOME) } catch (_: Exception) { }
+                    }
+                    return
+                }
+                val n = ((left + 999) / 1000).toInt().coerceIn(1, 5)
+                try { blockOverlaySub?.text = subFor(n) } catch (_: Exception) { }
+                handler.postDelayed(this, 250)
+            }
+        }
+        handler.postDelayed(tick, 250)
+        return true
+    }
     @Volatile
     private var urlCheckRunning = false
     private var siteReceiverOn = false
@@ -1503,6 +1582,13 @@ class PowerBlockService : AccessibilityService() {
             if (e.eventType == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED && pkg != packageName) {
                 lastForegroundPkg = pkg
             }
+            // Build 251: calm screen up over an own-settings page:
+            // repeat Settings/installer/launcher events are ignored
+            // until the countdown ends with its one Home action.
+            if (calmActive() && pkg != packageName &&
+                (isGuarded(pkg) || pkg.contains("settings") ||
+                    pkg.contains("installer") || resolveHomePkgs().contains(pkg))
+            ) return
             // Uninstall protection: runs before the lock-gated routing below —
             // a protected app's uninstall must be blocked instantly even with
             // no lock running.
@@ -2164,8 +2250,12 @@ class PowerBlockService : AccessibilityService() {
                 return
             }
             lastAction = now
-            Extra.logAttempt(this, "settings", pkg)
-            performGlobalAction(GLOBAL_ACTION_HOME)
+            calmBlock(
+                pkg, "PowerLock 2",
+                L.t("App settings are blocked during a lock",
+                    "লক চলাকালীন অ্যাপ সেটিংস ব্লক করা আছে"),
+                "settings"
+            )
         } finally {
             if (rootOverride == null) {
                 try { root.recycle() } catch (_: Exception) { }
@@ -2410,8 +2500,12 @@ class PowerBlockService : AccessibilityService() {
             return
         }
         lastA11yAction = now
-        Extra.logAttempt(this, "accessibility", pkg)
-        performGlobalAction(GLOBAL_ACTION_HOME)
+        calmBlock(
+            pkg, "PowerLock 2",
+            L.t("Accessibility settings are blocked during a lock",
+                "লক চলাকালীন Accessibility সেটিংস ব্লক করা আছে"),
+            "accessibility"
+        )
     }
 
     /**
@@ -3190,8 +3284,10 @@ class PowerBlockService : AccessibilityService() {
                 !cPkg.contains("installer") &&
                 !cPkg.contains("settings")) return false
             val clickTarget = recentProtectedPkg ?: packageName
-            try { performGlobalAction(GLOBAL_ACTION_HOME) }
-            catch (_: Exception) { }
+            if (clickTarget != packageName) {
+                try { performGlobalAction(GLOBAL_ACTION_HOME) }
+                catch (_: Exception) { }
+            }
             return showUninstallBlock(
                 clickTarget, cPkg, guardWindowId(e, null), -1,
                 uninstallProtectLabels())
@@ -3512,6 +3608,17 @@ class PowerBlockService : AccessibilityService() {
             return true
         }
         lastUninstallBlock = now
+        // Build 251: OWN uninstall (menu, App info tap, confirm
+        // dialog - protection ON or OFF) gets the calm screen:
+        // 5 s countdown, touch blocked, then one Home. No Back,
+        // no repeat. Other protected apps keep the fast path.
+        if (target == packageName) {
+            return calmBlock(
+                pkg, labels[target] ?: "PowerLock 2",
+                L.t("Uninstall is blocked", "আনইনস্টল ব্লক করা আছে"),
+                "uninstall"
+            )
+        }
         // Build 237: log AFTER overlay+Back (logAttempt rebuilds a
         // 1000-entry JSON; it used to delay the block screen).
         // Instant block screen, like the power-menu shield: the screen covers
@@ -4632,17 +4739,14 @@ class PowerBlockService : AccessibilityService() {
             return
         }
         lastAppInfoBlock = now
-        Extra.logAttempt(this, "appdata", pkg, "App info")
-        limitBlockActive = true
-        try {
-            showBlockOverlay(pkg, L.t("App settings are blocked during a lock", "লক চলাকালীন অ্যাপ সেটিংস ব্লক করা আছে"), "PowerLock 2", guard = true)
-        } catch (ex: Exception) {
-            pressBackForWindow(rootWindowId(root))
-            return
-        }
-        handler.removeCallbacks(appInfoBack)
-        scheduleGuardBack(rootWindowId(root))
-        scheduleBlockOverlayHide() // build 226: generation-armed
+        // Build 251: calm screen + countdown + one Home; the old
+        // overlay + scheduled Back fought Settings (unbind).
+        calmBlock(
+            pkg, "PowerLock 2",
+            L.t("App settings are blocked during a lock",
+                "লক চলাকালীন অ্যাপ সেটিংস ব্লক করা আছে"),
+            "appdata"
+        )
     }
 
     private fun onFocusApp(e: AccessibilityEvent) {
@@ -5112,6 +5216,11 @@ class PowerBlockService : AccessibilityService() {
         val btn = primaryBtn(L.t("Back to Home", "হোমে ফিরুন"))
         btn.setOnClickListener {
             try {
+                // Build 251: tapping Home cancels a calm countdown,
+                // so its tick cannot press Home again seconds later.
+                calmUntil = 0L
+                calmPkg = null
+                calmGen++
                 hideBlockOverlay(rescanAfter = false)
                 performGlobalAction(GLOBAL_ACTION_HOME)
             } catch (_: Exception) { }

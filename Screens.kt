@@ -912,6 +912,20 @@ class HomeScreen(private val a: MainActivity) {
             a.toast(L.t("Enable Accessibility first", "আগে Accessibility চালু করুন"))
             return
         }
+        // Build 251: manual lock needs Device Admin (real wall).
+        if (!UninstallBlock.isActive(a)) {
+            a.dlg()
+                .setTitle(L.t("Turn on uninstall block first", "আগে আনইনস্টল ব্লক চালু করুন"))
+                .setMessage(L.t(
+                    "Without Device Admin, PowerLock 2 can be uninstalled during a lock. Turn it on, then start the lock.",
+                    "ডিভাইস অ্যাডমিন ছাড়া লক চলাকালীন PowerLock 2 আনইনস্টল করা যায়। আগে চালু করুন, তারপর লক শুরু করুন।"))
+                .setPositiveButton(L.t("Turn on", "চালু করুন")) { _, _ ->
+                    try { a.startActivity(UninstallBlock.enableIntent(a)) } catch (_: Exception) { }
+                }
+                .setNegativeButton(L.t("Cancel", "বাতিল"), null)
+                .show()
+            return
+        }
         val mode = unlockMode()
         if (mode == UNLOCK_TIME) {
             startTimeSession()
