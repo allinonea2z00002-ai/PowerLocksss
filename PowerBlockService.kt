@@ -381,20 +381,31 @@ class PowerBlockService : AccessibilityService() {
     // Build 255: fast lightweight cover recheck (200 ms). The
     // 1.5 s full rescan left the uninstall dialog uncovered and
     // was too slow to re-cover. Targeted text search only.
+    // Build 256: NO time expiry. Build 255 video: cover lifted
+    // after ~4 s while App info was still in front (the 2.5 s
+    // no-hit expiry fired because the danger search cannot see
+    // through the cover), then the uninstall dialog opened
+    // uncovered and the app could be deleted. The cover now
+    // persists indefinitely while Settings/installer stays in
+    // front during a lock. It lifts only when the foreground
+    // package leaves Settings/installer, the lock ends, or the
+    // cover button opens PowerLock.
     private val settingsCoverCheck = object : Runnable {
         override fun run() {
             try {
                 if (!isSettingsCoverAttached()) return
-                if (settingsDangerStillVisible()) {
-                    settingsCoverHitAt = SystemClock.uptimeMillis()
+                if (!protectingOrArmed()) { hideSettingsCover(); return }
+                val fg = lastForegroundPkg ?: ""
+                if (fg.isNotEmpty() && fg != packageName &&
+                    !isSettingsLikePkg(fg) && !fg.contains("installer") &&
+                    !fg.contains("systemui") && !fg.contains("inputmethod") &&
+                    !fg.contains("keyboard")) {
+                    hideSettingsCover(); return
                 }
-                if (!isSettingsCoverAttached()) return
-                if (SystemClock.uptimeMillis() - settingsCoverHitAt > 2500) {
-                    hideSettingsCover()
-                } else {
-                    handler.postDelayed(this, 200)
-                }
-            } catch (_: Exception) { }
+                handler.postDelayed(this, 500)
+            } catch (_: Exception) {
+                try { handler.postDelayed(this, 500) } catch (_: Exception) { }
+            }
         }
     }
     private fun targetedHas(root: AccessibilityNodeInfo, vararg words: String): Boolean {
@@ -567,7 +578,7 @@ class PowerBlockService : AccessibilityService() {
                 )
                 wm.addView(v, params)
                 handler.removeCallbacks(settingsCoverCheck)
-                handler.postDelayed(settingsCoverCheck, 200)
+                handler.postDelayed(settingsCoverCheck, 500)
             }
         } catch (_: Exception) { }
     }
@@ -1318,7 +1329,7 @@ class PowerBlockService : AccessibilityService() {
         super.onServiceConnected()
         markLive(true) // Build 251 false-ON guard
         heartbeat(packageName, "connected", force = true)
-        try { Extra.logAttempt(this, "service", packageName, "connected Build 255 fast cover guard") } catch (_: Exception) { }
+        try { Extra.logAttempt(this, "service", packageName, "connected Build 256 persistent cover guard") } catch (_: Exception) { }
         try {
             installCrashCatcher() // record any future crash in Diagnostics (kind "crash")
             L.load(this)
@@ -1489,6 +1500,7 @@ class PowerBlockService : AccessibilityService() {
         // a daily-limit app must re-check at once, not wait for
         // an event/ticker that may never come on a static screen.
         if (lockJustEnded) {
+            hideSettingsCover()
             scheduleGuardRecheck("rescan", "", -1, 300)
         }
     }
@@ -5339,7 +5351,7 @@ class PowerBlockService : AccessibilityService() {
                 // (trackUsage owns that app's slice).
                 val paused = usagePausedPkg
                 if (usagePkg == null && paused != null) {
-                    val fg = lastForegroundPkg
+                    val fg = lastForegroundPkg ?: ""
                     if (fg == paused) {
                         usagePkg = paused
                         usageSince = now
@@ -5809,7 +5821,7 @@ class PowerBlockService : AccessibilityService() {
     private fun guardEntryValid(entry: OverlayEntry): Boolean {
         if (!protecting() && !entry.limitActive) return false
         if (pkgStillVisible(entry.pkg)) return true
-        val fg = lastForegroundPkg
+        val fg = lastForegroundPkg ?: ""
         if (fg == entry.pkg) return true
         val transitionFg = fg == null || isLauncherPkg(fg) ||
             isSystemUiPkg(fg)
@@ -5867,7 +5879,7 @@ class PowerBlockService : AccessibilityService() {
             (entry.limitActive && (daily == null || limitReached(daily)))
         if (!stateValid) return false
         if (pkgStillVisible(entry.pkg)) return true
-        val fg = lastForegroundPkg
+        val fg = lastForegroundPkg ?: ""
         if (fg == entry.pkg) return true // window list lagging the event
         // Verification edges (item 2): Home/Recents/SystemUI only
         // keeps an entry valid through a short transition grace
@@ -7005,7 +7017,7 @@ class PowerBlockService : AccessibilityService() {
         lateinit var runnable: Runnable
         runnable = Runnable {
             if (pendingUrl[mapKey] === runnable) pendingUrl.remove(mapKey)
-            val fg = lastForegroundPkg
+            val fg = lastForegroundPkg ?: ""
             if (protecting() && siteUrlOn &&
                 (fg == null || fg == pkg || isBrowser(fg) || pkgStillVisible(pkg))
             ) {
@@ -7199,7 +7211,7 @@ class PowerBlockService : AccessibilityService() {
         lateinit var runnable: Runnable
         runnable = Runnable {
             if (pendingTypedKw[mapKey] === runnable) pendingTypedKw.remove(mapKey)
-            val fg = lastForegroundPkg
+            val fg = lastForegroundPkg ?: ""
             if (protecting() && siteKwOn &&
                 (fg == null || fg == pkg || pkgStillVisible(pkg))
             ) {
@@ -8632,7 +8644,7 @@ class PowerBlockService : AccessibilityService() {
         try {
             if (isBlockOverlayAttached()) return // never left - nothing to do
             if (!protecting() && !wasLimit) return // block no longer applies
-            val fg = lastForegroundPkg
+            val fg = lastForegroundPkg ?: ""
             if (fg != null && fg != pkg && fg != packageName &&
                 !isSystemUiPkg(fg) && !isLauncherPkg(fg)
             ) return // user is in another app now

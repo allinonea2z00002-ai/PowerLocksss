@@ -2016,6 +2016,22 @@ object Store {
             )
             Handler(Looper.getMainLooper()).post {
                 try { Toast.makeText(ctx, warnAdmin, Toast.LENGTH_LONG).show() } catch (_: Exception) {}
+                // Build 256: prominent high-priority notification too -
+                // a toast alone is easy to miss, and without Device
+                // Admin the uninstall wall is only the cover.
+                try {
+                    val nm = ctx.getSystemService(Context.NOTIFICATION_SERVICE) as android.app.NotificationManager
+                    nm.createNotificationChannel(
+                        android.app.NotificationChannel("powerlock_alert", L.t("Boundary alerts", "সীমানা সতর্কতা"), android.app.NotificationManager.IMPORTANCE_HIGH)
+                    )
+                    val nb = android.app.Notification.Builder(ctx, "powerlock_alert")
+                        .setSmallIcon(android.R.drawable.ic_dialog_alert)
+                        .setContentTitle(L.t("Uninstall block is OFF", "আনইনস্টল ব্লক বন্ধ"))
+                        .setContentText(warnAdmin)
+                        .setStyle(android.app.Notification.BigTextStyle().bigText(warnAdmin))
+                        .setAutoCancel(true)
+                    nm.notify(78, nb.build())
+                } catch (_: Exception) {}
             }
         }
         if (!safeBool(st, "ntp_on", true)) {
