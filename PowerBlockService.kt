@@ -78,21 +78,6 @@ class PowerBlockService : AccessibilityService() {
          * in the Diagnostic card so it reads simply. Capped at 60 lines. */
         val debugSummary = mutableListOf<String>()
 
-        // Build 251 false-ON guard (same as public 1.0.2.0): true only
-        // while this service instance is actually connected. The system
-        // enabled-list can still say ON after the service died
-        // ("malfunctioning"), which used to leave protection silently
-        // off - the phone showed protection ON, no crash, yet App info
-        // opened and Accessibility could be switched off.
-        @Volatile private var live = false
-        @Volatile var lastLiveAt = 0L
-            private set
-        fun isLive(): Boolean = live
-        internal fun markLive(v: Boolean) {
-            live = v
-            if (v) lastLiveAt = System.currentTimeMillis()
-        }
-
     }
 
     private val handler = Handler(Looper.getMainLooper())
@@ -347,259 +332,6 @@ class PowerBlockService : AccessibilityService() {
     // service. Lock-gated (only fires while protecting()); the uninstall
     // dialog is already covered by onUninstallAttempt.
     private var lastAppInfoBlock = 0L
-    // Build 253 silent guard: app-settings / uninstall hits press
-    // Back (or Home) ONCE with a strong cooldown and show NO
-    // overlay. Builds 251-252 still raised the WindowManager
-    // block overlay on every App-manager tap; with PowerLock
-    // itself in a floating/mini window that overlay attach/pop
-    // cycle kept generating window events until Accessibility
-    // died (~47 s in the Build 252 video). No overlay, no cycle.
-    private var lastSilentGuardAt = 0L
-    private var lastSilentGuardKey = ""
-    private fun silentGuardCooling(key: String): Boolean =
-        key == lastSilentGuardKey &&
-            SystemClock.uptimeMillis() - lastSilentGuardAt < 1200
-    private fun silentGuardCoolingForPkg(pkg: String): Boolean =
-        lastSilentGuardKey.contains("|$pkg") &&
-            SystemClock.uptimeMillis() - lastSilentGuardAt < 1200
-    // Build 254 cover guard: Build 253 proved a single silent
-    // Back on VivoSubSettings is enough for OriginOS to unbind
-    // Accessibility (diag: silent Back page -> unbind+destroy,
-    // no crash). So the app-settings family now performs NO
-    // global action at all: a persistent accessibility-overlay
-    // cover sits over the dangerous page (touch cannot reach
-    // it), stays attached while the page is verifiably still
-    // there (1.5 s recheck, no attach/pop cycle), and lifts
-    // when the user leaves with their own Back/Home or opens
-    // PowerLock from the cover button. Device Admin remains
-    // the uninstall wall underneath.
-    private var settingsCover: View? = null
-    private var settingsCoverTitle: TextView? = null
-    private var settingsCoverSub: TextView? = null
-    private var settingsCoverHost = ""
-    private var settingsCoverHitAt = 0L
-    // Build 257 sticky: first time a confirmed non-Settings
-    // foreground was seen; hide only after >1 s of it.
-    private var settingsCoverAwaySince = 0L
-    // Build 255: fast lightweight cover recheck (200 ms). The
-    // 1.5 s full rescan left the uninstall dialog uncovered and
-    // was too slow to re-cover. Targeted text search only.
-    // Build 256: NO time expiry. Build 255 video: cover lifted
-    // after ~4 s while App info was still in front (the 2.5 s
-    // no-hit expiry fired because the danger search cannot see
-    // through the cover), then the uninstall dialog opened
-    // uncovered and the app could be deleted. The cover now
-    // persists indefinitely while Settings/installer stays in
-    // front during a lock. It lifts only when the foreground
-    // package leaves Settings/installer, the lock ends, or the
-    // cover button opens PowerLock.
-    private val settingsCoverCheck = object : Runnable {
-        override fun run() {
-            try {
-                if (!isSettingsCoverAttached()) return
-                if (!protectingOrArmed()) { hideSettingsCover(); return }
-                val fg = lastForegroundPkg ?: ""
-                val away = fg.isNotEmpty() && fg != packageName &&
-                    !isSettingsLikePkg(fg) && !fg.contains("installer") &&
-                    !fg.contains("systemui") && !fg.contains("inputmethod") &&
-                    !fg.contains("keyboard")
-                if (away) {
-                    val nowC = SystemClock.uptimeMillis()
-                    if (settingsCoverAwaySince == 0L) settingsCoverAwaySince = nowC
-                    else if (nowC - settingsCoverAwaySince > 1000) { hideSettingsCover(); return }
-                } else settingsCoverAwaySince = 0L
-                handler.postDelayed(this, 500)
-            } catch (_: Exception) {
-                try { handler.postDelayed(this, 500) } catch (_: Exception) { }
-            }
-        }
-    }
-    private fun targetedHas(root: AccessibilityNodeInfo, vararg words: String): Boolean {
-        for (w in words) {
-            val nodes = try { root.findAccessibilityNodeInfosByText(w) } catch (_: Exception) { null }
-            if (!nodes.isNullOrEmpty()) {
-                nodes.forEach { try { it.recycle() } catch (_: Exception) { } }
-                return true
-            }
-        }
-        return false
-    }
-    /** Build 255 fast detail/dialog proof: own name/package plus a
-     *  dangerous-action marker, by targeted search (no full tree
-     *  collect, no pageShape). A list merely naming PowerLock has
-     *  no Uninstall/Force stop/App info marker row of its own
-     *  detail page, so the list stays usable. */
-    private fun fastSettingsDanger(root: AccessibilityNodeInfo): Boolean {
-        val own = targetedHas(root, "PowerLock", packageName)
-        if (!own) {
-            // Generic uninstall confirm names no app.
-            return targetedHas(root, "Uninstall this app", "আনইনস্টল করবেন") &&
-                targetedHas(root, "Cancel", "বাতিল")
-        }
-        return targetedHas(root, "Uninstall", "আনইনস্টল", "Force stop",
-            "জোর করে থামান", "App info", "অ্যাপের তথ্য", "Clear storage",
-            "Accessibility", "অ্যাক্সেসিবিলিটি", "Deactivate", "ডিঅ্যাক্টিভেট")
-    }
-    private fun settingsDangerStillVisible(): Boolean {
-        try {
-            for (w in windows ?: emptyList()) {
-                var r: AccessibilityNodeInfo? = null
-                try {
-                    r = try { w.root } catch (_: Exception) { null }
-                    val wp = r?.packageName?.toString() ?: continue
-                    if (wp == packageName) continue
-                    if (!isSettingsLikePkg(wp) && !wp.contains("installer")) continue
-                    if (r != null && fastSettingsDanger(r)) return true
-                } catch (_: Exception) {
-                } finally {
-                    try { r?.recycle() } catch (_: Exception) { }
-                    try { w.recycle() } catch (_: Exception) { }
-                }
-            }
-        } catch (_: Exception) { }
-        return false
-    }
-    /** Build 255: immediate cover on the first window event of a
-     *  settings detail/dialog page, BEFORE the heavy guard chain
-     *  (uninstall/DNS/user/install full collects delayed the
-     *  cover ~2 s in the Build 254 video). No global action. */
-    private fun fastSettingsCover(e: AccessibilityEvent): Boolean {
-        if (!protectingOrArmed()) return false
-        val pkg = e.packageName?.toString() ?: return false
-        if (pkg == packageName) return false
-        val type = e.eventType
-        // Click on exact Uninstall in Settings detail: cover at
-        // once, before the confirm dialog can appear uncovered.
-        if (type == AccessibilityEvent.TYPE_VIEW_CLICKED && isSettingsLikePkg(pkg)) {
-            val parts = ArrayList<String>()
-            for (t in e.text) parts.add(t.toString().trim())
-            e.contentDescription?.let { parts.add(it.toString().trim()) }
-            if (parts.any { isUninstallExactText(it) } &&
-                (isSettingsCoverAttached() || settingsDangerStillVisible())) {
-                showSettingsCover(pkg,
-                    L.t("Uninstall is blocked", "আনইনস্টল ব্লক করা আছে"),
-                    L.t("Covered while protection runs. Press Back to leave.",
-                        "সুরক্ষা চলাকালে ঢাকা আছে। ফিরতে Back চাপুন।"))
-                return true
-            }
-            return false
-        }
-        if (type != AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED &&
-            type != AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED) return false
-        val cls = e.className?.toString() ?: ""
-        if (cls.contains("search", ignoreCase = true)) return false
-        // Content storms: targeted search at most every 60 ms per
-        // host; state-changed (page/dialog opening) always runs.
-        if (type == AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED &&
-            !cls.contains("dialog", ignoreCase = true)) {
-            val widF = guardWindowId(e, null)
-            if (guardThrottled("fastcover", pkg, widF, 60, false, cls)) return false
-        }
-        val dialogCls = cls.contains("dialog", ignoreCase = true)
-        if (!isSettingsLikePkg(pkg) && !pkg.contains("installer") &&
-            !(dialogCls && isSystemApp(pkg))) return false
-        // App-info detail follows the toggle; uninstall dialog and
-        // Accessibility/Device Admin pages are always covered.
-        val root = eventWindowRoot(e) ?: return false
-        try {
-            if (!fastSettingsDanger(root)) {
-                // Warm the cover view while the app-manager list is
-                // in front so attach is instant on the detail page.
-                if (guardOn && isSettingsLikePkg(pkg)) try { ensureSettingsCover() } catch (_: Exception) { }
-                return false
-            }
-            val genericDialog = !targetedHas(root, "PowerLock", packageName)
-            if (!guardOn && !genericDialog &&
-                !targetedHas(root, "Accessibility", "অ্যাক্সেসিবিলিটি", "Deactivate", "ডিঅ্যাক্টিভেট")) {
-                // Toggle OFF: App info stays open; only the confirm
-                // dialog (generic, above) / a11y / admin cover.
-                if (!dialogCls) return false
-                if (!targetedHas(root, "Uninstall this app", "আনইনস্টল")) return false
-            }
-            showSettingsCover(pkg,
-                L.t("This page is blocked", "এই পেজ ব্লক করা আছে"),
-                L.t("Covered while the lock runs. Press Back to leave.",
-                    "লক চলাকালে ঢাকা আছে। ফিরতে Back চাপুন।"))
-            return true
-        } finally {
-            try { root.recycle() } catch (_: Exception) { }
-        }
-    }
-    private fun isSettingsCoverAttached(): Boolean {
-        val v = settingsCover ?: return false
-        return v.isAttachedToWindow || v.parent != null
-    }
-    private fun ensureSettingsCover(): View {
-        settingsCover?.let { return it }
-        val root = LinearLayout(this)
-        root.orientation = LinearLayout.VERTICAL
-        root.gravity = Gravity.CENTER
-        root.setBackgroundColor(Color.argb(250, 8, 16, 12))
-        root.isClickable = true
-        root.setPadding(dp(32), dp(32), dp(32), dp(32))
-        root.addView(IconView(this, Ic.SHIELD, C.primary), lp(dp(84), dp(84)))
-        val title = tv("", 22f, C.text, 1)
-        title.gravity = Gravity.CENTER
-        root.addView(title, lp(WRAP, WRAP, t = dp(16)))
-        settingsCoverTitle = title
-        val sub = tv("", 15f, C.muted)
-        sub.gravity = Gravity.CENTER
-        root.addView(sub, lp(WRAP, WRAP, t = dp(8)))
-        settingsCoverSub = sub
-        val btn = primaryBtn(L.t("Open PowerLock 2", "PowerLock 2 খুলুন"))
-        btn.setOnClickListener {
-            try {
-                hideSettingsCover()
-                val i = Intent(this, MainActivity::class.java)
-                i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or
-                    Intent.FLAG_ACTIVITY_CLEAR_TOP)
-                startActivity(i)
-            } catch (_: Exception) { }
-        }
-        root.addView(btn, lp(MATCH, dp(52), t = dp(16)))
-        settingsCover = root
-        return root
-    }
-    private fun showSettingsCover(host: String, title: String, sub: String) {
-        settingsCoverHost = host
-        settingsCoverHitAt = SystemClock.uptimeMillis()
-        settingsCoverAwaySince = 0L
-        try {
-            val v = ensureSettingsCover()
-            settingsCoverTitle?.text = title
-            settingsCoverSub?.text = sub
-            if (!isSettingsCoverAttached()) {
-                val wm = getSystemService(WINDOW_SERVICE) as WindowManager
-                if (v.parent != null) {
-                    try { wm.removeViewImmediate(v) } catch (_: Exception) { }
-                }
-                val params = WindowManager.LayoutParams(
-                    WindowManager.LayoutParams.MATCH_PARENT,
-                    WindowManager.LayoutParams.MATCH_PARENT,
-                    WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY,
-                    WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
-                            WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
-                            WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS or
-                            WindowManager.LayoutParams.FLAG_SHOW_WHEN_LOCKED,
-                    PixelFormat.TRANSLUCENT
-                )
-                wm.addView(v, params)
-                handler.removeCallbacks(settingsCoverCheck)
-                handler.postDelayed(settingsCoverCheck, 500)
-            }
-        } catch (_: Exception) { }
-    }
-    private fun hideSettingsCover() {
-        handler.removeCallbacks(settingsCoverCheck)
-        settingsCoverAwaySince = 0L
-        settingsCoverHost = ""
-        val v = settingsCover ?: return
-        if (!isSettingsCoverAttached()) return
-        try {
-            val wm = getSystemService(WINDOW_SERVICE) as WindowManager
-            wm.removeViewImmediate(v)
-        } catch (_: Exception) { }
-    }
     @Volatile
     private var urlCheckRunning = false
     private var siteReceiverOn = false
@@ -628,16 +360,6 @@ class PowerBlockService : AccessibilityService() {
     private var lastDnsGuardOnState = false
     private var lastUserGuardOnState = false
     private var lastWindowsChangedRescan = 0L
-    // Build 252: rescan coalescing + service heartbeat/diag state.
-    // Repeated guard triggers (overlay pop -> rescan -> re-block ->
-    // Back-repeat, app-manager content-event storm with PowerLock
-    // itself in a floating window) could keep the main thread busy
-    // with full tree walks until OriginOS killed the service.
-    private var lastRescanAt = 0L
-    private var rescanCoalescedPending = false
-    private var lastEventPkg = ""
-    private var lastEventClass = ""
-    private var lastHeartbeatWrite = 0L
     private val rescanRunnable = Runnable { rescanForegroundNow() }
     // Keyword block on typing: typed text is checked INSTANTLY on
     // every keystroke — no debounce, no throttle. The match is an
@@ -855,7 +577,7 @@ class PowerBlockService : AccessibilityService() {
                 // innocent focused pane.
                 val dialogState = if (labels.isEmpty()) -1
                     else uninstallDialogFocusState(labels)
-                if (dialogState >= 0 && uninstallBackTries < 8 &&
+                if (dialogState >= 0 && uninstallBackTries < 50 &&
                     SystemClock.uptimeMillis() < uninstallBackDeadline
                 ) {
                     uninstallBackTries++
@@ -864,7 +586,7 @@ class PowerBlockService : AccessibilityService() {
                     } else {
                         performGlobalAction(GLOBAL_ACTION_BACK)
                     }
-                    handler.postDelayed(this, 400) // Build 253: slower, bounded
+                    handler.postDelayed(this, 100)
                 }
                 // Dialog gone (or cap reached): stop. The block screen is taken
                 // down by uninstallOverlayHideChecked, not here.
@@ -900,7 +622,7 @@ class PowerBlockService : AccessibilityService() {
                     // generation. Only if the rescan does not
                     // re-block does the guard pop.
                     val gen = blockOverlayGen
-                    rescanForegroundNow(force = true)
+                    rescanForegroundNow()
                     if (blockOverlayGen == gen) popGuardOverlay()
                 } else {
                     popGuardOverlay()
@@ -913,6 +635,7 @@ class PowerBlockService : AccessibilityService() {
     private val dnsBack = Runnable { try { performGlobalAction(GLOBAL_ACTION_BACK) } catch (_: Exception) { } }
     private val userBack = Runnable { try { performGlobalAction(GLOBAL_ACTION_BACK) } catch (_: Exception) { } }
     private val installBack = Runnable { try { performGlobalAction(GLOBAL_ACTION_BACK) } catch (_: Exception) { } }
+    private val appInfoBack = Runnable { try { performGlobalAction(GLOBAL_ACTION_BACK) } catch (_: Exception) { } }
     // Build 107 "not working" fix (1 of 3): the uninstall block screen
     // auto-hides after 3 s. The screen is a WindowManager overlay, and
     // when Vivo force-stops the app on a Recents swipe the process dies
@@ -934,7 +657,7 @@ class PowerBlockService : AccessibilityService() {
                 // a persistent block underneath is restored, never
                 // uncovered by a guard timer.
                 val gen = blockOverlayGen
-                rescanForegroundNow(force = true)
+                rescanForegroundNow()
                 if (blockOverlayGen == gen) popGuardOverlay()
             } catch (_: Exception) {
                 try { popGuardOverlay() } catch (_: Exception) { }
@@ -1295,7 +1018,7 @@ class PowerBlockService : AccessibilityService() {
         val prev = Thread.getDefaultUncaughtExceptionHandler()
         Thread.setDefaultUncaughtExceptionHandler { thread, throwable ->
             try {
-                val detail = (throwable::class.java.simpleName + " @" + thread.name + " last=" + lastEventPkg + "/" + lastEventClass + ": " + (throwable.message ?: "")).take(180)
+                val detail = (throwable::class.java.simpleName + ": " + (throwable.message ?: "")).take(120)
                 Extra.logAttempt(this, "crash", packageName, detail)
             } catch (_: Exception) { }
             prev?.uncaughtException(thread, throwable)
@@ -1315,29 +1038,8 @@ class PowerBlockService : AccessibilityService() {
         }
     }
 
-    /** Build 252: heartbeat + last-seen page, throttled, so a dead
-     *  service leaves evidence (when, on which package/class) in
-     *  Diagnostics instead of silently showing OFF. */
-    private fun heartbeat(pkg: String, cls: String, force: Boolean = false) {
-        try {
-            lastEventPkg = pkg; lastEventClass = cls
-            val now = SystemClock.uptimeMillis()
-            if (!force && now - lastHeartbeatWrite < 20000) return
-            lastHeartbeatWrite = now
-            Store.settings(this).edit()
-                .putLong("acc_hb_elapsed", SystemClock.elapsedRealtime())
-                .putLong("acc_hb_wall", System.currentTimeMillis())
-                .putString("acc_hb_pkg", pkg)
-                .putString("acc_hb_class", cls.take(120))
-                .apply()
-        } catch (_: Exception) { }
-    }
-
     override fun onServiceConnected() {
         super.onServiceConnected()
-        markLive(true) // Build 251 false-ON guard
-        heartbeat(packageName, "connected", force = true)
-        try { Extra.logAttempt(this, "service", packageName, "connected Build 257 sticky cover guard") } catch (_: Exception) { }
         try {
             installCrashCatcher() // record any future crash in Diagnostics (kind "crash")
             L.load(this)
@@ -1508,7 +1210,6 @@ class PowerBlockService : AccessibilityService() {
         // a daily-limit app must re-check at once, not wait for
         // an event/ticker that may never come on a static screen.
         if (lockJustEnded) {
-            hideSettingsCover()
             scheduleGuardRecheck("rescan", "", -1, 300)
         }
     }
@@ -1773,40 +1474,7 @@ class PowerBlockService : AccessibilityService() {
         if (e == null) return
         val pkg = e.packageName?.toString() ?: return
         try {
-            heartbeat(pkg, e.className?.toString() ?: "")
             maybeReviveKeepAlive() // the system re-binds this service, so it revives the keep-alive service
-            // Build 253: our own windows (floating/mini countdown,
-            // overlay, main UI) need no guard scan - every guard
-            // already returns for our package, but the countdown
-            // content-event storm still walked the routing below
-            // on every tick while App manager was in front.
-            if (pkg == packageName) {
-                // Build 255: the cover's own attach fires an own-
-                // package event; hiding on it made the cover flash
-                // and vanish (Build 254 video). Only our real main
-                // UI coming to front lifts it.
-                val ownCls = e.className?.toString() ?: ""
-                if (isSettingsCoverAttached() && ownCls.contains("MainActivity")) hideSettingsCover()
-                return
-            }
-            // Build 254: cover lifts when a different app comes
-            // to front (user's own Home/Back out of Settings).
-            // Build 257 sticky: Recents/launcher/transient events
-            // never hide at once (256 flicker). Only record; the
-            // cover check hides after >1 s confirmed away.
-            if (isSettingsCoverAttached() &&
-                e.eventType == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED &&
-                pkg != settingsCoverHost && !pkg.contains("systemui") &&
-                !pkg.contains("inputmethod") && !pkg.contains("keyboard") &&
-                !isSettingsLikePkg(pkg) && !pkg.contains("installer")
-            ) {
-                if (settingsCoverAwaySince == 0L)
-                    settingsCoverAwaySince = SystemClock.uptimeMillis()
-            } else if (isSettingsLikePkg(pkg) || pkg.contains("installer")) {
-                settingsCoverAwaySince = 0L
-            }
-            // Build 255 fast path first, before heavy guards.
-            if (fastSettingsCover(e)) return
             // Batch 1 (build 229): split-screen focus change / PiP
             // appearing fires windows-changed, often with no window
             // state/content event for the newly focused pane - a
@@ -1980,20 +1648,6 @@ class PowerBlockService : AccessibilityService() {
                 // Batch 1: armed blocks the guarded pages naming
                 // PowerLock too (App info, device-admin list) - the
                 // same guardOn snapshot as while protecting.
-                onGuarded(e)
-            } else if (protectingOrArmed() && unknownGuardHostHint(e, pkg)) {
-                // Build 251: own Accessibility / device-admin page in
-                // a system package the name rules do not know (vivo /
-                // iQOO / OriginOS hosts its app-manager and permission
-                // pages outside com.android.settings). The hint gate
-                // (own name in the event, or an accessibility /
-                // settings / dialog class) keeps ordinary system apps
-                // unscanned; the guards themselves still require the
-                // page to name PowerLock, so another app's page in the
-                // same host stays free. Runs whatever guardOn says:
-                // Accessibility and Device Admin deactivation are
-                // guarded even when App info is allowed open.
-                onAccessibilityGuard(e)
                 onGuarded(e)
             }
             if (pkg.contains("systemui")) {
@@ -2451,7 +2105,7 @@ class PowerBlockService : AccessibilityService() {
         // Batch 2 (item 3): per-window 120 ms throttle; a dropped
         // content scan is rechecked, never lost on a static page.
         if (e.eventType == AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED) {
-            if (guardThrottled("guarded", pkg, wid, 250, force, cls)) return
+            if (guardThrottled("guarded", pkg, wid, 120, force, cls)) return
         } else {
             stampGuardScan("guarded", pkg, wid)
         }
@@ -2470,14 +2124,10 @@ class PowerBlockService : AccessibilityService() {
                     (s0.searchShape() || s0.editable)
                 ) return
             }
-            // Build 251: own label OR own package name on the page.
-            // The old find-by-text("PowerLock") missed OEM pages that
-            // title this app by package name (com.powerlock.app) or
-            // carry the name only in a content description.
-            val pageSb = StringBuilder()
-            collectVisibleText(root, pageSb)
-            val pageText = normaliseName(pageSb.toString())
-            if (!ownNameInText(pageText)) return
+            val plNodes = try { root.findAccessibilityNodeInfosByText("PowerLock") } catch (_: Exception) { emptyList<AccessibilityNodeInfo>() }
+            val plFound = plNodes.isNotEmpty()
+            for (n in plNodes) { try { n.recycle() } catch (_: Exception) { } } // build 205: recycle
+            if (!plFound) return
             // Build 247 (user correction): with the app-settings
             // toggle OFF, own App info opens normally during a
             // lock so permissions can be given - Uninstall /
@@ -2487,22 +2137,12 @@ class PowerBlockService : AccessibilityService() {
             // kicks: removing the admin mid-lock is not a
             // permission grant, it removes the uninstall wall.
             if (!guardOn) {
-                // Build 251: wider deactivation wording (the page is
-                // already known to name this app above, so a plain
-                // Deactivate action here is ours). App info
-                // itself stays open with the toggle OFF, as ordered;
-                // only removing Device Admin / Accessibility is
-                // guarded always.
-                val gt = pageText
+                val gsb = StringBuilder()
+                collectVisibleText(root, gsb)
+                val gt = normaliseName(gsb.toString())
                 val danger = gt.contains("deviceadmin") ||
                     gt.contains("deviceadministrator") ||
-                    gt.contains("deactivate") ||
-                    gt.contains(normaliseName("ডিভাইস অ্যাডমিন")) ||
-                    gt.contains(normaliseName("ডিঅ্যাক্টিভেট")) ||
-                    gt.contains(normaliseName("डिवाइस एडमिन")) ||
-                    gt.contains(normaliseName("डिवाइस व्यवस्थापक")) ||
-                    gt.contains(normaliseName("مسؤول الجهاز")) ||
-                    gt.contains(normaliseName("مشرف الجهاز"))
+                    gt.contains(normaliseName("ডিভাইস অ্যাডমিন"))
                 if (!danger) return
             }
             // Batch 2 (item 4): an editable field alone no longer
@@ -2515,26 +2155,17 @@ class PowerBlockService : AccessibilityService() {
             if (shape.searchShape() && !shape.switchRowPowerLock &&
                 !shape.dialog
             ) return
-            // Build 252: app-manager LIST (search field over a real
-            // list, no dialog, no PowerLock switch row) is never
-            // kicked - only the detail page is guarded. The list
-            // merely names PowerLock among 258 apps.
-            if (shape.hasList && shape.editable && !shape.dialog &&
-                !shape.switchRowPowerLock
-            ) return
             val now = SystemClock.uptimeMillis()
-            if (now - lastAction < 1200 && isSettingsCoverAttached()) {
-                settingsCoverHitAt = now
+            if (now - lastAction < 300) {
+                // action throttle drop: recheck, do not lose it
+                scheduleGuardRecheck(
+                    "guarded", pkg, wid, 300 - (now - lastAction) + 20, cls
+                )
                 return
             }
             lastAction = now
-            lastSilentGuardAt = now
-            lastSilentGuardKey = "settings|$pkg"
-            Extra.logAttempt(this, "settings", pkg, "cover, no global action")
-            showSettingsCover(pkg,
-                L.t("This page is blocked", "এই পেজ ব্লক করা আছে"),
-                L.t("Covered while the lock runs. Press Back to leave.",
-                    "লক চলাকালে ঢাকা আছে। ফিরতে Back চাপুন।"))
+            Extra.logAttempt(this, "settings", pkg)
+            performGlobalAction(GLOBAL_ACTION_HOME)
         } finally {
             if (rootOverride == null) {
                 try { root.recycle() } catch (_: Exception) { }
@@ -2661,7 +2292,7 @@ class PowerBlockService : AccessibilityService() {
         // Batch 2 (item 3): per-window 120 ms throttle; a dropped
         // content scan is rechecked, never lost on a static page.
         if (type == AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED) {
-            if (guardThrottled("a11y", pkg, wid, 250, force, clsEarly)) return
+            if (guardThrottled("a11y", pkg, wid, 120, force, clsEarly)) return
         } else {
             stampGuardScan("a11y", pkg, wid)
         }
@@ -2729,7 +2360,7 @@ class PowerBlockService : AccessibilityService() {
         val a11yClassEarly = clsEarly.contains("accessibility", ignoreCase = true)
         val dialogTurnOff = shape.dialog && turnOffWord &&
             (serviceWord || a11yWordEarly || a11yClassEarly ||
-                ownNameInText(text))
+                text.contains("powerlock"))
         if (shape.searchShape() && !shape.switchRowPowerLock &&
             !dialogTurnOff
         ) return
@@ -2743,22 +2374,12 @@ class PowerBlockService : AccessibilityService() {
         // exempted by that mention and escaped. "Location
         // service" as a title still counts as the other feature,
         // so the service word does not veto this exclusion.
-        // Build 251: this app named by label or package, or its own
-        // Accessibility service description on the page (some OEM
-        // service pages show the description and a bare switch with
-        // the app name only in the title bar, which the node tree
-        // does not always carry).
-        val ownOnPage = ownNameInText(text)
-        val ownServiceDesc =
-            text.contains("watchesscreenandappchangesonlytoblock") ||
-            text.contains(normaliseName("শুধু আপনার বেছে নেওয়া অ্যাপ"))
-        val otherFeatureDialog = !ownOnPage && !ownServiceDesc &&
-            !a11yWordEarly &&
+        val otherFeatureDialog = !text.contains("powerlock") && !a11yWordEarly &&
             !a11yClassEarly && !shape.switchRowPowerLock &&
             (otherFeatureInTitle(shape.titleNorm) ||
                 otherFeatureInTitle(shape.questionTitleNorm))
         if (otherFeatureDialog) return
-        if (!ownOnPage && !ownServiceDesc) {
+        if (!text.contains("powerlock")) {
             if (!(turnOffWord && (a11yWordEarly || serviceWord ||
                     clsEarly.contains("accessibility", ignoreCase = true)))) return
         }
@@ -2778,21 +2399,19 @@ class PowerBlockService : AccessibilityService() {
         val cls = e.className?.toString() ?: ""
         val a11yClass = cls.contains("accessibility", ignoreCase = true)
         if (!a11yWord && !a11yClass && !shape.switchRowPowerLock &&
-            !ownServiceDesc &&
-            !(turnOffWord && (serviceWord || ownOnPage))) return
+            !(turnOffWord && (serviceWord || text.contains("powerlock")))) return
         val now = SystemClock.uptimeMillis()
-        if (now - lastA11yAction < 800 && isSettingsCoverAttached()) {
-            settingsCoverHitAt = now
+        if (now - lastA11yAction < 100) {
+            // Batch 2 (item 3): action-throttle drop is rechecked,
+            // not lost on a static page.
+            scheduleGuardRecheck(
+                "a11y", pkg, wid, 100 - (now - lastA11yAction) + 20, clsEarly
+            )
             return
         }
         lastA11yAction = now
-        lastSilentGuardAt = now
-        lastSilentGuardKey = "a11y|$pkg"
-        Extra.logAttempt(this, "accessibility", pkg, "cover, no global action")
-        showSettingsCover(pkg,
-            L.t("This page is blocked", "এই পেজ ব্লক করা আছে"),
-            L.t("Covered while the lock runs. Press Back to leave.",
-                "লক চলাকালে ঢাকা আছে। ফিরতে Back চাপুন।"))
+        Extra.logAttempt(this, "accessibility", pkg)
+        performGlobalAction(GLOBAL_ACTION_HOME)
     }
 
     /**
@@ -3263,26 +2882,14 @@ class PowerBlockService : AccessibilityService() {
                 continue
             }
             try {
-                // Build 252: never scan our own floating window,
-                // SystemUI or the keyboard for an uninstall dialog,
-                // and use the targeted search before any full-text
-                // collect (generic phrase only from dialog hosts).
-                val wpkg = wr.packageName?.toString() ?: ""
-                if (wpkg == packageName || wpkg.contains("systemui") ||
-                    wpkg.contains("inputmethod") || wpkg.contains("keyboard")
-                ) continue
-                var isDialog = findUninstallTarget(wr, labels) != null
-                if (!isDialog && (isSettingsLikePkg(wpkg) ||
-                        wpkg.contains("installer") || isMenuHostPkg(wpkg) ||
-                        wpkg == "com.android.vending")
-                ) {
-                    val sb = StringBuilder()
-                    collectVisibleText(wr, sb)
-                    if (sb.isNotEmpty()) {
-                        val t = normaliseName(sb.toString())
-                        if (hasGenericUninstallPhrase(t) && hasCancelWord(t)) isDialog = true
-                    }
+                var isDialog = false
+                val sb = StringBuilder()
+                collectVisibleText(wr, sb)
+                if (sb.isNotEmpty()) {
+                    val t = normaliseName(sb.toString())
+                    if (hasGenericUninstallPhrase(t) && hasCancelWord(t)) isDialog = true
                 }
+                if (!isDialog && findUninstallTarget(wr, labels) != null) isDialog = true
                 if (isDialog) {
                     val state = if (focusedIds.contains(w.id)) 1 else 0
                     if (state == 1) return 1
@@ -3509,7 +3116,7 @@ class PowerBlockService : AccessibilityService() {
                 lastProtectedIconLongPressAt =
                     SystemClock.uptimeMillis()
                 lastProtectedIconLongPressPkg = lpTarget
-            } else if (isMenuHostPkg(lpPkg)) {
+            } else if (resolveHomePkgs().contains(lpPkg)) {
                 // A named non-protected icon long-pressed: its
                 // menu must not inherit the protected stamp.
                 lastProtectedIconLongPressAt = 0L
@@ -3526,15 +3133,12 @@ class PowerBlockService : AccessibilityService() {
             // opens normally so App info / permissions stay
             // reachable during a lock; the uninstall confirm
             // dialog below still blocks.
-            // Build 251: menu host, not only the resolved home
-            // package - OriginOS can draw the long-press menu from
-            // SystemUI / a vendor launcher the home query missed.
             if (guardOn && lpTarget != null && protectingOrArmed() &&
-                isMenuHostPkg(lpPkg)
+                resolveHomePkgs().contains(lpPkg)
             ) {
                 return showUninstallBlock(
                     lpTarget, lpPkg, guardWindowId(e, null), -1,
-                    lpLabels, dialog = false)
+                    lpLabels)
             }
             return false
         }
@@ -3576,7 +3180,7 @@ class PowerBlockService : AccessibilityService() {
             val uninstallTap = parts.any { isUninstallExactText(it) }
             val appInfoTap = parts.any { isAppInfoExactText(it) }
             if (!uninstallTap && !appInfoTap) return false
-            val fromLauncher = isMenuHostPkg(cPkg) // Build 251 menu host
+            val fromLauncher = resolveHomePkgs().contains(cPkg)
             // App info fast-block only from the launcher menu;
             // Settings pages keep their existing guards/toggle.
             if (appInfoTap && !uninstallTap && !fromLauncher)
@@ -3584,14 +3188,13 @@ class PowerBlockService : AccessibilityService() {
             if (!fromLauncher &&
                 !cPkg.contains("packageinstaller") &&
                 !cPkg.contains("installer") &&
-                !isSettingsLikePkg(cPkg)) return false
+                !cPkg.contains("settings")) return false
             val clickTarget = recentProtectedPkg ?: packageName
-            // Build 253: silent single Back inside showUninstallBlock;
-            // the old Home + overlay + Back triple action fed the
-            // window-event cycle that killed Accessibility.
+            try { performGlobalAction(GLOBAL_ACTION_HOME) }
+            catch (_: Exception) { }
             return showUninstallBlock(
                 clickTarget, cPkg, guardWindowId(e, null), -1,
-                uninstallProtectLabels(), dialog = false)
+                uninstallProtectLabels())
         }
         if (type != AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED &&
             type != AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED
@@ -3603,14 +3206,6 @@ class PowerBlockService : AccessibilityService() {
         val pkg = e.packageName?.toString() ?: return false
         if (pkg == packageName) return false
         val now = SystemClock.uptimeMillis()
-        // Build 253: during the silent-guard cooldown, content
-        // events from the same host are not rescanned at all -
-        // the Back already left the page, and rescanning the
-        // list/animation storm is what buried the service.
-        // State-changed (a page/dialog actually opening) still
-        // scans, so a fresh detail page is never skipped.
-        if (type == AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED &&
-            silentGuardCoolingForPkg(pkg)) return true
         val wid = guardWindowId(e, rootOverride)
         // Batch 2 (item 3): per-window 50 ms throttle + recheck.
         if (type == AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED) {
@@ -3620,16 +3215,16 @@ class PowerBlockService : AccessibilityService() {
             // Build 245 race fix: no throttle at all for launcher /
             // installer / Settings windows during a lock - the
             // menu/dialog scan must run on the first event.
-            // Build 252: no zero-throttle. State-changed (page/dialog
-            // opening) still scans at once; content-changed storms
-            // (app-manager list scrolling/animation, floating-window
-            // countdown) are throttled per window with a recheck, so
-            // a static dialog is still caught and the main thread is
-            // not buried in full tree walks.
+            val zeroThrottle = protectingOrArmed() &&
+                (resolveHomePkgs().contains(pkg) ||
+                    pkg.contains("packageinstaller") ||
+                    pkg.contains("installer") ||
+                    pkg.contains("settings"))
             val uninstallInterval =
                 if ((e.className?.toString() ?: "")
-                        .contains("dialog", ignoreCase = true)) 10L else 60L
-            if (guardThrottled("uninstall", pkg, wid, uninstallInterval, force,
+                        .contains("dialog", ignoreCase = true)) 10L else 50L
+            if (!zeroThrottle &&
+                guardThrottled("uninstall", pkg, wid, uninstallInterval, force,
                     e.className?.toString() ?: "")) return false
         } else {
             stampGuardScan("uninstall", pkg, wid)
@@ -3650,7 +3245,6 @@ class PowerBlockService : AccessibilityService() {
             lastPlayStoreProtectedPkg = null
         }
         var hitPkg: String? = null
-        var hitIsDialog = true // Build 252: menu/detail/page hits get one Back, no repeat loop
         // Build 245 fast path (launcher long-press menu / drag-to-
         // uninstall zone / generic confirm after our icon long-
         // press): targeted exact-Uninstall search only, no full
@@ -3670,10 +3264,10 @@ class PowerBlockService : AccessibilityService() {
         // permissions; the confirm-dialog paths further down
         // (generic phrase / findUninstallTarget) still block.
         if (guardOn && protectingOrArmed() &&
-            (isMenuHostPkg(pkg) ||
+            (resolveHomePkgs().contains(pkg) ||
                 pkg.contains("packageinstaller") ||
                 pkg.contains("installer") ||
-                isSettingsLikePkg(pkg))
+                pkg.contains("settings"))
         ) {
             if (hasExactUninstallButton(root) &&
                 (recentOwnLongPress || run {
@@ -3683,8 +3277,8 @@ class PowerBlockService : AccessibilityService() {
                         .contains("powerlock")
                 })
             ) {
-                hitPkg = packageName; hitIsDialog = false
-            } else if (isMenuHostPkg(pkg) &&
+                hitPkg = packageName
+            } else if (resolveHomePkgs().contains(pkg) &&
                 hasExactAppInfoItem(root)
             ) {
                 // Build 246: launcher menu showing an exact
@@ -3695,7 +3289,7 @@ class PowerBlockService : AccessibilityService() {
                 // name in the menu window itself. A menu for
                 // any other app matches neither and stays free.
                 if (recentProtectedTarget != null) {
-                    hitPkg = recentProtectedTarget; hitIsDialog = false
+                    hitPkg = recentProtectedTarget
                 } else {
                     val menuSb = StringBuilder()
                     collectVisibleText(root, menuSb)
@@ -3712,17 +3306,16 @@ class PowerBlockService : AccessibilityService() {
                     } else {
                         playStorePagePkg(menuText, labels)
                     }
-                    if (hitPkg != null) hitIsDialog = false
                 }
             }
             if (hitPkg == null && recentOwnLongPress &&
-                isMenuHostPkg(pkg)) {
+                resolveHomePkgs().contains(pkg)) {
                 // Drag-to-uninstall drop zone: a bare Uninstall
                 // label, not a button, while our icon is dragged.
                 val dragSb = StringBuilder()
                 collectVisibleText(root, dragSb)
                 if (containsUninstallTerm(dragSb.toString())) {
-                    hitPkg = packageName; hitIsDialog = false
+                    hitPkg = packageName
                 }
             }
         }
@@ -3762,7 +3355,7 @@ class PowerBlockService : AccessibilityService() {
                             pageText.contains(normaliseName("खोलें")) ||
                             pageText.contains(normaliseName("فتح"))
                         if (uninstallWord && openWord) {
-                            hitPkg = pagePkg; hitIsDialog = false
+                            hitPkg = pagePkg
                         }
                     } else if (!hasGenericUninstallPhrase(pageText)) {
                         // Build 153: a Store page with no protected label
@@ -3798,7 +3391,7 @@ class PowerBlockService : AccessibilityService() {
                     e.className?.toString() ?: "")
             }
         } else if (pkg.contains("packageinstaller") || pkg.contains("installer") ||
-            isSettingsLikePkg(pkg) || isMenuHostPkg(pkg)
+            (pkg.contains("settings") && isSystemApp(pkg)) || resolveHomePkgs().contains(pkg)
         ) {
             // Build 205 (audit B): the confirm-dialog words are only
             // trusted from the installer / system Settings / launcher —
@@ -3898,7 +3491,7 @@ class PowerBlockService : AccessibilityService() {
             }
         }
         val target = hitPkg ?: return false
-        return showUninstallBlock(target, pkg, wid, dialogWindowId, labels, hitIsDialog)
+        return showUninstallBlock(target, pkg, wid, dialogWindowId, labels)
     }
 
     /** Build 245: the uninstall block action itself (overlay at
@@ -3906,42 +3499,55 @@ class PowerBlockService : AccessibilityService() {
      *  and the launcher-menu click fast path. */
     private fun showUninstallBlock(
         target: String, pkg: String, wid: Int, dialogWindowId: Int,
-        labels: Map<String, String>, dialog: Boolean = true
+        labels: Map<String, String>
     ): Boolean {
         val now = SystemClock.uptimeMillis()
-        val key = "uninstall|$pkg|$target"
-        // Build 253 silent guard (replaces the overlay block):
-        // ONE Back, no WindowManager overlay, strong 1.2 s
-        // cooldown. The overlay attach/pop cycle - with
-        // PowerLock itself in a floating/mini window - kept
-        // firing window events and rescans until OriginOS
-        // killed Accessibility (Build 252 video, ~47 s).
-        // A detail/menu/Store page is left by that single Back;
-        // a confirm dialog gets Back plus a bounded repeat
-        // while it is verifiably still up. A hit inside the
-        // cooldown is rechecked at expiry, never lost.
-        if (silentGuardCooling(key) && isSettingsCoverAttached()) {
-            settingsCoverHitAt = now
-            // Keep host current so the dialog window stays covered.
-            settingsCoverHost = pkg
+        // 200 ms dedup (was 1000 ms): a fast re-tap must be blocked too.
+        // Batch 2 (item 3): a dedup drop is rechecked after the
+        // dedup expires, so a static dialog is not lost.
+        if (now - lastUninstallBlock < 200) {
+            scheduleGuardRecheck("uninstall", pkg, wid,
+                200 - (now - lastUninstallBlock) + 20,
+                "")
             return true
         }
-        lastSilentGuardAt = now
-        lastSilentGuardKey = key
         lastUninstallBlock = now
+        // Build 237: log AFTER overlay+Back (logAttempt rebuilds a
+        // 1000-entry JSON; it used to delay the block screen).
+        // Instant block screen, like the power-menu shield: the screen covers
+        // the uninstall UI at once, with the protected app's name and a
+        // "হোমে ফিরুন" button. Back is pressed at once (0 ms, build 152)
+        // and repeated while the dialog is still there, so a fast Uninstall
+        // tap can never win — the Play Store page / dialog goes back behind
+        // the overlay. No automatic Home — that would hide the screen at
+        // once; the user taps the button to go Home.
+        // limitBlockActive keeps the screen up without a lock (same as a
+        // daily-limit block). The whole block action is try-caught: a throw
+        // here would kill the service and Android would show
+        // "This service is malfunctioning" — the block must never crash.
+        limitBlockActive = true
+        try {
+            showBlockOverlay(pkg, L.t("Uninstall is blocked", "আনইনস্টল ব্লক করা আছে"), labels[target] ?: target, guard = true)
+        } catch (ex: Exception) {
+            // overlay failed: still block so the uninstall cannot complete
+            pressBackForWindow(dialogWindowId)
+            Extra.logAttempt(this, "uninstall", target, labels[target] ?: target)
+            return true
+        }
+        // Build 152: Back at once (0 ms, was 300 ms) and again every 100 ms
+        // while the dialog is still there; the screen hides only once the
+        // dialog is gone (checked 3 s hide, see uninstallOverlayHideChecked).
+        // Batch 1: pressBackForWindow - Home instead of Back when the
+        // dialog sits in the non-focused split pane.
+        uninstallBackTries = 0
+        uninstallBackDeadline = now + 5000
+        uninstallHideDeadline = now + 10000
         handler.removeCallbacks(uninstallBack)
         handler.removeCallbacks(uninstallBackRepeat)
-        // Build 254: NO global action. Cover the page/dialog;
-        // touch cannot reach Uninstall, Device Admin walls
-        // the rest, user's own Back leaves.
-        showSettingsCover(pkg,
-            L.t("Uninstall is blocked", "আনইনস্টল ব্লক করা আছে"),
-            L.t("This page is covered while protection runs. Press Back to leave.",
-                "সুরক্ষা চলাকালে এই পেজ ঢাকা আছে। ফিরতে Back চাপুন।"))
-        Extra.logAttempt(this, "uninstall", target,
-            (labels[target] ?: target) +
-                if (dialog) " - cover, no global action, dialog"
-                else " - cover, no global action, page")
+        pressBackForWindow(dialogWindowId)
+        handler.postDelayed(uninstallBackRepeat, 100)
+        scheduleBlockOverlayHideChecked() // build 226: generation-armed
+        Extra.logAttempt(this, "uninstall", target, labels[target] ?: target)
         return true
     }
 
@@ -4022,9 +3628,7 @@ class PowerBlockService : AccessibilityService() {
     ) {
         if (!dnsGuardOn) return
         val pkg = e.packageName?.toString() ?: return
-        // Build 251: settings-like host (vivo/iQOO vendor hosts too);
-        // the detail-page text gates below still decide.
-        if (!isSettingsLikePkg(pkg)) return
+        if (!pkg.contains("settings")) return
         if (pkg == packageName) return
         val type = e.eventType
         if (type != AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED &&
@@ -4119,7 +3723,7 @@ class PowerBlockService : AccessibilityService() {
         // Build 222 (A3): scope first - the Multiple users page lives in
         // Settings and the user switcher in SystemUI. Every other app's
         // events used to pay a 600-node text collect every 50 ms.
-        if (!isSettingsLikePkg(pkg) && !pkg.contains("systemui")) return
+        if (!pkg.contains("settings") && !pkg.contains("systemui")) return
         val type = e.eventType
         if (type != AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED &&
             type != AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED
@@ -4950,29 +4554,17 @@ class PowerBlockService : AccessibilityService() {
         // still hits the confirm-dialog block.
         if (!guardOn) return
         val pkg = e.packageName?.toString() ?: return
+        if (!pkg.contains("settings")) return
         if (pkg == packageName) return
         val type = e.eventType
         if (type != AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED &&
             type != AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED
         ) return
-        // Build 251: not only a "settings"-named package. vivo / iQOO /
-        // OriginOS hosts App info and app-manager pages in vendor
-        // packages (permission manager, iManager) that the old gate
-        // rejected before any scan - App info opened again and again
-        // with protection ON. Known settings-like hosts scan as
-        // before; an unknown SYSTEM host scans only on the cheap hint
-        // (own name in the event, or an accessibility/settings/
-        // dialog/permission class) and then needs the stronger
-        // own-title proof below, so another app's App info page and
-        // ordinary system pages stay free. Play Store, browsers,
-        // keyboard, SystemUI and the launcher never scan here.
-        val knownHost = isSettingsLikePkg(pkg)
-        if (!knownHost && !unknownGuardHostHint(e, pkg)) return
         val now = SystemClock.uptimeMillis()
         val wid = guardWindowId(e, rootOverride)
         // Batch 2 (item 3): per-window 50 ms throttle + recheck.
         if (type == AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED) {
-            if (guardThrottled("appinfo", pkg, wid, 250, force,
+            if (guardThrottled("appinfo", pkg, wid, 50, force,
                     e.className?.toString() ?: "")) return
         } else {
             stampGuardScan("appinfo", pkg, wid)
@@ -4998,13 +4590,8 @@ class PowerBlockService : AccessibilityService() {
         collectVisibleText(root, sb)
         if (sb.isEmpty()) return
         val pageText = normaliseName(sb.toString())
-        // Build 251: own label or own package name on the page.
-        if (!ownNameInText(pageText)) return
-        // Own name in the TITLE zone: this app's own settings page,
-        // not a list that merely mentions it. Required for an
-        // unknown host, and it also unlocks the sub-page markers
-        // below (Permissions / Storage / Battery pages of this app).
-        val titleOwn = ownNameInText(normaliseName(shape.titleNorm))
+        // The app's own label on the page ("PowerLock 2" -> "powerlock2").
+        if (!pageText.contains("powerlock")) return
         // One of the dangerous actions on the App info page (English, plus
         // Bengali where Settings shows it): Clear storage / Clear data /
         // Clear cache / Force stop / Device admin.
@@ -5038,42 +4625,24 @@ class PowerBlockService : AccessibilityService() {
             pageText.contains(normaliseName("فرض الإيقاف")) ||
             pageText.contains(normaliseName("مسؤول الجهاز")) ||
             pageText.contains(normaliseName("مشرف الجهاز"))
-        // Build 251 sub-pages of this app's App info (title proves
-        // whose page it is, so these everyday words are safe here;
-        // the main Settings list has a different title and stays
-        // free even though it lists Storage/Permissions rows).
-        val isOwnSubPage = titleOwn && (
-            pageText.contains("permission") ||
-            pageText.contains("storage") ||
-            pageText.contains("battery") ||
-            pageText.contains("notifications") ||
-            pageText.contains("mobiledata") ||
-            pageText.contains(normaliseName("অনুমতি")) ||
-            pageText.contains(normaliseName("স্টোরেজ")) ||
-            pageText.contains(normaliseName("ব্যাটারি")) ||
-            pageText.contains(normaliseName("নোটিফিকেশন")))
-        if (!isAppInfoPage && !isOwnSubPage) return
-        // Unknown host: the own-title proof is mandatory - a page
-        // that merely mentions PowerLock in an unrecognised system
-        // app is not blocked.
-        if (!knownHost && !titleOwn) return
-        // Build 253 silent guard: ONE Back, NO overlay, strong
-        // 1.2 s cooldown. The overlay attach/pop cycle on every
-        // App-manager tap (PowerLock in a floating window) is
-        // what killed Accessibility in Builds 251-252.
-        if (now - lastAppInfoBlock < 1200 && isSettingsCoverAttached()) {
-            settingsCoverHitAt = now
+        if (!isAppInfoPage) return
+        if (now - lastAppInfoBlock < 200) {
+            scheduleGuardRecheck("appinfo", pkg, wid,
+                200 - (now - lastAppInfoBlock) + 20, clsInfo)
             return
         }
         lastAppInfoBlock = now
-        lastSilentGuardAt = now
-        lastSilentGuardKey = "appinfo|$pkg"
-        Extra.logAttempt(this, "appdata", pkg,
-            "App info - cover, no global action")
-        showSettingsCover(pkg,
-            L.t("App info is blocked", "অ্যাপের তথ্য ব্লক করা আছে"),
-            L.t("Covered while the lock runs. Press Back to leave.",
-                "লক চলাকালে ঢাকা আছে। ফিরতে Back চাপুন।"))
+        Extra.logAttempt(this, "appdata", pkg, "App info")
+        limitBlockActive = true
+        try {
+            showBlockOverlay(pkg, L.t("App settings are blocked during a lock", "লক চলাকালীন অ্যাপ সেটিংস ব্লক করা আছে"), "PowerLock 2", guard = true)
+        } catch (ex: Exception) {
+            pressBackForWindow(rootWindowId(root))
+            return
+        }
+        handler.removeCallbacks(appInfoBack)
+        scheduleGuardBack(rootWindowId(root))
+        scheduleBlockOverlayHide() // build 226: generation-armed
     }
 
     private fun onFocusApp(e: AccessibilityEvent) {
@@ -5364,7 +4933,7 @@ class PowerBlockService : AccessibilityService() {
                 // (trackUsage owns that app's slice).
                 val paused = usagePausedPkg
                 if (usagePkg == null && paused != null) {
-                    val fg = lastForegroundPkg ?: ""
+                    val fg = lastForegroundPkg
                     if (fg == paused) {
                         usagePkg = paused
                         usageSince = now
@@ -5834,7 +5403,7 @@ class PowerBlockService : AccessibilityService() {
     private fun guardEntryValid(entry: OverlayEntry): Boolean {
         if (!protecting() && !entry.limitActive) return false
         if (pkgStillVisible(entry.pkg)) return true
-        val fg = lastForegroundPkg ?: ""
+        val fg = lastForegroundPkg
         if (fg == entry.pkg) return true
         val transitionFg = fg == null || isLauncherPkg(fg) ||
             isSystemUiPkg(fg)
@@ -5864,7 +5433,7 @@ class PowerBlockService : AccessibilityService() {
         val top = overlayStack.lastOrNull() ?: return
         if (isBlockOverlayAttached()) return
         val gen = blockOverlayGen
-        rescanForegroundNow(force = true)
+        rescanForegroundNow()
         if (isBlockOverlayAttached() || blockOverlayGen != gen) return
         val current = overlayStack.lastOrNull() ?: return
         if (current !== top) return
@@ -5892,7 +5461,7 @@ class PowerBlockService : AccessibilityService() {
             (entry.limitActive && (daily == null || limitReached(daily)))
         if (!stateValid) return false
         if (pkgStillVisible(entry.pkg)) return true
-        val fg = lastForegroundPkg ?: ""
+        val fg = lastForegroundPkg
         if (fg == entry.pkg) return true // window list lagging the event
         // Verification edges (item 2): Home/Recents/SystemUI only
         // keeps an entry valid through a short transition grace
@@ -6474,23 +6043,7 @@ class PowerBlockService : AccessibilityService() {
      * events carry the window's own root, so no guard ever scans
      * the other pane by mistake.
      */
-    private fun rescanForegroundNow(force: Boolean = false) {
-        // Build 252: coalesce rescans. Pop/hide/windows-changed and
-        // the engage triple used to stack full all-window guard
-        // passes back to back; one pass per 800 ms (plus one
-        // delayed retry) keeps the same coverage without the storm.
-        val nowR = SystemClock.uptimeMillis()
-        if (!force && nowR - lastRescanAt < 800) {
-            if (!rescanCoalescedPending) {
-                rescanCoalescedPending = true
-                handler.postDelayed({
-                    rescanCoalescedPending = false
-                    rescanForegroundNow()
-                }, 850)
-            }
-            return
-        }
-        lastRescanAt = nowR
+    private fun rescanForegroundNow() {
         try {
             val candidates = ArrayList<AccessibilityNodeInfo>()
             try {
@@ -6552,7 +6105,7 @@ class PowerBlockService : AccessibilityService() {
                 var score = 0
                 if (pair.second.contains("dialog", ignoreCase = true)) score += 4
                 if (isGuarded(pkg) || pkg == "com.android.vending") score += 2
-                if (isSettingsLikePkg(pkg)) score += 1
+                if (pkg.contains("settings")) score += 1
                 score
             })
             val siteScannedPkgs = HashSet<String>()
@@ -6575,16 +6128,6 @@ class PowerBlockService : AccessibilityService() {
                     onInstallGuard(e, root)
                     onAppInfoGuard(e, root)
                     if (protectingOrArmed() && isGuarded(pkg)) {
-                        onAccessibilityGuard(e, root)
-                        onGuarded(e, root)
-                    } else if (protectingOrArmed() &&
-                        unknownGuardHostHint(e, pkg)
-                    ) {
-                        // Build 251: unknown vivo/iQOO system host,
-                        // same hint gate as the event path. The
-                        // synthetic class carries the dialog signal,
-                        // so a pre-opened turn-off / deactivate
-                        // dialog is re-checked on engage/rebind too.
                         onAccessibilityGuard(e, root)
                         onGuarded(e, root)
                     }
@@ -7030,7 +6573,7 @@ class PowerBlockService : AccessibilityService() {
         lateinit var runnable: Runnable
         runnable = Runnable {
             if (pendingUrl[mapKey] === runnable) pendingUrl.remove(mapKey)
-            val fg = lastForegroundPkg ?: ""
+            val fg = lastForegroundPkg
             if (protecting() && siteUrlOn &&
                 (fg == null || fg == pkg || isBrowser(fg) || pkgStillVisible(pkg))
             ) {
@@ -7224,7 +6767,7 @@ class PowerBlockService : AccessibilityService() {
         lateinit var runnable: Runnable
         runnable = Runnable {
             if (pendingTypedKw[mapKey] === runnable) pendingTypedKw.remove(mapKey)
-            val fg = lastForegroundPkg ?: ""
+            val fg = lastForegroundPkg
             if (protecting() && siteKwOn &&
                 (fg == null || fg == pkg || pkgStillVisible(pkg))
             ) {
@@ -8318,112 +7861,16 @@ class PowerBlockService : AccessibilityService() {
 
     // Build 205 (audit B): name rules only for SYSTEM apps — an ordinary
     // app with "settings" in its package name is not the system Settings.
-    // Build 251 (phone evidence: protection ON, no crash, yet App info
-    // opened repeatedly in a lock and Accessibility could be turned
-    // off): on vivo / iQOO / OriginOS the App info, permission and
-    // app-manager pages do not all live in a "settings"-named package -
-    // they also sit in vendor hosts such as com.vivo.permissionmanager
-    // and com.iqoo.secure (iManager), which none of the old name rules
-    // matched, so every guard that keys on the host package never ran.
-    // A vendor prefix alone is NOT enough (vivo ships many ordinary
-    // system apps - camera, gallery, store): the package must also
-    // carry a settings / app-manager / permission / security word, and
-    // still be a system app. The vendor STORE is deliberately not
-    // included, so browsing stays free like the Play Store.
-    private fun isVendorSettingsPkg(p: String): Boolean {
-        if (!isSystemApp(p)) return false
-        val vendor = p.startsWith("com.vivo.") || p.startsWith("com.iqoo.") ||
-            p.startsWith("com.bbk.") || p.startsWith("com.origin") ||
-            p.contains(".vivo.") || p.contains(".iqoo.") ||
-            p.contains(".bbk.")
-        if (!vendor) return false
-        return listOf(
-            "settings", "permissionmanager", "permission", "appmanager",
-            "appsmanager", "applicationmanager", "phonemanager",
-            "securitycenter", "security", "secure", "imanager",
-            "deviceadmin", "accessibility", "appinfo", "packagemanager",
-            "systemmanager"
-        ).any { p.contains(it) }
-    }
-
-    /** Settings-like host: system Settings / installer / permission
-     *  controller, an OEM app-manager or permission manager, or a
-     *  vivo/iQOO/BBK/OriginOS settings-like host (Build 251). */
-    private fun isSettingsLikePkg(p: String): Boolean {
-        if (p == packageName) return false
-        val nameHit = p.contains("settings") || p.contains("packageinstaller") ||
-            p.contains(".installer") ||
-            p.contains("securitycenter") || p.contains("permissioncontroller") ||
-            p.contains("permissionmanager") || p.contains("appmanager") ||
-            p.contains("phonemanager") || p.contains("systemmanager")
-        return (nameHit && isSystemApp(p)) || isVendorSettingsPkg(p)
-    }
-
     private val guardedCache = HashMap<String, Boolean>()
     private fun isGuarded(p: String): Boolean {
         guardedCache[p]?.let { return it }
-        val r = isSettingsLikePkg(p)
+        val nameHit = p.contains("settings") || p.contains("packageinstaller") ||
+            p.contains(".installer") ||
+            p.contains("securitycenter") || p.contains("permissioncontroller")
+        val r = nameHit && isSystemApp(p)
         if (guardedCache.size > 200) guardedCache.clear()
         guardedCache[p] = r
         return r
-    }
-
-    /** Build 251: host of the launcher long-press menu. The home
-     *  package list is the main signal; OriginOS can also draw the
-     *  menu from SystemUI or a vendor launcher package that the home
-     *  query did not return. System apps only, so an ordinary app
-     *  long-pressing the word "PowerLock" in a chat is never a menu. */
-    private fun isMenuHostPkg(p: String): Boolean {
-        if (p == packageName) return false
-        if (resolveHomePkgs().contains(p) || isLauncherPkg(p)) return true
-        if (!isSystemApp(p)) return false
-        if (p.contains("systemui")) return true
-        val vendor = p.startsWith("com.vivo.") || p.startsWith("com.iqoo.") ||
-            p.startsWith("com.bbk.") || p.contains(".vivo.") ||
-            p.contains(".iqoo.") || p.contains(".bbk.")
-        return vendor && (p.contains("launcher") || p.contains("home"))
-    }
-
-    /** Build 251: does normalised page [text] name THIS app - its
-     *  label, the word PowerLock, or its package name? Some OEM pages
-     *  title the page with the package name instead of the label, and
-     *  the old label-only checks missed those pages entirely. */
-    private fun ownNameInText(text: String): Boolean {
-        if (text.contains("powerlock")) return true
-        if (text.contains(normaliseName(packageName))) return true
-        val label = normaliseName(appLabel(packageName))
-        return label.length >= 3 && text.contains(label)
-    }
-
-    /** Build 251: cheap hint that an event from a system package the
-     *  name rules do not know might be our own Accessibility /
-     *  device-admin / App info page: the event itself names this app,
-     *  or its class names accessibility/settings/a dialog. Ordinary
-     *  system apps (clock, files, camera) match neither and are never
-     *  scanned; the Play Store, browsers, keyboard, SystemUI and the
-     *  launcher are excluded outright. */
-    private fun unknownGuardHostHint(e: AccessibilityEvent, pkg: String): Boolean {
-        if (pkg == packageName || pkg == "com.android.vending") return false
-        if (isBrowser(pkg) || isLauncherPkg(pkg)) return false
-        if (pkg.contains("systemui") || pkg.contains("inputmethod") ||
-            pkg.contains("keyboard")) return false
-        if (!isSystemApp(pkg)) return false
-        val type = e.eventType
-        if (type != AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED &&
-            type != AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED
-        ) return false
-        val cls = (e.className?.toString() ?: "").lowercase()
-        if (cls.contains("accessibility") || cls.contains("settings") ||
-            cls.contains("dialog") || cls.contains("appinfo") ||
-            cls.contains("permission") || cls.contains("deviceadmin")
-        ) return true
-        // Window-state events only for the text hint: a page opening
-        // is one scan, content bursts in an unknown host are not.
-        if (type != AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED) return false
-        val sb = StringBuilder()
-        for (t in e.text) sb.append(t).append(' ')
-        e.contentDescription?.let { sb.append(it) }
-        return ownNameInText(normaliseName(sb.toString()))
     }
 
     // ---------- blocking ----------
@@ -8566,7 +8013,6 @@ class PowerBlockService : AccessibilityService() {
 
     private fun cleanup() {
         handler.removeCallbacksAndMessages(null)
-        hideSettingsCover()
         hideOverlay()
         hideBlockOverlay(rescanAfter = false)
         // Hides above may have scheduled a detach retry / pop
@@ -8657,7 +8103,7 @@ class PowerBlockService : AccessibilityService() {
         try {
             if (isBlockOverlayAttached()) return // never left - nothing to do
             if (!protecting() && !wasLimit) return // block no longer applies
-            val fg = lastForegroundPkg ?: ""
+            val fg = lastForegroundPkg
             if (fg != null && fg != pkg && fg != packageName &&
                 !isSystemUiPkg(fg) && !isLauncherPkg(fg)
             ) return // user is in another app now
@@ -8707,15 +8153,11 @@ class PowerBlockService : AccessibilityService() {
     }
 
     override fun onUnbind(intent: Intent?): Boolean {
-        markLive(false) // Build 251 false-ON guard
-        try { Extra.logAttempt(this, "service", lastEventPkg, "unbind $lastEventClass lastGuard=$lastSilentGuardKey") } catch (_: Exception) { }
         try { cleanup() } catch (ex: Exception) { }
         return super.onUnbind(intent)
     }
 
     override fun onDestroy() {
-        markLive(false) // Build 251 false-ON guard
-        try { Extra.logAttempt(this, "service", lastEventPkg, "destroy $lastEventClass lastGuard=$lastSilentGuardKey") } catch (_: Exception) { }
         try { cleanup() } catch (ex: Exception) { }
         super.onDestroy()
     }

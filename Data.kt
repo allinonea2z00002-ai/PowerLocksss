@@ -309,48 +309,6 @@ object Perm {
         return e.contains(ctx.packageName + "/")
     }
 
-    /** Build 251: enabled in system settings but the service itself
-     *  is dead (false-ON, same as public 1.0.2.0). */
-    fun accessibilityDead(ctx: Context): Boolean =
-        accessibilityOn(ctx) && !PowerBlockService.isLive()
-
-    /** Warn once per dead episode (Home banner is the persistent one). */
-    fun warnIfAccessibilityDead(ctx: Context) {
-        try {
-            val p = Store.settings(ctx)
-            if (!accessibilityDead(ctx)) {
-                if (p.getBoolean("acc_dead_warned", false)) {
-                    p.edit().putBoolean("acc_dead_warned", false).apply()
-                    val nm = ctx.getSystemService(Context.NOTIFICATION_SERVICE) as android.app.NotificationManager
-                    nm.cancel(77)
-                }
-                return
-            }
-            if (p.getBoolean("acc_dead_warned", false)) return
-            p.edit().putBoolean("acc_dead_warned", true).apply()
-            L.load(ctx)
-            val nm = ctx.getSystemService(Context.NOTIFICATION_SERVICE) as android.app.NotificationManager
-            nm.createNotificationChannel(
-                android.app.NotificationChannel("powerlock_alert", L.t("Boundary alerts", "সীমানা সতর্কতা"), android.app.NotificationManager.IMPORTANCE_HIGH)
-            )
-            val open = android.app.PendingIntent.getActivity(
-                ctx, 77,
-                android.content.Intent(android.provider.Settings.ACTION_ACCESSIBILITY_SETTINGS),
-                android.app.PendingIntent.FLAG_UPDATE_CURRENT or android.app.PendingIntent.FLAG_IMMUTABLE
-            )
-            val nb = android.app.Notification.Builder(ctx, "powerlock_alert")
-                .setSmallIcon(android.R.drawable.ic_dialog_alert)
-                .setContentTitle(L.t("Protection is not working", "প্রটেকশন কাজ করছে না"))
-                .setContentText(L.t(
-                    "Accessibility shows ON but stopped. Turn it off and on again.",
-                    "Accessibility ON দেখাচ্ছে কিন্তু থেমে গেছে। বন্ধ করে আবার চালু করুন।"
-                ))
-                .setContentIntent(open)
-                .setAutoCancel(true)
-            nm.notify(77, nb.build())
-        } catch (_: Exception) { }
-    }
-
     fun notificationsOn(ctx: Context): Boolean {
         if (Build.VERSION.SDK_INT < 33) return true
         return ctx.checkSelfPermission("android.permission.POST_NOTIFICATIONS") == PackageManager.PERMISSION_GRANTED
@@ -1914,10 +1872,6 @@ object Store {
         rule: Int = PLACE_MODE_OUTSIDE, initiallyLocked: Boolean = true,
         startInside: Boolean = true, strictOverride: Boolean? = null
     ): Boolean {
-        // Build 257: Device Admin is the real uninstall wall.
-        // Manual lock refuses to start without it; scheduled/
-        // routine locks still start (warn below, never trap).
-        if (src == "manual" && !UninstallBlock.isActive(ctx)) return false
         if (isActive(ctx)) return false
         // Build 227: isActive finalizes an expired session and its
         // schedule catch-up may start a schedule lock in the same
@@ -2020,22 +1974,6 @@ object Store {
             )
             Handler(Looper.getMainLooper()).post {
                 try { Toast.makeText(ctx, warnAdmin, Toast.LENGTH_LONG).show() } catch (_: Exception) {}
-                // Build 256: prominent high-priority notification too -
-                // a toast alone is easy to miss, and without Device
-                // Admin the uninstall wall is only the cover.
-                try {
-                    val nm = ctx.getSystemService(Context.NOTIFICATION_SERVICE) as android.app.NotificationManager
-                    nm.createNotificationChannel(
-                        android.app.NotificationChannel("powerlock_alert", L.t("Boundary alerts", "সীমানা সতর্কতা"), android.app.NotificationManager.IMPORTANCE_HIGH)
-                    )
-                    val nb = android.app.Notification.Builder(ctx, "powerlock_alert")
-                        .setSmallIcon(android.R.drawable.ic_dialog_alert)
-                        .setContentTitle(L.t("Uninstall block is OFF", "আনইনস্টল ব্লক বন্ধ"))
-                        .setContentText(warnAdmin)
-                        .setStyle(android.app.Notification.BigTextStyle().bigText(warnAdmin))
-                        .setAutoCancel(true)
-                    nm.notify(78, nb.build())
-                } catch (_: Exception) {}
             }
         }
         if (!safeBool(st, "ntp_on", true)) {

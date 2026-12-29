@@ -865,23 +865,12 @@ class HomeScreen(private val a: MainActivity) {
 
     private fun updateWarnings() {
         val acc = Perm.accessibilityOn(a)
-        // Build 251 false-ON: shows ON in Settings but service dead.
-        val dead = Perm.accessibilityDead(a)
         val bat = Perm.batteryOk(a)
-        val sig = "$acc|$dead|$bat|${L.bn}"
+        val sig = "$acc|$bat|${L.bn}"
         if (sig == warnSig) return
         warnSig = sig
         warnBox.removeAllViews()
-        if (dead) {
-            warnBox.addView(
-                warnCard(
-                    "!",
-                    L.t("Protection is not working", "প্রটেকশন কাজ করছে না"),
-                    L.t("Accessibility shows ON but stopped. The lock keeps running. Tap, turn it off and on again.", "Accessibility ON দেখাচ্ছে কিন্তু থেমে গেছে। লক চলতেই থাকবে। চাপ দিয়ে বন্ধ করে আবার চালু করুন।")
-                ) { a.startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS)) },
-                lp(MATCH, WRAP, b = a.dp(8))
-            )
-        } else if (!acc) {
+        if (!acc) {
             warnBox.addView(
                 warnCard(
                     "!",
@@ -921,20 +910,6 @@ class HomeScreen(private val a: MainActivity) {
         }
         if (!Perm.accessibilityOn(a)) {
             a.toast(L.t("Enable Accessibility first", "আগে Accessibility চালু করুন"))
-            return
-        }
-        // Build 257: manual lock needs Device Admin (real wall).
-        if (!UninstallBlock.isActive(a)) {
-            a.dlg()
-                .setTitle(L.t("Turn on uninstall block first", "আগে আনইনস্টল ব্লক চালু করুন"))
-                .setMessage(L.t(
-                    "Without Device Admin, PowerLock 2 can be uninstalled during a lock. Turn it on, then start the lock.",
-                    "ডিভাইস অ্যাডমিন ছাড়া লক চলাকালীন PowerLock 2 আনইনস্টল করা যায়। আগে চালু করুন, তারপর লক শুরু করুন।"))
-                .setPositiveButton(L.t("Turn on", "চালু করুন")) { _, _ ->
-                    try { a.startActivity(UninstallBlock.enableIntent(a)) } catch (_: Exception) { }
-                }
-                .setNegativeButton(L.t("Cancel", "বাতিল"), null)
-                .show()
             return
         }
         val mode = unlockMode()

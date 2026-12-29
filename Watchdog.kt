@@ -31,7 +31,6 @@ class WatchdogWorker(ctx: Context, params: WorkerParameters) : Worker(ctx, param
             try { Scheduler.onAlarm(c) } catch (e: Exception) { }
             try { Scheduler.armSessionEnd(c) } catch (e: Exception) { }
             try { Dnd.restoreIfPending(c) } catch (e: Exception) { }
-            Perm.warnIfAccessibilityDead(c) // Build 251 false-ON
             LockWidget.refresh(c) // keep the widget countdown fresh (at least every 15 min)
             if (Store.isActive(c) || Store.isLocProtecting(c)) {
                 // startForegroundService from a background worker throws on Android 12+,
