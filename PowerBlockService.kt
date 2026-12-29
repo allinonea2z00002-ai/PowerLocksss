@@ -78,6 +78,21 @@ class PowerBlockService : AccessibilityService() {
          * in the Diagnostic card so it reads simply. Capped at 60 lines. */
         val debugSummary = mutableListOf<String>()
 
+        // Build 251 false-ON guard (same as public 1.0.2.0): true only
+        // while this service instance is actually connected. The system
+        // enabled-list can still say ON after the service died
+        // ("malfunctioning"), which used to leave protection silently
+        // off - the phone showed protection ON, no crash, yet App info
+        // opened and Accessibility could be switched off.
+        @Volatile private var live = false
+        @Volatile var lastLiveAt = 0L
+            private set
+        fun isLive(): Boolean = live
+        internal fun markLive(v: Boolean) {
+            live = v
+            if (v) lastLiveAt = System.currentTimeMillis()
+        }
+
     }
 
     private val handler = Handler(Looper.getMainLooper())
@@ -1040,6 +1055,7 @@ class PowerBlockService : AccessibilityService() {
 
     override fun onServiceConnected() {
         super.onServiceConnected()
+        markLive(true) // Build 251 false-ON guard
         try {
             installCrashCatcher() // record any future crash in Diagnostics (kind "crash")
             L.load(this)
@@ -1649,6 +1665,20 @@ class PowerBlockService : AccessibilityService() {
                 // PowerLock too (App info, device-admin list) - the
                 // same guardOn snapshot as while protecting.
                 onGuarded(e)
+            } else if (protectingOrArmed() && unknownGuardHostHint(e, pkg)) {
+                // Build 251: own Accessibility / device-admin page in
+                // a system package the name rules do not know (vivo /
+                // iQOO / OriginOS hosts its app-manager and permission
+                // pages outside com.android.settings). The hint gate
+                // (own name in the event, or an accessibility /
+                // settings / dialog class) keeps ordinary system apps
+                // unscanned; the guards themselves still require the
+                // page to name PowerLock, so another app's page in the
+                // same host stays free. Runs whatever guardOn says:
+                // Accessibility and Device Admin deactivation are
+                // guarded even when App info is allowed open.
+                onAccessibilityGuard(e)
+                onGuarded(e)
             }
             if (pkg.contains("systemui")) {
                 // the power menu: even when the flag has not caught up yet, the location lock may apply
@@ -2124,10 +2154,14 @@ class PowerBlockService : AccessibilityService() {
                     (s0.searchShape() || s0.editable)
                 ) return
             }
-            val plNodes = try { root.findAccessibilityNodeInfosByText("PowerLock") } catch (_: Exception) { emptyList<AccessibilityNodeInfo>() }
-            val plFound = plNodes.isNotEmpty()
-            for (n in plNodes) { try { n.recycle() } catch (_: Exception) { } } // build 205: recycle
-            if (!plFound) return
+            // Build 251: own label OR own package name on the page.
+            // The old find-by-text("PowerLock") missed OEM pages that
+            // title this app by package name (com.powerlock.app) or
+            // carry the name only in a content description.
+            val pageSb = StringBuilder()
+            collectVisibleText(root, pageSb)
+            val pageText = normaliseName(pageSb.toString())
+            if (!ownNameInText(pageText)) return
             // Build 247 (user correction): with the app-settings
             // toggle OFF, own App info opens normally during a
             // lock so permissions can be given - Uninstall /
@@ -2137,12 +2171,22 @@ class PowerBlockService : AccessibilityService() {
             // kicks: removing the admin mid-lock is not a
             // permission grant, it removes the uninstall wall.
             if (!guardOn) {
-                val gsb = StringBuilder()
-                collectVisibleText(root, gsb)
-                val gt = normaliseName(gsb.toString())
+                // Build 251: wider deactivation wording (the page is
+                // already known to name this app above, so a plain
+                // Deactivate action here is ours). App info
+                // itself stays open with the toggle OFF, as ordered;
+                // only removing Device Admin / Accessibility is
+                // guarded always.
+                val gt = pageText
                 val danger = gt.contains("deviceadmin") ||
                     gt.contains("deviceadministrator") ||
-                    gt.contains(normaliseName("ডিভাইস অ্যাডমিন"))
+                    gt.contains("deactivate") ||
+                    gt.contains(normaliseName("ডিভাইস অ্যাডমিন")) ||
+                    gt.contains(normaliseName("ডিঅ্যাক্টিভেট")) ||
+                    gt.contains(normaliseName("डिवाइस एडमिन")) ||
+                    gt.contains(normaliseName("डिवाइस व्यवस्थापक")) ||
+                    gt.contains(normaliseName("مسؤول الجهاز")) ||
+                    gt.contains(normaliseName("مشرف الجهاز"))
                 if (!danger) return
             }
             // Batch 2 (item 4): an editable field alone no longer
@@ -2360,7 +2404,7 @@ class PowerBlockService : AccessibilityService() {
         val a11yClassEarly = clsEarly.contains("accessibility", ignoreCase = true)
         val dialogTurnOff = shape.dialog && turnOffWord &&
             (serviceWord || a11yWordEarly || a11yClassEarly ||
-                text.contains("powerlock"))
+                ownNameInText(text))
         if (shape.searchShape() && !shape.switchRowPowerLock &&
             !dialogTurnOff
         ) return
@@ -2374,12 +2418,22 @@ class PowerBlockService : AccessibilityService() {
         // exempted by that mention and escaped. "Location
         // service" as a title still counts as the other feature,
         // so the service word does not veto this exclusion.
-        val otherFeatureDialog = !text.contains("powerlock") && !a11yWordEarly &&
+        // Build 251: this app named by label or package, or its own
+        // Accessibility service description on the page (some OEM
+        // service pages show the description and a bare switch with
+        // the app name only in the title bar, which the node tree
+        // does not always carry).
+        val ownOnPage = ownNameInText(text)
+        val ownServiceDesc =
+            text.contains("watchesscreenandappchangesonlytoblock") ||
+            text.contains(normaliseName("শুধু আপনার বেছে নেওয়া অ্যাপ"))
+        val otherFeatureDialog = !ownOnPage && !ownServiceDesc &&
+            !a11yWordEarly &&
             !a11yClassEarly && !shape.switchRowPowerLock &&
             (otherFeatureInTitle(shape.titleNorm) ||
                 otherFeatureInTitle(shape.questionTitleNorm))
         if (otherFeatureDialog) return
-        if (!text.contains("powerlock")) {
+        if (!ownOnPage && !ownServiceDesc) {
             if (!(turnOffWord && (a11yWordEarly || serviceWord ||
                     clsEarly.contains("accessibility", ignoreCase = true)))) return
         }
@@ -2399,7 +2453,8 @@ class PowerBlockService : AccessibilityService() {
         val cls = e.className?.toString() ?: ""
         val a11yClass = cls.contains("accessibility", ignoreCase = true)
         if (!a11yWord && !a11yClass && !shape.switchRowPowerLock &&
-            !(turnOffWord && (serviceWord || text.contains("powerlock")))) return
+            !ownServiceDesc &&
+            !(turnOffWord && (serviceWord || ownOnPage))) return
         val now = SystemClock.uptimeMillis()
         if (now - lastA11yAction < 100) {
             // Batch 2 (item 3): action-throttle drop is rechecked,
@@ -3116,7 +3171,7 @@ class PowerBlockService : AccessibilityService() {
                 lastProtectedIconLongPressAt =
                     SystemClock.uptimeMillis()
                 lastProtectedIconLongPressPkg = lpTarget
-            } else if (resolveHomePkgs().contains(lpPkg)) {
+            } else if (isMenuHostPkg(lpPkg)) {
                 // A named non-protected icon long-pressed: its
                 // menu must not inherit the protected stamp.
                 lastProtectedIconLongPressAt = 0L
@@ -3133,8 +3188,11 @@ class PowerBlockService : AccessibilityService() {
             // opens normally so App info / permissions stay
             // reachable during a lock; the uninstall confirm
             // dialog below still blocks.
+            // Build 251: menu host, not only the resolved home
+            // package - OriginOS can draw the long-press menu from
+            // SystemUI / a vendor launcher the home query missed.
             if (guardOn && lpTarget != null && protectingOrArmed() &&
-                resolveHomePkgs().contains(lpPkg)
+                isMenuHostPkg(lpPkg)
             ) {
                 return showUninstallBlock(
                     lpTarget, lpPkg, guardWindowId(e, null), -1,
@@ -3180,7 +3238,7 @@ class PowerBlockService : AccessibilityService() {
             val uninstallTap = parts.any { isUninstallExactText(it) }
             val appInfoTap = parts.any { isAppInfoExactText(it) }
             if (!uninstallTap && !appInfoTap) return false
-            val fromLauncher = resolveHomePkgs().contains(cPkg)
+            val fromLauncher = isMenuHostPkg(cPkg) // Build 251 menu host
             // App info fast-block only from the launcher menu;
             // Settings pages keep their existing guards/toggle.
             if (appInfoTap && !uninstallTap && !fromLauncher)
@@ -3188,7 +3246,7 @@ class PowerBlockService : AccessibilityService() {
             if (!fromLauncher &&
                 !cPkg.contains("packageinstaller") &&
                 !cPkg.contains("installer") &&
-                !cPkg.contains("settings")) return false
+                !isSettingsLikePkg(cPkg)) return false
             val clickTarget = recentProtectedPkg ?: packageName
             try { performGlobalAction(GLOBAL_ACTION_HOME) }
             catch (_: Exception) { }
@@ -3216,10 +3274,10 @@ class PowerBlockService : AccessibilityService() {
             // installer / Settings windows during a lock - the
             // menu/dialog scan must run on the first event.
             val zeroThrottle = protectingOrArmed() &&
-                (resolveHomePkgs().contains(pkg) ||
+                (isMenuHostPkg(pkg) ||
                     pkg.contains("packageinstaller") ||
                     pkg.contains("installer") ||
-                    pkg.contains("settings"))
+                    isSettingsLikePkg(pkg))
             val uninstallInterval =
                 if ((e.className?.toString() ?: "")
                         .contains("dialog", ignoreCase = true)) 10L else 50L
@@ -3264,10 +3322,10 @@ class PowerBlockService : AccessibilityService() {
         // permissions; the confirm-dialog paths further down
         // (generic phrase / findUninstallTarget) still block.
         if (guardOn && protectingOrArmed() &&
-            (resolveHomePkgs().contains(pkg) ||
+            (isMenuHostPkg(pkg) ||
                 pkg.contains("packageinstaller") ||
                 pkg.contains("installer") ||
-                pkg.contains("settings"))
+                isSettingsLikePkg(pkg))
         ) {
             if (hasExactUninstallButton(root) &&
                 (recentOwnLongPress || run {
@@ -3278,7 +3336,7 @@ class PowerBlockService : AccessibilityService() {
                 })
             ) {
                 hitPkg = packageName
-            } else if (resolveHomePkgs().contains(pkg) &&
+            } else if (isMenuHostPkg(pkg) &&
                 hasExactAppInfoItem(root)
             ) {
                 // Build 246: launcher menu showing an exact
@@ -3309,7 +3367,7 @@ class PowerBlockService : AccessibilityService() {
                 }
             }
             if (hitPkg == null && recentOwnLongPress &&
-                resolveHomePkgs().contains(pkg)) {
+                isMenuHostPkg(pkg)) {
                 // Drag-to-uninstall drop zone: a bare Uninstall
                 // label, not a button, while our icon is dragged.
                 val dragSb = StringBuilder()
@@ -3391,7 +3449,7 @@ class PowerBlockService : AccessibilityService() {
                     e.className?.toString() ?: "")
             }
         } else if (pkg.contains("packageinstaller") || pkg.contains("installer") ||
-            (pkg.contains("settings") && isSystemApp(pkg)) || resolveHomePkgs().contains(pkg)
+            isSettingsLikePkg(pkg) || isMenuHostPkg(pkg)
         ) {
             // Build 205 (audit B): the confirm-dialog words are only
             // trusted from the installer / system Settings / launcher —
@@ -3628,7 +3686,9 @@ class PowerBlockService : AccessibilityService() {
     ) {
         if (!dnsGuardOn) return
         val pkg = e.packageName?.toString() ?: return
-        if (!pkg.contains("settings")) return
+        // Build 251: settings-like host (vivo/iQOO vendor hosts too);
+        // the detail-page text gates below still decide.
+        if (!isSettingsLikePkg(pkg)) return
         if (pkg == packageName) return
         val type = e.eventType
         if (type != AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED &&
@@ -3723,7 +3783,7 @@ class PowerBlockService : AccessibilityService() {
         // Build 222 (A3): scope first - the Multiple users page lives in
         // Settings and the user switcher in SystemUI. Every other app's
         // events used to pay a 600-node text collect every 50 ms.
-        if (!pkg.contains("settings") && !pkg.contains("systemui")) return
+        if (!isSettingsLikePkg(pkg) && !pkg.contains("systemui")) return
         val type = e.eventType
         if (type != AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED &&
             type != AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED
@@ -4554,12 +4614,24 @@ class PowerBlockService : AccessibilityService() {
         // still hits the confirm-dialog block.
         if (!guardOn) return
         val pkg = e.packageName?.toString() ?: return
-        if (!pkg.contains("settings")) return
         if (pkg == packageName) return
         val type = e.eventType
         if (type != AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED &&
             type != AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED
         ) return
+        // Build 251: not only a "settings"-named package. vivo / iQOO /
+        // OriginOS hosts App info and app-manager pages in vendor
+        // packages (permission manager, iManager) that the old gate
+        // rejected before any scan - App info opened again and again
+        // with protection ON. Known settings-like hosts scan as
+        // before; an unknown SYSTEM host scans only on the cheap hint
+        // (own name in the event, or an accessibility/settings/
+        // dialog/permission class) and then needs the stronger
+        // own-title proof below, so another app's App info page and
+        // ordinary system pages stay free. Play Store, browsers,
+        // keyboard, SystemUI and the launcher never scan here.
+        val knownHost = isSettingsLikePkg(pkg)
+        if (!knownHost && !unknownGuardHostHint(e, pkg)) return
         val now = SystemClock.uptimeMillis()
         val wid = guardWindowId(e, rootOverride)
         // Batch 2 (item 3): per-window 50 ms throttle + recheck.
@@ -4590,8 +4662,13 @@ class PowerBlockService : AccessibilityService() {
         collectVisibleText(root, sb)
         if (sb.isEmpty()) return
         val pageText = normaliseName(sb.toString())
-        // The app's own label on the page ("PowerLock 2" -> "powerlock2").
-        if (!pageText.contains("powerlock")) return
+        // Build 251: own label or own package name on the page.
+        if (!ownNameInText(pageText)) return
+        // Own name in the TITLE zone: this app's own settings page,
+        // not a list that merely mentions it. Required for an
+        // unknown host, and it also unlocks the sub-page markers
+        // below (Permissions / Storage / Battery pages of this app).
+        val titleOwn = ownNameInText(normaliseName(shape.titleNorm))
         // One of the dangerous actions on the App info page (English, plus
         // Bengali where Settings shows it): Clear storage / Clear data /
         // Clear cache / Force stop / Device admin.
@@ -4625,7 +4702,25 @@ class PowerBlockService : AccessibilityService() {
             pageText.contains(normaliseName("فرض الإيقاف")) ||
             pageText.contains(normaliseName("مسؤول الجهاز")) ||
             pageText.contains(normaliseName("مشرف الجهاز"))
-        if (!isAppInfoPage) return
+        // Build 251 sub-pages of this app's App info (title proves
+        // whose page it is, so these everyday words are safe here;
+        // the main Settings list has a different title and stays
+        // free even though it lists Storage/Permissions rows).
+        val isOwnSubPage = titleOwn && (
+            pageText.contains("permission") ||
+            pageText.contains("storage") ||
+            pageText.contains("battery") ||
+            pageText.contains("notifications") ||
+            pageText.contains("mobiledata") ||
+            pageText.contains(normaliseName("অনুমতি")) ||
+            pageText.contains(normaliseName("স্টোরেজ")) ||
+            pageText.contains(normaliseName("ব্যাটারি")) ||
+            pageText.contains(normaliseName("নোটিফিকেশন")))
+        if (!isAppInfoPage && !isOwnSubPage) return
+        // Unknown host: the own-title proof is mandatory - a page
+        // that merely mentions PowerLock in an unrecognised system
+        // app is not blocked.
+        if (!knownHost && !titleOwn) return
         if (now - lastAppInfoBlock < 200) {
             scheduleGuardRecheck("appinfo", pkg, wid,
                 200 - (now - lastAppInfoBlock) + 20, clsInfo)
@@ -6105,7 +6200,7 @@ class PowerBlockService : AccessibilityService() {
                 var score = 0
                 if (pair.second.contains("dialog", ignoreCase = true)) score += 4
                 if (isGuarded(pkg) || pkg == "com.android.vending") score += 2
-                if (pkg.contains("settings")) score += 1
+                if (isSettingsLikePkg(pkg)) score += 1
                 score
             })
             val siteScannedPkgs = HashSet<String>()
@@ -6128,6 +6223,16 @@ class PowerBlockService : AccessibilityService() {
                     onInstallGuard(e, root)
                     onAppInfoGuard(e, root)
                     if (protectingOrArmed() && isGuarded(pkg)) {
+                        onAccessibilityGuard(e, root)
+                        onGuarded(e, root)
+                    } else if (protectingOrArmed() &&
+                        unknownGuardHostHint(e, pkg)
+                    ) {
+                        // Build 251: unknown vivo/iQOO system host,
+                        // same hint gate as the event path. The
+                        // synthetic class carries the dialog signal,
+                        // so a pre-opened turn-off / deactivate
+                        // dialog is re-checked on engage/rebind too.
                         onAccessibilityGuard(e, root)
                         onGuarded(e, root)
                     }
@@ -7861,16 +7966,112 @@ class PowerBlockService : AccessibilityService() {
 
     // Build 205 (audit B): name rules only for SYSTEM apps — an ordinary
     // app with "settings" in its package name is not the system Settings.
+    // Build 251 (phone evidence: protection ON, no crash, yet App info
+    // opened repeatedly in a lock and Accessibility could be turned
+    // off): on vivo / iQOO / OriginOS the App info, permission and
+    // app-manager pages do not all live in a "settings"-named package -
+    // they also sit in vendor hosts such as com.vivo.permissionmanager
+    // and com.iqoo.secure (iManager), which none of the old name rules
+    // matched, so every guard that keys on the host package never ran.
+    // A vendor prefix alone is NOT enough (vivo ships many ordinary
+    // system apps - camera, gallery, store): the package must also
+    // carry a settings / app-manager / permission / security word, and
+    // still be a system app. The vendor STORE is deliberately not
+    // included, so browsing stays free like the Play Store.
+    private fun isVendorSettingsPkg(p: String): Boolean {
+        if (!isSystemApp(p)) return false
+        val vendor = p.startsWith("com.vivo.") || p.startsWith("com.iqoo.") ||
+            p.startsWith("com.bbk.") || p.startsWith("com.origin") ||
+            p.contains(".vivo.") || p.contains(".iqoo.") ||
+            p.contains(".bbk.")
+        if (!vendor) return false
+        return listOf(
+            "settings", "permissionmanager", "permission", "appmanager",
+            "appsmanager", "applicationmanager", "phonemanager",
+            "securitycenter", "security", "secure", "imanager",
+            "deviceadmin", "accessibility", "appinfo", "packagemanager",
+            "systemmanager"
+        ).any { p.contains(it) }
+    }
+
+    /** Settings-like host: system Settings / installer / permission
+     *  controller, an OEM app-manager or permission manager, or a
+     *  vivo/iQOO/BBK/OriginOS settings-like host (Build 251). */
+    private fun isSettingsLikePkg(p: String): Boolean {
+        if (p == packageName) return false
+        val nameHit = p.contains("settings") || p.contains("packageinstaller") ||
+            p.contains(".installer") ||
+            p.contains("securitycenter") || p.contains("permissioncontroller") ||
+            p.contains("permissionmanager") || p.contains("appmanager") ||
+            p.contains("phonemanager") || p.contains("systemmanager")
+        return (nameHit && isSystemApp(p)) || isVendorSettingsPkg(p)
+    }
+
     private val guardedCache = HashMap<String, Boolean>()
     private fun isGuarded(p: String): Boolean {
         guardedCache[p]?.let { return it }
-        val nameHit = p.contains("settings") || p.contains("packageinstaller") ||
-            p.contains(".installer") ||
-            p.contains("securitycenter") || p.contains("permissioncontroller")
-        val r = nameHit && isSystemApp(p)
+        val r = isSettingsLikePkg(p)
         if (guardedCache.size > 200) guardedCache.clear()
         guardedCache[p] = r
         return r
+    }
+
+    /** Build 251: host of the launcher long-press menu. The home
+     *  package list is the main signal; OriginOS can also draw the
+     *  menu from SystemUI or a vendor launcher package that the home
+     *  query did not return. System apps only, so an ordinary app
+     *  long-pressing the word "PowerLock" in a chat is never a menu. */
+    private fun isMenuHostPkg(p: String): Boolean {
+        if (p == packageName) return false
+        if (resolveHomePkgs().contains(p) || isLauncherPkg(p)) return true
+        if (!isSystemApp(p)) return false
+        if (p.contains("systemui")) return true
+        val vendor = p.startsWith("com.vivo.") || p.startsWith("com.iqoo.") ||
+            p.startsWith("com.bbk.") || p.contains(".vivo.") ||
+            p.contains(".iqoo.") || p.contains(".bbk.")
+        return vendor && (p.contains("launcher") || p.contains("home"))
+    }
+
+    /** Build 251: does normalised page [text] name THIS app - its
+     *  label, the word PowerLock, or its package name? Some OEM pages
+     *  title the page with the package name instead of the label, and
+     *  the old label-only checks missed those pages entirely. */
+    private fun ownNameInText(text: String): Boolean {
+        if (text.contains("powerlock")) return true
+        if (text.contains(normaliseName(packageName))) return true
+        val label = normaliseName(appLabel(packageName))
+        return label.length >= 3 && text.contains(label)
+    }
+
+    /** Build 251: cheap hint that an event from a system package the
+     *  name rules do not know might be our own Accessibility /
+     *  device-admin / App info page: the event itself names this app,
+     *  or its class names accessibility/settings/a dialog. Ordinary
+     *  system apps (clock, files, camera) match neither and are never
+     *  scanned; the Play Store, browsers, keyboard, SystemUI and the
+     *  launcher are excluded outright. */
+    private fun unknownGuardHostHint(e: AccessibilityEvent, pkg: String): Boolean {
+        if (pkg == packageName || pkg == "com.android.vending") return false
+        if (isBrowser(pkg) || isLauncherPkg(pkg)) return false
+        if (pkg.contains("systemui") || pkg.contains("inputmethod") ||
+            pkg.contains("keyboard")) return false
+        if (!isSystemApp(pkg)) return false
+        val type = e.eventType
+        if (type != AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED &&
+            type != AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED
+        ) return false
+        val cls = (e.className?.toString() ?: "").lowercase()
+        if (cls.contains("accessibility") || cls.contains("settings") ||
+            cls.contains("dialog") || cls.contains("appinfo") ||
+            cls.contains("permission") || cls.contains("deviceadmin")
+        ) return true
+        // Window-state events only for the text hint: a page opening
+        // is one scan, content bursts in an unknown host are not.
+        if (type != AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED) return false
+        val sb = StringBuilder()
+        for (t in e.text) sb.append(t).append(' ')
+        e.contentDescription?.let { sb.append(it) }
+        return ownNameInText(normaliseName(sb.toString()))
     }
 
     // ---------- blocking ----------
@@ -8153,11 +8354,13 @@ class PowerBlockService : AccessibilityService() {
     }
 
     override fun onUnbind(intent: Intent?): Boolean {
+        markLive(false) // Build 251 false-ON guard
         try { cleanup() } catch (ex: Exception) { }
         return super.onUnbind(intent)
     }
 
     override fun onDestroy() {
+        markLive(false) // Build 251 false-ON guard
         try { cleanup() } catch (ex: Exception) { }
         super.onDestroy()
     }

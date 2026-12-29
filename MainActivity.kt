@@ -134,6 +134,7 @@ class MainActivity : Activity() {
         Store.kickService(this) // restart the foreground service if it was swiped away
         SiteBlockService.sync(this) // restart the site-block VPN if a lock is running
         Dnd.restoreIfPending(this) // DND access re-granted while no lock runs: unstick the stored mode
+        Perm.warnIfAccessibilityDead(this) // Build 251 false-ON
         Watchdog.enqueue(this) // safety net: restart the service every 15 min if it dies
         CapsuleAlarms.rescheduleAll(this) // re-arm time-capsule alarms (force-stop cancels them)
         PlaceWatcher.checkNow(this) // already at a saved place? lock right away

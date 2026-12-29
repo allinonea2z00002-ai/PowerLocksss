@@ -865,12 +865,23 @@ class HomeScreen(private val a: MainActivity) {
 
     private fun updateWarnings() {
         val acc = Perm.accessibilityOn(a)
+        // Build 251 false-ON: shows ON in Settings but service dead.
+        val dead = Perm.accessibilityDead(a)
         val bat = Perm.batteryOk(a)
-        val sig = "$acc|$bat|${L.bn}"
+        val sig = "$acc|$dead|$bat|${L.bn}"
         if (sig == warnSig) return
         warnSig = sig
         warnBox.removeAllViews()
-        if (!acc) {
+        if (dead) {
+            warnBox.addView(
+                warnCard(
+                    "!",
+                    L.t("Protection is not working", "প্রটেকশন কাজ করছে না"),
+                    L.t("Accessibility shows ON but stopped. Tap, turn it off and on again.", "Accessibility ON দেখাচ্ছে কিন্তু থেমে গেছে। চাপ দিয়ে বন্ধ করে আবার চালু করুন।")
+                ) { a.startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS)) },
+                lp(MATCH, WRAP, b = a.dp(8))
+            )
+        } else if (!acc) {
             warnBox.addView(
                 warnCard(
                     "!",
