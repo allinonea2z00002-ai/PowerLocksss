@@ -96,7 +96,7 @@ object Extra {
 
     /** Build number, bumped on every push — shown in Settings so the user can
      * confirm which build is installed. A String because L.num takes a String. */
-    const val BUILD_ID = "251"
+    const val BUILD_ID = "252"
 
     // ---------- extend time (never reduce) ----------
 
@@ -4913,6 +4913,7 @@ private fun diagReasonLabel(kind: String): String = when (kind) {
     "install" -> L.t("Install block", "ইনস্টল ব্লক")
     "appdata" -> L.t("App info block", "অ্যাপ তথ্য ব্লক")
     "crash" -> L.t("Service crash", "সার্ভিস ক্র্যাশ")
+    "service" -> L.t("Service start/stop", "সার্ভিস চালু/বন্ধ")
     "reels" -> L.t("Reels block", "রিলস ব্লক")
     "msgsearch" -> L.t("Search block", "সার্চ ব্লক")
     "site" -> L.t("Site block (DNS)", "সাইট ব্লক (DNS)")

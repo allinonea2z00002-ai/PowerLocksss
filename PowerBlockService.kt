@@ -375,6 +375,16 @@ class PowerBlockService : AccessibilityService() {
     private var lastDnsGuardOnState = false
     private var lastUserGuardOnState = false
     private var lastWindowsChangedRescan = 0L
+    // Build 252: rescan coalescing + service heartbeat/diag state.
+    // Repeated guard triggers (overlay pop -> rescan -> re-block ->
+    // Back-repeat, app-manager content-event storm with PowerLock
+    // itself in a floating window) could keep the main thread busy
+    // with full tree walks until OriginOS killed the service.
+    private var lastRescanAt = 0L
+    private var rescanCoalescedPending = false
+    private var lastEventPkg = ""
+    private var lastEventClass = ""
+    private var lastHeartbeatWrite = 0L
     private val rescanRunnable = Runnable { rescanForegroundNow() }
     // Keyword block on typing: typed text is checked INSTANTLY on
     // every keystroke — no debounce, no throttle. The match is an
@@ -592,7 +602,7 @@ class PowerBlockService : AccessibilityService() {
                 // innocent focused pane.
                 val dialogState = if (labels.isEmpty()) -1
                     else uninstallDialogFocusState(labels)
-                if (dialogState >= 0 && uninstallBackTries < 50 &&
+                if (dialogState >= 0 && uninstallBackTries < 20 &&
                     SystemClock.uptimeMillis() < uninstallBackDeadline
                 ) {
                     uninstallBackTries++
@@ -601,7 +611,7 @@ class PowerBlockService : AccessibilityService() {
                     } else {
                         performGlobalAction(GLOBAL_ACTION_BACK)
                     }
-                    handler.postDelayed(this, 100)
+                    handler.postDelayed(this, 250)
                 }
                 // Dialog gone (or cap reached): stop. The block screen is taken
                 // down by uninstallOverlayHideChecked, not here.
@@ -637,7 +647,7 @@ class PowerBlockService : AccessibilityService() {
                     // generation. Only if the rescan does not
                     // re-block does the guard pop.
                     val gen = blockOverlayGen
-                    rescanForegroundNow()
+                    rescanForegroundNow(force = true)
                     if (blockOverlayGen == gen) popGuardOverlay()
                 } else {
                     popGuardOverlay()
@@ -672,7 +682,7 @@ class PowerBlockService : AccessibilityService() {
                 // a persistent block underneath is restored, never
                 // uncovered by a guard timer.
                 val gen = blockOverlayGen
-                rescanForegroundNow()
+                rescanForegroundNow(force = true)
                 if (blockOverlayGen == gen) popGuardOverlay()
             } catch (_: Exception) {
                 try { popGuardOverlay() } catch (_: Exception) { }
@@ -1033,7 +1043,7 @@ class PowerBlockService : AccessibilityService() {
         val prev = Thread.getDefaultUncaughtExceptionHandler()
         Thread.setDefaultUncaughtExceptionHandler { thread, throwable ->
             try {
-                val detail = (throwable::class.java.simpleName + ": " + (throwable.message ?: "")).take(120)
+                val detail = (throwable::class.java.simpleName + " @" + thread.name + " last=" + lastEventPkg + "/" + lastEventClass + ": " + (throwable.message ?: "")).take(180)
                 Extra.logAttempt(this, "crash", packageName, detail)
             } catch (_: Exception) { }
             prev?.uncaughtException(thread, throwable)
@@ -1053,9 +1063,29 @@ class PowerBlockService : AccessibilityService() {
         }
     }
 
+    /** Build 252: heartbeat + last-seen page, throttled, so a dead
+     *  service leaves evidence (when, on which package/class) in
+     *  Diagnostics instead of silently showing OFF. */
+    private fun heartbeat(pkg: String, cls: String, force: Boolean = false) {
+        try {
+            lastEventPkg = pkg; lastEventClass = cls
+            val now = SystemClock.uptimeMillis()
+            if (!force && now - lastHeartbeatWrite < 20000) return
+            lastHeartbeatWrite = now
+            Store.settings(this).edit()
+                .putLong("acc_hb_elapsed", SystemClock.elapsedRealtime())
+                .putLong("acc_hb_wall", System.currentTimeMillis())
+                .putString("acc_hb_pkg", pkg)
+                .putString("acc_hb_class", cls.take(120))
+                .apply()
+        } catch (_: Exception) { }
+    }
+
     override fun onServiceConnected() {
         super.onServiceConnected()
         markLive(true) // Build 251 false-ON guard
+        heartbeat(packageName, "connected", force = true)
+        try { Extra.logAttempt(this, "service", packageName, "connected") } catch (_: Exception) { }
         try {
             installCrashCatcher() // record any future crash in Diagnostics (kind "crash")
             L.load(this)
@@ -1490,6 +1520,7 @@ class PowerBlockService : AccessibilityService() {
         if (e == null) return
         val pkg = e.packageName?.toString() ?: return
         try {
+            heartbeat(pkg, e.className?.toString() ?: "")
             maybeReviveKeepAlive() // the system re-binds this service, so it revives the keep-alive service
             // Batch 1 (build 229): split-screen focus change / PiP
             // appearing fires windows-changed, often with no window
@@ -2198,6 +2229,13 @@ class PowerBlockService : AccessibilityService() {
             val shape = pageShape(root)
             if (shape.searchShape() && !shape.switchRowPowerLock &&
                 !shape.dialog
+            ) return
+            // Build 252: app-manager LIST (search field over a real
+            // list, no dialog, no PowerLock switch row) is never
+            // kicked - only the detail page is guarded. The list
+            // merely names PowerLock among 258 apps.
+            if (shape.hasList && shape.editable && !shape.dialog &&
+                !shape.switchRowPowerLock
             ) return
             val now = SystemClock.uptimeMillis()
             if (now - lastAction < 300) {
@@ -2937,14 +2975,26 @@ class PowerBlockService : AccessibilityService() {
                 continue
             }
             try {
-                var isDialog = false
-                val sb = StringBuilder()
-                collectVisibleText(wr, sb)
-                if (sb.isNotEmpty()) {
-                    val t = normaliseName(sb.toString())
-                    if (hasGenericUninstallPhrase(t) && hasCancelWord(t)) isDialog = true
+                // Build 252: never scan our own floating window,
+                // SystemUI or the keyboard for an uninstall dialog,
+                // and use the targeted search before any full-text
+                // collect (generic phrase only from dialog hosts).
+                val wpkg = wr.packageName?.toString() ?: ""
+                if (wpkg == packageName || wpkg.contains("systemui") ||
+                    wpkg.contains("inputmethod") || wpkg.contains("keyboard")
+                ) continue
+                var isDialog = findUninstallTarget(wr, labels) != null
+                if (!isDialog && (isSettingsLikePkg(wpkg) ||
+                        wpkg.contains("installer") || isMenuHostPkg(wpkg) ||
+                        wpkg == "com.android.vending")
+                ) {
+                    val sb = StringBuilder()
+                    collectVisibleText(wr, sb)
+                    if (sb.isNotEmpty()) {
+                        val t = normaliseName(sb.toString())
+                        if (hasGenericUninstallPhrase(t) && hasCancelWord(t)) isDialog = true
+                    }
                 }
-                if (!isDialog && findUninstallTarget(wr, labels) != null) isDialog = true
                 if (isDialog) {
                     val state = if (focusedIds.contains(w.id)) 1 else 0
                     if (state == 1) return 1
@@ -3196,7 +3246,7 @@ class PowerBlockService : AccessibilityService() {
             ) {
                 return showUninstallBlock(
                     lpTarget, lpPkg, guardWindowId(e, null), -1,
-                    lpLabels)
+                    lpLabels, dialog = false)
             }
             return false
         }
@@ -3252,7 +3302,7 @@ class PowerBlockService : AccessibilityService() {
             catch (_: Exception) { }
             return showUninstallBlock(
                 clickTarget, cPkg, guardWindowId(e, null), -1,
-                uninstallProtectLabels())
+                uninstallProtectLabels(), dialog = false)
         }
         if (type != AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED &&
             type != AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED
@@ -3273,16 +3323,16 @@ class PowerBlockService : AccessibilityService() {
             // Build 245 race fix: no throttle at all for launcher /
             // installer / Settings windows during a lock - the
             // menu/dialog scan must run on the first event.
-            val zeroThrottle = protectingOrArmed() &&
-                (isMenuHostPkg(pkg) ||
-                    pkg.contains("packageinstaller") ||
-                    pkg.contains("installer") ||
-                    isSettingsLikePkg(pkg))
+            // Build 252: no zero-throttle. State-changed (page/dialog
+            // opening) still scans at once; content-changed storms
+            // (app-manager list scrolling/animation, floating-window
+            // countdown) are throttled per window with a recheck, so
+            // a static dialog is still caught and the main thread is
+            // not buried in full tree walks.
             val uninstallInterval =
                 if ((e.className?.toString() ?: "")
-                        .contains("dialog", ignoreCase = true)) 10L else 50L
-            if (!zeroThrottle &&
-                guardThrottled("uninstall", pkg, wid, uninstallInterval, force,
+                        .contains("dialog", ignoreCase = true)) 10L else 60L
+            if (guardThrottled("uninstall", pkg, wid, uninstallInterval, force,
                     e.className?.toString() ?: "")) return false
         } else {
             stampGuardScan("uninstall", pkg, wid)
@@ -3303,6 +3353,7 @@ class PowerBlockService : AccessibilityService() {
             lastPlayStoreProtectedPkg = null
         }
         var hitPkg: String? = null
+        var hitIsDialog = true // Build 252: menu/detail/page hits get one Back, no repeat loop
         // Build 245 fast path (launcher long-press menu / drag-to-
         // uninstall zone / generic confirm after our icon long-
         // press): targeted exact-Uninstall search only, no full
@@ -3335,7 +3386,7 @@ class PowerBlockService : AccessibilityService() {
                         .contains("powerlock")
                 })
             ) {
-                hitPkg = packageName
+                hitPkg = packageName; hitIsDialog = false
             } else if (isMenuHostPkg(pkg) &&
                 hasExactAppInfoItem(root)
             ) {
@@ -3347,7 +3398,7 @@ class PowerBlockService : AccessibilityService() {
                 // name in the menu window itself. A menu for
                 // any other app matches neither and stays free.
                 if (recentProtectedTarget != null) {
-                    hitPkg = recentProtectedTarget
+                    hitPkg = recentProtectedTarget; hitIsDialog = false
                 } else {
                     val menuSb = StringBuilder()
                     collectVisibleText(root, menuSb)
@@ -3364,6 +3415,7 @@ class PowerBlockService : AccessibilityService() {
                     } else {
                         playStorePagePkg(menuText, labels)
                     }
+                    if (hitPkg != null) hitIsDialog = false
                 }
             }
             if (hitPkg == null && recentOwnLongPress &&
@@ -3373,7 +3425,7 @@ class PowerBlockService : AccessibilityService() {
                 val dragSb = StringBuilder()
                 collectVisibleText(root, dragSb)
                 if (containsUninstallTerm(dragSb.toString())) {
-                    hitPkg = packageName
+                    hitPkg = packageName; hitIsDialog = false
                 }
             }
         }
@@ -3413,7 +3465,7 @@ class PowerBlockService : AccessibilityService() {
                             pageText.contains(normaliseName("खोलें")) ||
                             pageText.contains(normaliseName("فتح"))
                         if (uninstallWord && openWord) {
-                            hitPkg = pagePkg
+                            hitPkg = pagePkg; hitIsDialog = false
                         }
                     } else if (!hasGenericUninstallPhrase(pageText)) {
                         // Build 153: a Store page with no protected label
@@ -3549,7 +3601,7 @@ class PowerBlockService : AccessibilityService() {
             }
         }
         val target = hitPkg ?: return false
-        return showUninstallBlock(target, pkg, wid, dialogWindowId, labels)
+        return showUninstallBlock(target, pkg, wid, dialogWindowId, labels, hitIsDialog)
     }
 
     /** Build 245: the uninstall block action itself (overlay at
@@ -3557,14 +3609,21 @@ class PowerBlockService : AccessibilityService() {
      *  and the launcher-menu click fast path. */
     private fun showUninstallBlock(
         target: String, pkg: String, wid: Int, dialogWindowId: Int,
-        labels: Map<String, String>
+        labels: Map<String, String>, dialog: Boolean = true
     ): Boolean {
         val now = SystemClock.uptimeMillis()
+        // Build 252 cooldown: the same guard screen is already up
+        // for this package - it covers the page, so re-showing,
+        // re-Backing and re-logging only feeds the event storm.
+        val topNow = overlayStack.lastOrNull()
+        if (topNow != null && topNow.guard && topNow.pkg == pkg &&
+            isBlockOverlayAttached() && now - lastUninstallBlock < 1500
+        ) return true
         // 200 ms dedup (was 1000 ms): a fast re-tap must be blocked too.
         // Batch 2 (item 3): a dedup drop is rechecked after the
         // dedup expires, so a static dialog is not lost.
         if (now - lastUninstallBlock < 200) {
-            scheduleGuardRecheck("uninstall", pkg, wid,
+            if (dialog) scheduleGuardRecheck("uninstall", pkg, wid,
                 200 - (now - lastUninstallBlock) + 20,
                 "")
             return true
@@ -3597,14 +3656,22 @@ class PowerBlockService : AccessibilityService() {
         // dialog is gone (checked 3 s hide, see uninstallOverlayHideChecked).
         // Batch 1: pressBackForWindow - Home instead of Back when the
         // dialog sits in the non-focused split pane.
-        uninstallBackTries = 0
-        uninstallBackDeadline = now + 5000
-        uninstallHideDeadline = now + 10000
         handler.removeCallbacks(uninstallBack)
         handler.removeCallbacks(uninstallBackRepeat)
         pressBackForWindow(dialogWindowId)
-        handler.postDelayed(uninstallBackRepeat, 100)
-        scheduleBlockOverlayHideChecked() // build 226: generation-armed
+        if (dialog) {
+            // Confirm dialog: repeat Back while it is still up.
+            uninstallBackTries = 0
+            uninstallBackDeadline = now + 5000
+            uninstallHideDeadline = now + 10000
+            handler.postDelayed(uninstallBackRepeat, 250)
+            scheduleBlockOverlayHideChecked() // build 226: generation-armed
+        } else {
+            // Build 252: menu / App-info detail / Store page is not
+            // a dialog - one Back leaves it; the 100 ms repeat loop
+            // (all-window scans each tick) only stormed the service.
+            scheduleBlockOverlayHide()
+        }
         Extra.logAttempt(this, "uninstall", target, labels[target] ?: target)
         return true
     }
@@ -4636,7 +4703,7 @@ class PowerBlockService : AccessibilityService() {
         val wid = guardWindowId(e, rootOverride)
         // Batch 2 (item 3): per-window 50 ms throttle + recheck.
         if (type == AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED) {
-            if (guardThrottled("appinfo", pkg, wid, 50, force,
+            if (guardThrottled("appinfo", pkg, wid, 80, force,
                     e.className?.toString() ?: "")) return
         } else {
             stampGuardScan("appinfo", pkg, wid)
@@ -4721,6 +4788,11 @@ class PowerBlockService : AccessibilityService() {
         // that merely mentions PowerLock in an unrecognised system
         // app is not blocked.
         if (!knownHost && !titleOwn) return
+        // Build 252 cooldown: same guard screen already up.
+        val topAi = overlayStack.lastOrNull()
+        if (topAi != null && topAi.guard && topAi.pkg == pkg &&
+            isBlockOverlayAttached() && now - lastAppInfoBlock < 1500
+        ) return
         if (now - lastAppInfoBlock < 200) {
             scheduleGuardRecheck("appinfo", pkg, wid,
                 200 - (now - lastAppInfoBlock) + 20, clsInfo)
@@ -5528,7 +5600,7 @@ class PowerBlockService : AccessibilityService() {
         val top = overlayStack.lastOrNull() ?: return
         if (isBlockOverlayAttached()) return
         val gen = blockOverlayGen
-        rescanForegroundNow()
+        rescanForegroundNow(force = true)
         if (isBlockOverlayAttached() || blockOverlayGen != gen) return
         val current = overlayStack.lastOrNull() ?: return
         if (current !== top) return
@@ -6138,7 +6210,23 @@ class PowerBlockService : AccessibilityService() {
      * events carry the window's own root, so no guard ever scans
      * the other pane by mistake.
      */
-    private fun rescanForegroundNow() {
+    private fun rescanForegroundNow(force: Boolean = false) {
+        // Build 252: coalesce rescans. Pop/hide/windows-changed and
+        // the engage triple used to stack full all-window guard
+        // passes back to back; one pass per 800 ms (plus one
+        // delayed retry) keeps the same coverage without the storm.
+        val nowR = SystemClock.uptimeMillis()
+        if (!force && nowR - lastRescanAt < 800) {
+            if (!rescanCoalescedPending) {
+                rescanCoalescedPending = true
+                handler.postDelayed({
+                    rescanCoalescedPending = false
+                    rescanForegroundNow()
+                }, 850)
+            }
+            return
+        }
+        lastRescanAt = nowR
         try {
             val candidates = ArrayList<AccessibilityNodeInfo>()
             try {
@@ -8355,12 +8443,14 @@ class PowerBlockService : AccessibilityService() {
 
     override fun onUnbind(intent: Intent?): Boolean {
         markLive(false) // Build 251 false-ON guard
+        try { Extra.logAttempt(this, "service", lastEventPkg, "unbind $lastEventClass") } catch (_: Exception) { }
         try { cleanup() } catch (ex: Exception) { }
         return super.onUnbind(intent)
     }
 
     override fun onDestroy() {
         markLive(false) // Build 251 false-ON guard
+        try { Extra.logAttempt(this, "service", lastEventPkg, "destroy $lastEventClass") } catch (_: Exception) { }
         try { cleanup() } catch (ex: Exception) { }
         super.onDestroy()
     }
