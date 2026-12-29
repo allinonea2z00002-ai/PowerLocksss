@@ -378,22 +378,134 @@ class PowerBlockService : AccessibilityService() {
     private var settingsCoverSub: TextView? = null
     private var settingsCoverHost = ""
     private var settingsCoverHitAt = 0L
+    // Build 255: fast lightweight cover recheck (200 ms). The
+    // 1.5 s full rescan left the uninstall dialog uncovered and
+    // was too slow to re-cover. Targeted text search only.
     private val settingsCoverCheck = object : Runnable {
         override fun run() {
             try {
                 if (!isSettingsCoverAttached()) return
-                // Re-verify the dangerous page is still there.
-                // A hit refreshes settingsCoverHitAt via
-                // showSettingsCover; no hit for 2 s = user left
-                // (own Back to the list, Home, other app).
-                rescanForegroundNow(force = true)
+                if (settingsDangerStillVisible()) {
+                    settingsCoverHitAt = SystemClock.uptimeMillis()
+                }
                 if (!isSettingsCoverAttached()) return
-                if (SystemClock.uptimeMillis() - settingsCoverHitAt > 2000) {
+                if (SystemClock.uptimeMillis() - settingsCoverHitAt > 2500) {
                     hideSettingsCover()
                 } else {
-                    handler.postDelayed(this, 1500)
+                    handler.postDelayed(this, 200)
                 }
             } catch (_: Exception) { }
+        }
+    }
+    private fun targetedHas(root: AccessibilityNodeInfo, vararg words: String): Boolean {
+        for (w in words) {
+            val nodes = try { root.findAccessibilityNodeInfosByText(w) } catch (_: Exception) { null }
+            if (!nodes.isNullOrEmpty()) {
+                nodes.forEach { try { it.recycle() } catch (_: Exception) { } }
+                return true
+            }
+        }
+        return false
+    }
+    /** Build 255 fast detail/dialog proof: own name/package plus a
+     *  dangerous-action marker, by targeted search (no full tree
+     *  collect, no pageShape). A list merely naming PowerLock has
+     *  no Uninstall/Force stop/App info marker row of its own
+     *  detail page, so the list stays usable. */
+    private fun fastSettingsDanger(root: AccessibilityNodeInfo): Boolean {
+        val own = targetedHas(root, "PowerLock", packageName)
+        if (!own) {
+            // Generic uninstall confirm names no app.
+            return targetedHas(root, "Uninstall this app", "আনইনস্টল করবেন") &&
+                targetedHas(root, "Cancel", "বাতিল")
+        }
+        return targetedHas(root, "Uninstall", "আনইনস্টল", "Force stop",
+            "জোর করে থামান", "App info", "অ্যাপের তথ্য", "Clear storage",
+            "Accessibility", "অ্যাক্সেসিবিলিটি", "Deactivate", "ডিঅ্যাক্টিভেট")
+    }
+    private fun settingsDangerStillVisible(): Boolean {
+        try {
+            for (w in windows ?: emptyList()) {
+                var r: AccessibilityNodeInfo? = null
+                try {
+                    r = try { w.root } catch (_: Exception) { null }
+                    val wp = r?.packageName?.toString() ?: continue
+                    if (wp == packageName) continue
+                    if (!isSettingsLikePkg(wp) && !wp.contains("installer")) continue
+                    if (r != null && fastSettingsDanger(r)) return true
+                } catch (_: Exception) {
+                } finally {
+                    try { r?.recycle() } catch (_: Exception) { }
+                    try { w.recycle() } catch (_: Exception) { }
+                }
+            }
+        } catch (_: Exception) { }
+        return false
+    }
+    /** Build 255: immediate cover on the first window event of a
+     *  settings detail/dialog page, BEFORE the heavy guard chain
+     *  (uninstall/DNS/user/install full collects delayed the
+     *  cover ~2 s in the Build 254 video). No global action. */
+    private fun fastSettingsCover(e: AccessibilityEvent): Boolean {
+        if (!protectingOrArmed()) return false
+        val pkg = e.packageName?.toString() ?: return false
+        if (pkg == packageName) return false
+        val type = e.eventType
+        // Click on exact Uninstall in Settings detail: cover at
+        // once, before the confirm dialog can appear uncovered.
+        if (type == AccessibilityEvent.TYPE_VIEW_CLICKED && isSettingsLikePkg(pkg)) {
+            val parts = ArrayList<String>()
+            for (t in e.text) parts.add(t.toString().trim())
+            e.contentDescription?.let { parts.add(it.toString().trim()) }
+            if (parts.any { isUninstallExactText(it) } &&
+                (isSettingsCoverAttached() || settingsDangerStillVisible())) {
+                showSettingsCover(pkg,
+                    L.t("Uninstall is blocked", "আনইনস্টল ব্লক করা আছে"),
+                    L.t("Covered while protection runs. Press Back to leave.",
+                        "সুরক্ষা চলাকালে ঢাকা আছে। ফিরতে Back চাপুন।"))
+                return true
+            }
+            return false
+        }
+        if (type != AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED &&
+            type != AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED) return false
+        val cls = e.className?.toString() ?: ""
+        if (cls.contains("search", ignoreCase = true)) return false
+        // Content storms: targeted search at most every 60 ms per
+        // host; state-changed (page/dialog opening) always runs.
+        if (type == AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED &&
+            !cls.contains("dialog", ignoreCase = true)) {
+            val widF = guardWindowId(e, null)
+            if (guardThrottled("fastcover", pkg, widF, 60, false, cls)) return false
+        }
+        val dialogCls = cls.contains("dialog", ignoreCase = true)
+        if (!isSettingsLikePkg(pkg) && !pkg.contains("installer") &&
+            !(dialogCls && isSystemApp(pkg))) return false
+        // App-info detail follows the toggle; uninstall dialog and
+        // Accessibility/Device Admin pages are always covered.
+        val root = eventWindowRoot(e) ?: return false
+        try {
+            if (!fastSettingsDanger(root)) {
+                // Warm the cover view while the app-manager list is
+                // in front so attach is instant on the detail page.
+                if (guardOn && isSettingsLikePkg(pkg)) try { ensureSettingsCover() } catch (_: Exception) { }
+                return false
+            }
+            val genericDialog = !targetedHas(root, "PowerLock", packageName)
+            if (!guardOn && !genericDialog &&
+                !targetedHas(root, "Accessibility", "অ্যাক্সেসিবিলিটি", "Deactivate", "ডিঅ্যাক্টিভেট")) {
+                // Toggle OFF: App info stays open; only the confirm
+                // dialog (generic, above) / a11y / admin cover.
+                if (!dialogCls) return false
+                if (!targetedHas(root, "Uninstall this app", "আনইনস্টল")) return false
+            }
+            showSettingsCover(pkg,
+                L.t("This page is blocked", "এই পেজ ব্লক করা আছে"),
+                L.t("Covered while the lock runs. Press Back to leave.",
+                    "লক চলাকালে ঢাকা আছে। ফিরতে Back চাপুন।"))
+            return true
+        } finally {
+            try { root.recycle() } catch (_: Exception) { }
         }
     }
     private fun isSettingsCoverAttached(): Boolean {
@@ -455,7 +567,7 @@ class PowerBlockService : AccessibilityService() {
                 )
                 wm.addView(v, params)
                 handler.removeCallbacks(settingsCoverCheck)
-                handler.postDelayed(settingsCoverCheck, 1500)
+                handler.postDelayed(settingsCoverCheck, 200)
             }
         } catch (_: Exception) { }
     }
@@ -1206,7 +1318,7 @@ class PowerBlockService : AccessibilityService() {
         super.onServiceConnected()
         markLive(true) // Build 251 false-ON guard
         heartbeat(packageName, "connected", force = true)
-        try { Extra.logAttempt(this, "service", packageName, "connected Build 254 cover guard") } catch (_: Exception) { }
+        try { Extra.logAttempt(this, "service", packageName, "connected Build 255 fast cover guard") } catch (_: Exception) { }
         try {
             installCrashCatcher() // record any future crash in Diagnostics (kind "crash")
             L.load(this)
@@ -1649,7 +1761,12 @@ class PowerBlockService : AccessibilityService() {
             // content-event storm still walked the routing below
             // on every tick while App manager was in front.
             if (pkg == packageName) {
-                if (isSettingsCoverAttached()) hideSettingsCover()
+                // Build 255: the cover's own attach fires an own-
+                // package event; hiding on it made the cover flash
+                // and vanish (Build 254 video). Only our real main
+                // UI coming to front lifts it.
+                val ownCls = e.className?.toString() ?: ""
+                if (isSettingsCoverAttached() && ownCls.contains("MainActivity")) hideSettingsCover()
                 return
             }
             // Build 254: cover lifts when a different app comes
@@ -1657,8 +1774,14 @@ class PowerBlockService : AccessibilityService() {
             if (isSettingsCoverAttached() &&
                 e.eventType == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED &&
                 pkg != settingsCoverHost && !pkg.contains("systemui") &&
-                !pkg.contains("inputmethod") && !pkg.contains("keyboard")
+                !pkg.contains("inputmethod") && !pkg.contains("keyboard") &&
+                // Build 255: the uninstall dialog often comes from
+                // the installer package - that window must stay
+                // covered, not lift the cover.
+                !isSettingsLikePkg(pkg) && !pkg.contains("installer")
             ) hideSettingsCover()
+            // Build 255 fast path first, before heavy guards.
+            if (fastSettingsCover(e)) return
             // Batch 1 (build 229): split-screen focus change / PiP
             // appearing fires windows-changed, often with no window
             // state/content event for the newly focused pane - a
@@ -2375,13 +2498,8 @@ class PowerBlockService : AccessibilityService() {
                 !shape.switchRowPowerLock
             ) return
             val now = SystemClock.uptimeMillis()
-            if (now - lastAction < 1200) {
-                if (isSettingsCoverAttached()) settingsCoverHitAt = now
-                // Build 253 strong cooldown; recheck at expiry so a
-                // page still open then is kicked, not lost.
-                scheduleGuardRecheck(
-                    "guarded", pkg, wid, 1200 - (now - lastAction) + 20, cls
-                )
+            if (now - lastAction < 1200 && isSettingsCoverAttached()) {
+                settingsCoverHitAt = now
                 return
             }
             lastAction = now
@@ -2638,12 +2756,8 @@ class PowerBlockService : AccessibilityService() {
             !ownServiceDesc &&
             !(turnOffWord && (serviceWord || ownOnPage))) return
         val now = SystemClock.uptimeMillis()
-        if (now - lastA11yAction < 800) {
-            if (isSettingsCoverAttached()) settingsCoverHitAt = now
-            // Build 253 strong cooldown; recheck at expiry.
-            scheduleGuardRecheck(
-                "a11y", pkg, wid, 800 - (now - lastA11yAction) + 20, clsEarly
-            )
+        if (now - lastA11yAction < 800 && isSettingsCoverAttached()) {
+            settingsCoverHitAt = now
             return
         }
         lastA11yAction = now
@@ -3781,10 +3895,10 @@ class PowerBlockService : AccessibilityService() {
         // a confirm dialog gets Back plus a bounded repeat
         // while it is verifiably still up. A hit inside the
         // cooldown is rechecked at expiry, never lost.
-        if (silentGuardCooling(key)) {
-            if (isSettingsCoverAttached()) settingsCoverHitAt = now
-            scheduleGuardRecheck("uninstall", pkg, wid,
-                1200 - (now - lastSilentGuardAt) + 20, "")
+        if (silentGuardCooling(key) && isSettingsCoverAttached()) {
+            settingsCoverHitAt = now
+            // Keep host current so the dialog window stays covered.
+            settingsCoverHost = pkg
             return true
         }
         lastSilentGuardAt = now
@@ -4922,10 +5036,8 @@ class PowerBlockService : AccessibilityService() {
         // 1.2 s cooldown. The overlay attach/pop cycle on every
         // App-manager tap (PowerLock in a floating window) is
         // what killed Accessibility in Builds 251-252.
-        if (now - lastAppInfoBlock < 1200) {
-            if (isSettingsCoverAttached()) settingsCoverHitAt = now
-            scheduleGuardRecheck("appinfo", pkg, wid,
-                1200 - (now - lastAppInfoBlock) + 20, clsInfo)
+        if (now - lastAppInfoBlock < 1200 && isSettingsCoverAttached()) {
+            settingsCoverHitAt = now
             return
         }
         lastAppInfoBlock = now

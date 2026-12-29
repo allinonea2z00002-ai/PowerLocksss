@@ -96,7 +96,7 @@ object Extra {
 
     /** Build number, bumped on every push — shown in Settings so the user can
      * confirm which build is installed. A String because L.num takes a String. */
-    const val BUILD_ID = "254"
+    const val BUILD_ID = "255"
 
     // ---------- extend time (never reduce) ----------
 
