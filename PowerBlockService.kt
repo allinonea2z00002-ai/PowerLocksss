@@ -195,7 +195,6 @@ class PowerBlockService : AccessibilityService() {
     private var blockOverlaySub: TextView? = null
     private var blockOverlayMsg: TextView? = null
     private var blockOverlayHomeBtn: View? = null
-    private var blockOverlayBackBtn: View? = null
     private var blockOverlayIcon: IconView? = null
     private var blockOverlayAttached = false
     // Batch 2 (item 2): overlay stack. One view, but up to two
@@ -334,11 +333,13 @@ class PowerBlockService : AccessibilityService() {
     // service. Lock-gated (only fires while protecting()); the uninstall
     // dialog is already covered by onUninstallAttempt.
     private var lastAppInfoBlock = 0L
-    // Build 253 (user's calm guard): own App-info / uninstall /
-    // Accessibility / Device-Admin pages during a lock show ONE
-    // stable block screen, FIXED 5 s countdown (cannot be cut,
-    // touch blocked behind it); after 2 s a Back button appears
-    // once at the bottom, and at the end it goes Home.
+    // Build 254 (user's corrected calm guard): own App-info /
+    // uninstall / Accessibility / Device-Admin pages during a
+    // lock show ONE stable block screen, FIXED 5 s countdown
+    // (cannot be cut, user cannot Back, NO Back button, touch
+    // blocked behind it); 2 s after the block starts, ONE
+    // global Back acts on the danger page UNDER the overlay
+    // (overlay stays up), and at the 5 s end it goes Home once.
     // No repeated Back, no
     // overlay storm - fighting Settings is what made OriginOS
     // unbind (kill) the Accessibility service in Builds 251-256
@@ -348,6 +349,7 @@ class PowerBlockService : AccessibilityService() {
     private var calmUntil = 0L
     private var calmGen = 0
     private var calmPkg: String? = null
+    private var calmBackDone = false
 
     private fun calmActive(): Boolean =
         SystemClock.uptimeMillis() < calmUntil && isBlockOverlayAttached()
@@ -361,6 +363,7 @@ class PowerBlockService : AccessibilityService() {
         if (now < calmUntil && isBlockOverlayAttached()) return true
         calmUntil = now + 5000
         calmPkg = pkg
+        calmBackDone = false
         val gen = ++calmGen
         limitBlockActive = true
         // No guard auto-hide / Back-repeat may fight this screen.
@@ -374,10 +377,10 @@ class PowerBlockService : AccessibilityService() {
         )
         try {
             showBlockOverlay(pkg, subFor(5), title, guard = true)
-            // Fixed 5 s: no Home button to cut it short; the Back
-            // button appears once, after 2 s (see tick below).
+            // Fixed 5 s: no Home button to cut it short and no
+            // Back button at all; the one Back at 2 s is a
+            // global action under the overlay (see tick below).
             blockOverlayHomeBtn?.visibility = View.GONE
-            blockOverlayBackBtn?.visibility = View.GONE
         } catch (ex: Exception) {
             // Overlay failed: go Home once, never a Back loop.
             calmUntil = 0L
@@ -399,7 +402,6 @@ class PowerBlockService : AccessibilityService() {
                     calmUntil = 0L
                     calmPkg = null
                     try { hideBlockOverlay(rescanAfter = false) } catch (_: Exception) { }
-                    blockOverlayBackBtn?.visibility = View.GONE
                     blockOverlayHomeBtn?.visibility = View.VISIBLE
                     // Go Home only if the guarded page is still in
                     // front; if the user already moved to another
@@ -414,10 +416,23 @@ class PowerBlockService : AccessibilityService() {
                 }
                 val n = ((left + 999) / 1000).toInt().coerceIn(1, 5)
                 try { blockOverlaySub?.text = subFor(n) } catch (_: Exception) { }
-                // After 2 s (3 s left) the Back button appears once
-                // at the bottom; the fixed 5 s still runs to the
-                // end, where it goes Home.
-                if (left <= 3000) blockOverlayBackBtn?.visibility = View.VISIBLE
+                // At 2 s into the block (3 s left): ONE global
+                // Back on the danger page beneath the overlay,
+                // so that page moves back under the cover. The
+                // overlay itself stays up and the fixed 5 s
+                // still runs to the end, where it goes Home.
+                // Only when the guarded page is still in front;
+                // never press Back in another app.
+                if (left <= 3000 && !calmBackDone) {
+                    calmBackDone = true
+                    val fg = lastForegroundPkg
+                    val target = calmPkg
+                    if (fg == null || fg == target ||
+                        fg.contains("settings") || fg.contains("installer")
+                    ) {
+                        try { performGlobalAction(GLOBAL_ACTION_BACK) } catch (_: Exception) { }
+                    }
+                }
                 handler.postDelayed(this, 250)
             }
         }
@@ -5226,14 +5241,6 @@ class PowerBlockService : AccessibilityService() {
         msg.gravity = Gravity.CENTER
         root.addView(msg, lp(WRAP, WRAP, t = dp(10)))
         blockOverlayMsg = msg
-        val backBtn = primaryBtn(L.t("Back", "ফিরে যান"))
-        backBtn.visibility = View.GONE
-        // Build 253: shown once after 2 s of the fixed 5 s calm
-        // block; tapping it does not cut the 5 s - it goes
-        // Home at the end (see calmBlock tick).
-        backBtn.setOnClickListener { }
-        root.addView(backBtn, lp(MATCH, dp(52), t = dp(12)))
-        blockOverlayBackBtn = backBtn
         val btn = primaryBtn(L.t("Back to Home", "হোমে ফিরুন"))
         btn.setOnClickListener {
             try {
@@ -5333,11 +5340,9 @@ class PowerBlockService : AccessibilityService() {
 
     /** Put [entry]'s text on the block view. */
     private fun refreshBlockOverlayText(entry: OverlayEntry) {
-        // Build 252: outside the calm block the normal Home
-        // button shows and the calm Back button stays hidden.
+        // Outside the calm block the normal Home button shows.
         if (!calmActive()) {
             blockOverlayHomeBtn?.visibility = View.VISIBLE
-            blockOverlayBackBtn?.visibility = View.GONE
         }
         blockOverlayTitle?.text = entry.title
         blockOverlaySub?.text = entry.sub
