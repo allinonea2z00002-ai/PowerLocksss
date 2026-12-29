@@ -194,6 +194,8 @@ class PowerBlockService : AccessibilityService() {
     private var blockOverlayTitle: TextView? = null
     private var blockOverlaySub: TextView? = null
     private var blockOverlayMsg: TextView? = null
+    private var blockOverlayHomeBtn: View? = null
+    private var blockOverlayBackBtn: View? = null
     private var blockOverlayIcon: IconView? = null
     private var blockOverlayAttached = false
     // Batch 2 (item 2): overlay stack. One view, but up to two
@@ -332,10 +334,12 @@ class PowerBlockService : AccessibilityService() {
     // service. Lock-gated (only fires while protecting()); the uninstall
     // dialog is already covered by onUninstallAttempt.
     private var lastAppInfoBlock = 0L
-    // Build 251 (user's calm guard): own App-info / uninstall /
+    // Build 252 (user's calm guard): own App-info / uninstall /
     // Accessibility / Device-Admin pages during a lock show ONE
-    // stable block screen with a 5 s countdown (touch blocked
-    // behind it), then ONE Home action. No repeated Back, no
+    // stable block screen, FIXED 5 s countdown (cannot be cut,
+    // touch blocked behind it); after 2 s a Back button appears
+    // once at the bottom, and at the end ONE Back action fires.
+    // No repeated Back, no
     // overlay storm - fighting Settings is what made OriginOS
     // unbind (kill) the Accessibility service in Builds 251-256
     // of the previous attempt. While the countdown runs, repeat
@@ -348,7 +352,7 @@ class PowerBlockService : AccessibilityService() {
     private fun calmActive(): Boolean =
         SystemClock.uptimeMillis() < calmUntil && isBlockOverlayAttached()
 
-    /** Show the calm 5 s block screen for an own-settings page.
+    /** Show the calm fixed-5 s block screen for an own-settings page.
      *  Returns true always (the page is handled). */
     private fun calmBlock(
         pkg: String, title: String, subBase: String, kind: String
@@ -365,15 +369,19 @@ class PowerBlockService : AccessibilityService() {
         handler.removeCallbacks(uninstallBack)
         handler.removeCallbacks(uninstallBackRepeat)
         fun subFor(n: Int): String = subBase + "\n" + L.t(
-            "Going Home in " + n + "s",
-            L.num(n.toString()) + " সেকেন্ডে হোমে যাচ্ছে"
+            "Going back in " + n + "s",
+            L.num(n.toString()) + " সেকেন্ডে ফিরে যাচ্ছে"
         )
         try {
             showBlockOverlay(pkg, subFor(5), title, guard = true)
+            // Fixed 5 s: no Home button to cut it short; the Back
+            // button appears once, after 2 s (see tick below).
+            blockOverlayHomeBtn?.visibility = View.GONE
+            blockOverlayBackBtn?.visibility = View.GONE
         } catch (ex: Exception) {
-            // Overlay failed: ONE Home, never a Back loop.
+            // Overlay failed: ONE Back, never a Back loop.
             calmUntil = 0L
-            try { performGlobalAction(GLOBAL_ACTION_HOME) } catch (_: Exception) { }
+            try { performGlobalAction(GLOBAL_ACTION_BACK) } catch (_: Exception) { }
             Extra.logAttempt(this, kind, pkg)
             return true
         }
@@ -391,20 +399,25 @@ class PowerBlockService : AccessibilityService() {
                     calmUntil = 0L
                     calmPkg = null
                     try { hideBlockOverlay(rescanAfter = false) } catch (_: Exception) { }
-                    // One Home only if the guarded page is still in
-                    // front (or Home/Recents); if the user already
-                    // moved to another app, do not yank them Home.
+                    blockOverlayBackBtn?.visibility = View.GONE
+                    blockOverlayHomeBtn?.visibility = View.VISIBLE
+                    // One Back only if the guarded page is still in
+                    // front; if the user already moved to another
+                    // app, do not press Back there.
                     val fg = lastForegroundPkg
                     if (fg == null || fg == target ||
-                        fg.contains("settings") || fg.contains("installer") ||
-                        resolveHomePkgs().contains(fg)
+                        fg.contains("settings") || fg.contains("installer")
                     ) {
-                        try { performGlobalAction(GLOBAL_ACTION_HOME) } catch (_: Exception) { }
+                        try { performGlobalAction(GLOBAL_ACTION_BACK) } catch (_: Exception) { }
                     }
                     return
                 }
                 val n = ((left + 999) / 1000).toInt().coerceIn(1, 5)
                 try { blockOverlaySub?.text = subFor(n) } catch (_: Exception) { }
+                // After 2 s (3 s left) the Back button appears once
+                // at the bottom; the fixed 5 s still runs to the
+                // end, where the single Back action fires.
+                if (left <= 3000) blockOverlayBackBtn?.visibility = View.VISIBLE
                 handler.postDelayed(this, 250)
             }
         }
@@ -5213,6 +5226,14 @@ class PowerBlockService : AccessibilityService() {
         msg.gravity = Gravity.CENTER
         root.addView(msg, lp(WRAP, WRAP, t = dp(10)))
         blockOverlayMsg = msg
+        val backBtn = primaryBtn(L.t("Back", "ফিরে যান"))
+        backBtn.visibility = View.GONE
+        // Build 252: shown once after 2 s of the fixed 5 s calm
+        // block; tapping it does not cut the 5 s - the single
+        // Back action fires at the end (see calmBlock tick).
+        backBtn.setOnClickListener { }
+        root.addView(backBtn, lp(MATCH, dp(52), t = dp(12)))
+        blockOverlayBackBtn = backBtn
         val btn = primaryBtn(L.t("Back to Home", "হোমে ফিরুন"))
         btn.setOnClickListener {
             try {
@@ -5226,6 +5247,7 @@ class PowerBlockService : AccessibilityService() {
             } catch (_: Exception) { }
         }
         root.addView(btn, lp(MATCH, dp(52), t = dp(12)))
+        blockOverlayHomeBtn = btn
         blockOverlay = root
         blockOverlayTitle = title
         return root
@@ -5311,6 +5333,12 @@ class PowerBlockService : AccessibilityService() {
 
     /** Put [entry]'s text on the block view. */
     private fun refreshBlockOverlayText(entry: OverlayEntry) {
+        // Build 252: outside the calm block the normal Home
+        // button shows and the calm Back button stays hidden.
+        if (!calmActive()) {
+            blockOverlayHomeBtn?.visibility = View.VISIBLE
+            blockOverlayBackBtn?.visibility = View.GONE
+        }
         blockOverlayTitle?.text = entry.title
         blockOverlaySub?.text = entry.sub
         blockOverlayMsg?.text = blockMsg
@@ -8262,11 +8290,24 @@ class PowerBlockService : AccessibilityService() {
     }
 
     override fun onUnbind(intent: Intent?): Boolean {
+        // Build 252: Diagnostics must show WHY Accessibility died
+        // (this log was lost in the Build 250 revert). unbind =
+        // the phone itself released the service (OriginOS kill),
+        // not a crash. Timestamp is logAttempt's own stamp.
+        try {
+            Extra.logAttempt(this, "unbind", packageName,
+                "fg=" + (lastForegroundPkg ?: "?") +
+                    if (calmActive()) " calm" else "")
+        } catch (_: Exception) { }
         try { cleanup() } catch (ex: Exception) { }
         return super.onUnbind(intent)
     }
 
     override fun onDestroy() {
+        try {
+            Extra.logAttempt(this, "destroy", packageName,
+                "fg=" + (lastForegroundPkg ?: "?"))
+        } catch (_: Exception) { }
         try { cleanup() } catch (ex: Exception) { }
         super.onDestroy()
     }
