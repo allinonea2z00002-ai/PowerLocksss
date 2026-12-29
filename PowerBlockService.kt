@@ -334,11 +334,11 @@ class PowerBlockService : AccessibilityService() {
     // service. Lock-gated (only fires while protecting()); the uninstall
     // dialog is already covered by onUninstallAttempt.
     private var lastAppInfoBlock = 0L
-    // Build 252 (user's calm guard): own App-info / uninstall /
+    // Build 253 (user's calm guard): own App-info / uninstall /
     // Accessibility / Device-Admin pages during a lock show ONE
     // stable block screen, FIXED 5 s countdown (cannot be cut,
     // touch blocked behind it); after 2 s a Back button appears
-    // once at the bottom, and at the end ONE Back action fires.
+    // once at the bottom, and at the end it goes Home.
     // No repeated Back, no
     // overlay storm - fighting Settings is what made OriginOS
     // unbind (kill) the Accessibility service in Builds 251-256
@@ -379,9 +379,9 @@ class PowerBlockService : AccessibilityService() {
             blockOverlayHomeBtn?.visibility = View.GONE
             blockOverlayBackBtn?.visibility = View.GONE
         } catch (ex: Exception) {
-            // Overlay failed: ONE Back, never a Back loop.
+            // Overlay failed: go Home once, never a Back loop.
             calmUntil = 0L
-            try { performGlobalAction(GLOBAL_ACTION_BACK) } catch (_: Exception) { }
+            try { performGlobalAction(GLOBAL_ACTION_HOME) } catch (_: Exception) { }
             Extra.logAttempt(this, kind, pkg)
             return true
         }
@@ -401,14 +401,14 @@ class PowerBlockService : AccessibilityService() {
                     try { hideBlockOverlay(rescanAfter = false) } catch (_: Exception) { }
                     blockOverlayBackBtn?.visibility = View.GONE
                     blockOverlayHomeBtn?.visibility = View.VISIBLE
-                    // One Back only if the guarded page is still in
+                    // Go Home only if the guarded page is still in
                     // front; if the user already moved to another
-                    // app, do not press Back there.
+                    // app, do not press Home there.
                     val fg = lastForegroundPkg
                     if (fg == null || fg == target ||
                         fg.contains("settings") || fg.contains("installer")
                     ) {
-                        try { performGlobalAction(GLOBAL_ACTION_BACK) } catch (_: Exception) { }
+                        try { performGlobalAction(GLOBAL_ACTION_HOME) } catch (_: Exception) { }
                     }
                     return
                 }
@@ -416,7 +416,7 @@ class PowerBlockService : AccessibilityService() {
                 try { blockOverlaySub?.text = subFor(n) } catch (_: Exception) { }
                 // After 2 s (3 s left) the Back button appears once
                 // at the bottom; the fixed 5 s still runs to the
-                // end, where the single Back action fires.
+                // end, where it goes Home.
                 if (left <= 3000) blockOverlayBackBtn?.visibility = View.VISIBLE
                 handler.postDelayed(this, 250)
             }
@@ -5228,9 +5228,9 @@ class PowerBlockService : AccessibilityService() {
         blockOverlayMsg = msg
         val backBtn = primaryBtn(L.t("Back", "ফিরে যান"))
         backBtn.visibility = View.GONE
-        // Build 252: shown once after 2 s of the fixed 5 s calm
-        // block; tapping it does not cut the 5 s - the single
-        // Back action fires at the end (see calmBlock tick).
+        // Build 253: shown once after 2 s of the fixed 5 s calm
+        // block; tapping it does not cut the 5 s - it goes
+        // Home at the end (see calmBlock tick).
         backBtn.setOnClickListener { }
         root.addView(backBtn, lp(MATCH, dp(52), t = dp(12)))
         blockOverlayBackBtn = backBtn
