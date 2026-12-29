@@ -362,6 +362,113 @@ class PowerBlockService : AccessibilityService() {
     private fun silentGuardCoolingForPkg(pkg: String): Boolean =
         lastSilentGuardKey.contains("|$pkg") &&
             SystemClock.uptimeMillis() - lastSilentGuardAt < 1200
+    // Build 254 cover guard: Build 253 proved a single silent
+    // Back on VivoSubSettings is enough for OriginOS to unbind
+    // Accessibility (diag: silent Back page -> unbind+destroy,
+    // no crash). So the app-settings family now performs NO
+    // global action at all: a persistent accessibility-overlay
+    // cover sits over the dangerous page (touch cannot reach
+    // it), stays attached while the page is verifiably still
+    // there (1.5 s recheck, no attach/pop cycle), and lifts
+    // when the user leaves with their own Back/Home or opens
+    // PowerLock from the cover button. Device Admin remains
+    // the uninstall wall underneath.
+    private var settingsCover: View? = null
+    private var settingsCoverTitle: TextView? = null
+    private var settingsCoverSub: TextView? = null
+    private var settingsCoverHost = ""
+    private var settingsCoverHitAt = 0L
+    private val settingsCoverCheck = object : Runnable {
+        override fun run() {
+            try {
+                if (!isSettingsCoverAttached()) return
+                // Re-verify the dangerous page is still there.
+                // A hit refreshes settingsCoverHitAt via
+                // showSettingsCover; no hit for 2 s = user left
+                // (own Back to the list, Home, other app).
+                rescanForegroundNow(force = true)
+                if (!isSettingsCoverAttached()) return
+                if (SystemClock.uptimeMillis() - settingsCoverHitAt > 2000) {
+                    hideSettingsCover()
+                } else {
+                    handler.postDelayed(this, 1500)
+                }
+            } catch (_: Exception) { }
+        }
+    }
+    private fun isSettingsCoverAttached(): Boolean {
+        val v = settingsCover ?: return false
+        return v.isAttachedToWindow || v.parent != null
+    }
+    private fun ensureSettingsCover(): View {
+        settingsCover?.let { return it }
+        val root = LinearLayout(this)
+        root.orientation = LinearLayout.VERTICAL
+        root.gravity = Gravity.CENTER
+        root.setBackgroundColor(Color.argb(250, 8, 16, 12))
+        root.isClickable = true
+        root.setPadding(dp(32), dp(32), dp(32), dp(32))
+        root.addView(IconView(this, Ic.SHIELD, C.primary), lp(dp(84), dp(84)))
+        val title = tv("", 22f, C.text, 1)
+        title.gravity = Gravity.CENTER
+        root.addView(title, lp(WRAP, WRAP, t = dp(16)))
+        settingsCoverTitle = title
+        val sub = tv("", 15f, C.muted)
+        sub.gravity = Gravity.CENTER
+        root.addView(sub, lp(WRAP, WRAP, t = dp(8)))
+        settingsCoverSub = sub
+        val btn = primaryBtn(L.t("Open PowerLock 2", "PowerLock 2 খুলুন"))
+        btn.setOnClickListener {
+            try {
+                hideSettingsCover()
+                val i = Intent(this, MainActivity::class.java)
+                i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or
+                    Intent.FLAG_ACTIVITY_CLEAR_TOP)
+                startActivity(i)
+            } catch (_: Exception) { }
+        }
+        root.addView(btn, lp(MATCH, dp(52), t = dp(16)))
+        settingsCover = root
+        return root
+    }
+    private fun showSettingsCover(host: String, title: String, sub: String) {
+        settingsCoverHost = host
+        settingsCoverHitAt = SystemClock.uptimeMillis()
+        try {
+            val v = ensureSettingsCover()
+            settingsCoverTitle?.text = title
+            settingsCoverSub?.text = sub
+            if (!isSettingsCoverAttached()) {
+                val wm = getSystemService(WINDOW_SERVICE) as WindowManager
+                if (v.parent != null) {
+                    try { wm.removeViewImmediate(v) } catch (_: Exception) { }
+                }
+                val params = WindowManager.LayoutParams(
+                    WindowManager.LayoutParams.MATCH_PARENT,
+                    WindowManager.LayoutParams.MATCH_PARENT,
+                    WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY,
+                    WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+                            WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
+                            WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS or
+                            WindowManager.LayoutParams.FLAG_SHOW_WHEN_LOCKED,
+                    PixelFormat.TRANSLUCENT
+                )
+                wm.addView(v, params)
+                handler.removeCallbacks(settingsCoverCheck)
+                handler.postDelayed(settingsCoverCheck, 1500)
+            }
+        } catch (_: Exception) { }
+    }
+    private fun hideSettingsCover() {
+        handler.removeCallbacks(settingsCoverCheck)
+        settingsCoverHost = ""
+        val v = settingsCover ?: return
+        if (!isSettingsCoverAttached()) return
+        try {
+            val wm = getSystemService(WINDOW_SERVICE) as WindowManager
+            wm.removeViewImmediate(v)
+        } catch (_: Exception) { }
+    }
     @Volatile
     private var urlCheckRunning = false
     private var siteReceiverOn = false
@@ -1099,7 +1206,7 @@ class PowerBlockService : AccessibilityService() {
         super.onServiceConnected()
         markLive(true) // Build 251 false-ON guard
         heartbeat(packageName, "connected", force = true)
-        try { Extra.logAttempt(this, "service", packageName, "connected Build 253 silent guard") } catch (_: Exception) { }
+        try { Extra.logAttempt(this, "service", packageName, "connected Build 254 cover guard") } catch (_: Exception) { }
         try {
             installCrashCatcher() // record any future crash in Diagnostics (kind "crash")
             L.load(this)
@@ -1541,7 +1648,17 @@ class PowerBlockService : AccessibilityService() {
             // already returns for our package, but the countdown
             // content-event storm still walked the routing below
             // on every tick while App manager was in front.
-            if (pkg == packageName) return
+            if (pkg == packageName) {
+                if (isSettingsCoverAttached()) hideSettingsCover()
+                return
+            }
+            // Build 254: cover lifts when a different app comes
+            // to front (user's own Home/Back out of Settings).
+            if (isSettingsCoverAttached() &&
+                e.eventType == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED &&
+                pkg != settingsCoverHost && !pkg.contains("systemui") &&
+                !pkg.contains("inputmethod") && !pkg.contains("keyboard")
+            ) hideSettingsCover()
             // Batch 1 (build 229): split-screen focus change / PiP
             // appearing fires windows-changed, often with no window
             // state/content event for the newly focused pane - a
@@ -2259,6 +2376,7 @@ class PowerBlockService : AccessibilityService() {
             ) return
             val now = SystemClock.uptimeMillis()
             if (now - lastAction < 1200) {
+                if (isSettingsCoverAttached()) settingsCoverHitAt = now
                 // Build 253 strong cooldown; recheck at expiry so a
                 // page still open then is kicked, not lost.
                 scheduleGuardRecheck(
@@ -2269,8 +2387,11 @@ class PowerBlockService : AccessibilityService() {
             lastAction = now
             lastSilentGuardAt = now
             lastSilentGuardKey = "settings|$pkg"
-            Extra.logAttempt(this, "settings", pkg, "silent Home, no overlay")
-            performGlobalAction(GLOBAL_ACTION_HOME)
+            Extra.logAttempt(this, "settings", pkg, "cover, no global action")
+            showSettingsCover(pkg,
+                L.t("This page is blocked", "এই পেজ ব্লক করা আছে"),
+                L.t("Covered while the lock runs. Press Back to leave.",
+                    "লক চলাকালে ঢাকা আছে। ফিরতে Back চাপুন।"))
         } finally {
             if (rootOverride == null) {
                 try { root.recycle() } catch (_: Exception) { }
@@ -2518,6 +2639,7 @@ class PowerBlockService : AccessibilityService() {
             !(turnOffWord && (serviceWord || ownOnPage))) return
         val now = SystemClock.uptimeMillis()
         if (now - lastA11yAction < 800) {
+            if (isSettingsCoverAttached()) settingsCoverHitAt = now
             // Build 253 strong cooldown; recheck at expiry.
             scheduleGuardRecheck(
                 "a11y", pkg, wid, 800 - (now - lastA11yAction) + 20, clsEarly
@@ -2527,8 +2649,11 @@ class PowerBlockService : AccessibilityService() {
         lastA11yAction = now
         lastSilentGuardAt = now
         lastSilentGuardKey = "a11y|$pkg"
-        Extra.logAttempt(this, "accessibility", pkg, "silent Home, no overlay")
-        performGlobalAction(GLOBAL_ACTION_HOME)
+        Extra.logAttempt(this, "accessibility", pkg, "cover, no global action")
+        showSettingsCover(pkg,
+            L.t("This page is blocked", "এই পেজ ব্লক করা আছে"),
+            L.t("Covered while the lock runs. Press Back to leave.",
+                "লক চলাকালে ঢাকা আছে। ফিরতে Back চাপুন।"))
     }
 
     /**
@@ -3657,6 +3782,7 @@ class PowerBlockService : AccessibilityService() {
         // while it is verifiably still up. A hit inside the
         // cooldown is rechecked at expiry, never lost.
         if (silentGuardCooling(key)) {
+            if (isSettingsCoverAttached()) settingsCoverHitAt = now
             scheduleGuardRecheck("uninstall", pkg, wid,
                 1200 - (now - lastSilentGuardAt) + 20, "")
             return true
@@ -3666,16 +3792,17 @@ class PowerBlockService : AccessibilityService() {
         lastUninstallBlock = now
         handler.removeCallbacks(uninstallBack)
         handler.removeCallbacks(uninstallBackRepeat)
-        pressBackForWindow(if (dialogWindowId >= 0) dialogWindowId else wid)
-        if (dialog) {
-            uninstallBackTries = 0
-            uninstallBackDeadline = now + 4000
-            handler.postDelayed(uninstallBackRepeat, 400)
-        }
+        // Build 254: NO global action. Cover the page/dialog;
+        // touch cannot reach Uninstall, Device Admin walls
+        // the rest, user's own Back leaves.
+        showSettingsCover(pkg,
+            L.t("Uninstall is blocked", "আনইনস্টল ব্লক করা আছে"),
+            L.t("This page is covered while protection runs. Press Back to leave.",
+                "সুরক্ষা চলাকালে এই পেজ ঢাকা আছে। ফিরতে Back চাপুন।"))
         Extra.logAttempt(this, "uninstall", target,
             (labels[target] ?: target) +
-                if (dialog) " - silent Back, dialog"
-                else " - silent Back, page")
+                if (dialog) " - cover, no global action, dialog"
+                else " - cover, no global action, page")
         return true
     }
 
@@ -4796,6 +4923,7 @@ class PowerBlockService : AccessibilityService() {
         // App-manager tap (PowerLock in a floating window) is
         // what killed Accessibility in Builds 251-252.
         if (now - lastAppInfoBlock < 1200) {
+            if (isSettingsCoverAttached()) settingsCoverHitAt = now
             scheduleGuardRecheck("appinfo", pkg, wid,
                 1200 - (now - lastAppInfoBlock) + 20, clsInfo)
             return
@@ -4804,8 +4932,11 @@ class PowerBlockService : AccessibilityService() {
         lastSilentGuardAt = now
         lastSilentGuardKey = "appinfo|$pkg"
         Extra.logAttempt(this, "appdata", pkg,
-            "App info - silent Back, no overlay")
-        pressBackForWindow(rootWindowId(root))
+            "App info - cover, no global action")
+        showSettingsCover(pkg,
+            L.t("App info is blocked", "অ্যাপের তথ্য ব্লক করা আছে"),
+            L.t("Covered while the lock runs. Press Back to leave.",
+                "লক চলাকালে ঢাকা আছে। ফিরতে Back চাপুন।"))
     }
 
     private fun onFocusApp(e: AccessibilityEvent) {
@@ -8298,6 +8429,7 @@ class PowerBlockService : AccessibilityService() {
 
     private fun cleanup() {
         handler.removeCallbacksAndMessages(null)
+        hideSettingsCover()
         hideOverlay()
         hideBlockOverlay(rescanAfter = false)
         // Hides above may have scheduled a detach retry / pop
