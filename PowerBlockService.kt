@@ -287,13 +287,22 @@ class PowerBlockService : AccessibilityService() {
     // the long-press on our own icon; a launcher Uninstall item /
     // drag zone / generic confirm shortly after is ours.
     private var lastOwnIconLongPressAt = 0L
-    // Build 246 (user: add the early block to the App info route
-    // too): stamp a long-press on ANY protected icon, not only
-    // our own, so an "App info" tap in that menu (Settings page
-    // with Uninstall / Force stop / Clear storage) fast-blocks
-    // exactly like the Uninstall item does.
-    private var lastProtectedIconLongPressAt = 0L
-    private var lastProtectedIconLongPressPkg: String? = null
+    // Build 257: the early menu/App-info block is OWN-ONLY and
+    // needs POSITIVE own identity (exact "PowerLock 2" label or
+    // com.powerlock.app in the long-press event/source). The old
+    // protected-icon stamp (Build 246) plus name-in-window checks
+    // blocked ANY app's long-press menu: the launcher window
+    // behind the menu still shows the PowerLock 2 icon, so
+    // collectVisibleText contained "powerlock" for every menu,
+    // and a stale own stamp was never cleared by another icon's
+    // long-press. Other/unknown identity now clears the stamp
+    // and the menu opens normally; the own uninstall confirm
+    // dialog and Device Admin still guard.
+    // Stamp of the last positively identified own Accessibility
+    // page, so a generic "Turn off this service?" dialog right
+    // after it still blocks, while another service's dialog
+    // (no own page before it) stays free.
+    private var lastOwnA11yPageAt = 0L
     // Play Store uninstall (build 92, the user's text trick): remember which
     // protected app's Store page was open, so the generic "Uninstall this
     // app?" dialog — which names no app — can still be blocked.
@@ -2340,10 +2349,22 @@ class PowerBlockService : AccessibilityService() {
                     (s0.searchShape() || s0.editable)
                 ) return
             }
-            val plNodes = try { root.findAccessibilityNodeInfosByText("PowerLock") } catch (_: Exception) { emptyList<AccessibilityNodeInfo>() }
-            val plFound = plNodes.isNotEmpty()
-            for (n in plNodes) { try { n.recycle() } catch (_: Exception) { } } // build 205: recycle
-            if (!plFound) return
+            // Build 257: POSITIVE own identity only - an exact
+            // "PowerLock 2"/package node or the own switch row.
+            // The old substring node search blocked any Settings
+            // list/page that merely named PowerLock among others.
+            val shape = pageShape(root)
+            val ownNode = ownIdentityNode(root)
+            if (!ownNode && !shape.switchRowPowerLock) return
+            // A list page (all apps / accessibility list / search
+            // results) naming PowerLock among many apps is not
+            // the own page: other apps stay reachable through
+            // it, and tapping the own row lands on the own page,
+            // which blocks below. The own switch row (device
+            // admin list) and a dialog stay guarded.
+            if (shape.hasList && !shape.switchRowPowerLock &&
+                !shape.dialog &&
+                !shape.titleNorm.contains("powerlock2")) return
             // Build 247 (user correction): with the app-settings
             // toggle OFF, own App info opens normally during a
             // lock so permissions can be given - Uninstall /
@@ -2353,11 +2374,17 @@ class PowerBlockService : AccessibilityService() {
             // kicks: removing the admin mid-lock is not a
             // permission grant, it removes the uninstall wall.
             if (!guardOn) {
+                // Protection OFF: App info/menu open; only the
+                // own Device Admin deactivation page (not a list)
+                // still kicks here, and the own uninstall confirm
+                // blocks in onUninstallAttempt.
+                if (shape.hasList && !shape.dialog) return
                 val gsb = StringBuilder()
                 collectVisibleText(root, gsb)
                 val gt = normaliseName(gsb.toString())
                 val danger = gt.contains("deviceadmin") ||
                     gt.contains("deviceadministrator") ||
+                    gt.contains("deactivate") ||
                     gt.contains(normaliseName("ডিভাইস অ্যাডমিন"))
                 if (!danger) return
             }
@@ -2367,7 +2394,6 @@ class PowerBlockService : AccessibilityService() {
             // the PowerLock switch row or a dialog naming it is
             // present - that is the real page/dialog, whatever
             // editable field sits elsewhere on it.
-            val shape = pageShape(root)
             if (shape.searchShape() && !shape.switchRowPowerLock &&
                 !shape.dialog
             ) return
@@ -2578,9 +2604,14 @@ class PowerBlockService : AccessibilityService() {
             (shape.searchShape() || shape.editable)
         ) return
         val a11yClassEarly = clsEarly.contains("accessibility", ignoreCase = true)
+        // Build 257: positive own identity for this page/dialog.
+        val ownNode = ownIdentityNode(root)
+        val ownPageStampFresh =
+            SystemClock.uptimeMillis() - lastOwnA11yPageAt < 30000
         val dialogTurnOff = shape.dialog && turnOffWord &&
-            (serviceWord || a11yWordEarly || a11yClassEarly ||
-                text.contains("powerlock"))
+            (ownNode || shape.switchRowPowerLock ||
+                (ownPageStampFresh &&
+                    (serviceWord || a11yWordEarly || a11yClassEarly)))
         if (shape.searchShape() && !shape.switchRowPowerLock &&
             !dialogTurnOff
         ) return
@@ -2594,15 +2625,26 @@ class PowerBlockService : AccessibilityService() {
         // exempted by that mention and escaped. "Location
         // service" as a title still counts as the other feature,
         // so the service word does not veto this exclusion.
-        val otherFeatureDialog = !text.contains("powerlock") && !a11yWordEarly &&
+        val otherFeatureDialog = !ownNode && !a11yWordEarly &&
             !a11yClassEarly && !shape.switchRowPowerLock &&
             (otherFeatureInTitle(shape.titleNorm) ||
                 otherFeatureInTitle(shape.questionTitleNorm))
         if (otherFeatureDialog) return
-        if (!text.contains("powerlock")) {
-            if (!(turnOffWord && (a11yWordEarly || serviceWord ||
-                    clsEarly.contains("accessibility", ignoreCase = true)))) return
+        if (!ownNode && !shape.switchRowPowerLock) {
+            // No positive own identity: only a generic turn-off
+            // dialog right after a positively identified own
+            // Accessibility page counts. Another service's page
+            // or dialog stays free.
+            if (!(turnOffWord && ownPageStampFresh &&
+                    (a11yWordEarly || serviceWord ||
+                        clsEarly.contains("accessibility",
+                            ignoreCase = true)))) return
         }
+        // A list page naming PowerLock among many services is
+        // not the own page; the own details page blocks.
+        if (shape.hasList && !shape.switchRowPowerLock &&
+            !shape.dialog &&
+            !shape.titleNorm.contains("powerlock2")) return
         // App info page, not the Accessibility page: it carries its own
         // dangerous-action words and must stay open when the guard is off.
         if (!shape.switchRowPowerLock &&
@@ -2619,7 +2661,13 @@ class PowerBlockService : AccessibilityService() {
         val cls = e.className?.toString() ?: ""
         val a11yClass = cls.contains("accessibility", ignoreCase = true)
         if (!a11yWord && !a11yClass && !shape.switchRowPowerLock &&
-            !(turnOffWord && (serviceWord || text.contains("powerlock")))) return
+            !(turnOffWord && (serviceWord || ownNode))) return
+        // Positively identified own Accessibility page: stamp it
+        // so its generic turn-off dialog still blocks.
+        if ((ownNode || shape.switchRowPowerLock) &&
+            (a11yWord || a11yClass || shape.switchRowPowerLock)) {
+            lastOwnA11yPageAt = SystemClock.uptimeMillis()
+        }
         val now = SystemClock.uptimeMillis()
         if (now - lastA11yAction < 100) {
             // Batch 2 (item 3): action-throttle drop is rechecked,
@@ -2720,11 +2768,14 @@ class PowerBlockService : AccessibilityService() {
         try {
             // The switch's own label/description may name the app
             // ("PowerLock, On") with no separate row text at all.
-            val own = normaliseName(
-                (sw.text?.toString() ?: "") + " " +
-                    (sw.contentDescription?.toString() ?: "")
-            )
-            if (own.contains("powerlock")) return true
+            // Build 257: exact own label on a boundary
+            // ("PowerLock 2, On"), not a bare substring.
+            val ownText = sw.text?.toString() ?: ""
+            val ownDesc = sw.contentDescription?.toString() ?: ""
+            if (isOwnIdentityText(ownText) ||
+                isOwnIdentityText(ownDesc) ||
+                rawContainsOwnLabel(ownText) ||
+                rawContainsOwnLabel(ownDesc)) return true
             // Verification edges (item 4): walk up to 4 ancestors -
             // some OEM rows nest the switch two wrapper frames
             // deep - but a level only counts as THE row when its
@@ -2766,6 +2817,7 @@ class PowerBlockService : AccessibilityService() {
      *  label, and is ignored; its description is not. */
     private fun checkRowText(node: AccessibilityNodeInfo): Int {
         val sb = StringBuilder()
+        val parts = ArrayList<String>()
         val stack = ArrayDeque<AccessibilityNodeInfo>()
         stack.add(node)
         var seen = 0
@@ -2785,11 +2837,12 @@ class PowerBlockService : AccessibilityService() {
                             if (it.isNotEmpty()) {
                                 hasText = true
                                 sb.append(it).append(' ')
+                                parts.add(it.toString())
                             }
                         }
                     } else if (!n.isPassword) {
-                        n.text?.let { if (it.isNotEmpty()) { hasText = true; sb.append(it).append(' ') } }
-                        n.contentDescription?.let { if (it.isNotEmpty()) { hasText = true; sb.append(it).append(' ') } }
+                        n.text?.let { if (it.isNotEmpty()) { hasText = true; sb.append(it).append(' '); parts.add(it.toString()) } }
+                        n.contentDescription?.let { if (it.isNotEmpty()) { hasText = true; sb.append(it).append(' '); parts.add(it.toString()) } }
                     }
                     for (i in 0 until n.childCount) {
                         try { n.getChild(i)?.let { stack.add(it) } } catch (_: Exception) { }
@@ -2811,12 +2864,13 @@ class PowerBlockService : AccessibilityService() {
             }
         }
         if (switches != 1) return 0
-        val norm = normaliseName(sb.toString())
-        if (norm.contains("powerlock") ||
-            norm.contains(normaliseName(packageName))
+        // Build 257: exact own label/package in a row part -
+        // concatenated normalised text loses word boundaries
+        // ("PowerLock 2" + "On" -> "powerlock2on").
+        if (parts.any { isOwnIdentityText(it) ||
+                rawContainsOwnLabel(it) ||
+                it.contains(packageName, ignoreCase = true) }
         ) return 1
-        val ownLabel = normaliseName(appLabel(packageName))
-        if (ownLabel.length >= 3 && norm.contains(ownLabel)) return 1
         if (!hasText && seen <= 8) return 2
         return 0
     }
@@ -2998,8 +3052,125 @@ class PowerBlockService : AccessibilityService() {
         val normText = normaliseName(text)
         for ((pkg, label) in labels) {
             val normLabel = normaliseName(label)
+            if (pkg == packageName) {
+                // Build 257: own identity must be exact - the raw
+                // label in the title, or the normalised label on a
+                // word boundary, so "PowerLock 2 Pro" (another app)
+                // never counts as PowerLock 2.
+                if (rawContainsOwnLabel(text)) return pkg
+                continue
+            }
             if (normLabel.length >= 3 && normText.contains(normLabel)) return pkg
             if (normLabel.length in 1..2 && text.contains(label)) return pkg
+        }
+        return null
+    }
+
+    /** Build 257: POSITIVE own identity in one text part - the
+     *  exact own label "PowerLock 2" (or the installed own label)
+     *  or the exact own package. A substring ("powerlock" inside
+     *  a longer name or a whole window's text) is NOT identity. */
+    /** Build 257: exact own label inside a raw title/row text
+     *  ("Uninstall \"PowerLock 2\"?", "PowerLock 2, On"), but
+     *  NOT as the head of a longer app name ("PowerLock 2 Pro"
+     *  is another app). The label must start on a boundary and
+     *  be followed by punctuation/end, or by an uninstall/state
+     *  word only. */
+    private fun rawContainsOwnLabel(text: String): Boolean {
+        val label = "PowerLock 2"
+        var idx = text.indexOf(label, ignoreCase = true)
+        while (idx >= 0) {
+            val end = idx + label.length
+            val beforeOk = idx == 0 ||
+                !text[idx - 1].isLetterOrDigit()
+            if (beforeOk) {
+                if (end >= text.length) return true
+                val after = text[end]
+                if (!after.isLetterOrDigit() && !after.isWhitespace()) {
+                    return true
+                }
+                if (after.isWhitespace()) {
+                    val rest = text.substring(end).trimStart()
+                    if (rest.isEmpty()) return true
+                    val first = rest[0]
+                    if (!first.isLetterOrDigit()) return true
+                    val word = normaliseName(
+                        rest.takeWhile { it.isLetterOrDigit() })
+                    val allowed = listOf(
+                        "on", "off", "uninstall",
+                        normaliseName("আনইনস্টল"),
+                        normaliseName("अनइंस्टॉल"),
+                        normaliseName("إلغاء"),
+                        normaliseName("حذف"),
+                        normaliseName("हटाएं"),
+                        normaliseName("हटाएँ"))
+                    if (allowed.any { it.isNotEmpty() &&
+                            word.startsWith(it) }) return true
+                }
+            }
+            idx = text.indexOf(label, idx + 1, ignoreCase = true)
+        }
+        return false
+    }
+
+    private fun isOwnIdentityText(text: String): Boolean {
+        val t = text.trim()
+        if (t.isEmpty()) return false
+        if (t.equals(packageName, ignoreCase = true)) return true
+        if (t.equals("PowerLock 2", ignoreCase = true)) return true
+        val ownLabel = appLabel(packageName)
+        return ownLabel.isNotBlank() && t.equals(ownLabel, ignoreCase = true)
+    }
+
+    /** Build 257: a node in [root] whose whole text or content
+     *  description is exactly [label]. Targeted search only;
+     *  candidates are verified exact, so a row/title merely
+     *  containing the label inside a longer text never counts. */
+    private fun exactLabelNode(
+        root: AccessibilityNodeInfo, label: String
+    ): Boolean {
+        if (label.isBlank()) return false
+        val nodes = try {
+            root.findAccessibilityNodeInfosByText(label)
+        } catch (_: Exception) { return false }
+        for (n in nodes) {
+            try {
+                val t = n.text?.toString()?.trim()
+                val d = n.contentDescription?.toString()?.trim()
+                if ((t != null && t.equals(label, ignoreCase = true)) ||
+                    (d != null && d.equals(label, ignoreCase = true))
+                ) return true
+            } catch (_: Exception) {
+            } finally {
+                try { n.recycle() } catch (_: Exception) { }
+            }
+        }
+        return false
+    }
+
+    /** Build 257: positive own identity node in [root] - exact
+     *  own label or exact own package node. */
+    private fun ownIdentityNode(root: AccessibilityNodeInfo): Boolean {
+        if (exactLabelNode(root, "PowerLock 2")) return true
+        if (exactLabelNode(root, packageName)) return true
+        val ownLabel = appLabel(packageName)
+        return ownLabel.isNotBlank() &&
+            !ownLabel.equals("PowerLock 2", ignoreCase = true) &&
+            exactLabelNode(root, ownLabel)
+    }
+
+    /** Build 257: protected app with an EXACT label node in
+     *  [root] (own first), or null. Used for a confirm dialog
+     *  that shows the app icon + exact name but no title. */
+    private fun exactProtectedNode(
+        root: AccessibilityNodeInfo, labels: Map<String, String>
+    ): String? {
+        if (labels.containsKey(packageName) && ownIdentityNode(root)) {
+            return packageName
+        }
+        for ((pkg, label) in labels) {
+            if (pkg == packageName) continue
+            if (exactLabelNode(root, label)) return pkg
         }
         return null
     }
@@ -3062,7 +3233,23 @@ class PowerBlockService : AccessibilityService() {
             }
             try {
                 if (dialogWindowId >= 0 && w.id == dialogWindowId) continue
-                if (wr.packageName?.toString() != dialogPkg) continue
+                val wrPkg = wr.packageName?.toString() ?: continue
+                // Build 257: a launcher/Settings window behind the
+                // dialog is NEVER identity - the home screen and
+                // the app list show the PowerLock 2 icon/row for
+                // every other app's uninstall too. That was one
+                // any-app false block. Only the same package as
+                // the dialog (or the Store page behind an
+                // installer dialog) counts, with an EXACT label
+                // node and uninstall wording on that page.
+                if (resolveHomePkgs().contains(wrPkg) ||
+                    wrPkg.contains("settings")) continue
+                val samePkg = wrPkg == dialogPkg
+                val storeBehindInstaller =
+                    wrPkg == "com.android.vending" &&
+                        (dialogPkg.contains("packageinstaller") ||
+                            dialogPkg.contains("installer"))
+                if (!samePkg && !storeBehindInstaller) continue
                 if (dialogBounds != null) {
                     val b = Rect()
                     try { w.getBoundsInScreen(b) } catch (_: Exception) { }
@@ -3071,8 +3258,16 @@ class PowerBlockService : AccessibilityService() {
                 val sb = StringBuilder()
                 collectVisibleText(wr, sb)
                 if (sb.isNotEmpty()) {
-                    val hit = playStorePagePkg(normaliseName(sb.toString()), labels)
-                    if (hit != null) return hit
+                    val pageText = normaliseName(sb.toString())
+                    val uninstallWord = pageText.contains("uninstall") ||
+                        pageText.contains(normaliseName("আনইনস্টল")) ||
+                        pageText.contains(normaliseName("अनइंस्टॉल")) ||
+                        pageText.contains(normaliseName("إلغاء التثبيت")) ||
+                        pageText.contains(normaliseName("إلغاء تثبيت"))
+                    if (uninstallWord) {
+                        val hit = exactProtectedNode(wr, labels)
+                        if (hit != null) return hit
+                    }
                 }
             } catch (_: Exception) {
             } finally {
@@ -3298,98 +3493,89 @@ class PowerBlockService : AccessibilityService() {
         force: Boolean = false
     ): Boolean {
         val type = e.eventType
-        // Build 245: long-press on our own launcher icon. The event
-        // text/description carries the icon label ("PowerLock 2").
-        // service_config now requests typeViewLongClicked - before,
-        // this event never reached the service at all.
+        // Build 257: long-press identity must be POSITIVE and
+        // OWN-ONLY. The event text / content description /
+        // source node (or its children) must carry the exact
+        // own label "PowerLock 2" or exact package
+        // com.powerlock.app as a whole part. Substring matching
+        // and protected-icon stamps are gone: any other app's
+        // icon, and any icon whose identity is unknown, clears
+        // the own stamp and its menu opens normally. The own
+        // uninstall confirm dialog and Device Admin still guard
+        // when the menu identity was unknown.
         if (type == AccessibilityEvent.TYPE_VIEW_LONG_CLICKED) {
             val lpPkg = e.packageName?.toString() ?: return false
             if (lpPkg == packageName) return false
-            val lpText = StringBuilder()
-            for (t in e.text) lpText.append(t).append(' ')
-            e.contentDescription?.let { lpText.append(it) }
+            val parts = ArrayList<String>()
+            for (t in e.text) parts.add(t.toString())
+            e.contentDescription?.let { parts.add(it.toString()) }
             try {
                 e.source?.let { src ->
-                    src.text?.let { lpText.append(' ').append(it) }
+                    src.text?.let { parts.add(it.toString()) }
                     src.contentDescription?.let {
-                        lpText.append(' ').append(it)
+                        parts.add(it.toString())
+                    }
+                    // Icon container: the label may sit in a child.
+                    var ci = 0
+                    while (ci < src.childCount && ci < 20) {
+                        try {
+                            src.getChild(ci)?.let { child ->
+                                child.text?.let {
+                                    parts.add(it.toString())
+                                }
+                                child.contentDescription?.let {
+                                    parts.add(it.toString())
+                                }
+                                child.recycle()
+                            }
+                        } catch (_: Exception) { }
+                        ci++
                     }
                     src.recycle()
                 }
             } catch (_: Exception) { }
-            val lpNorm = normaliseName(lpText.toString())
-            // Own icon first, no label-cache rebuild on the race path.
-            val lpLabels = if (lpNorm.contains("powerlock")) {
-                mapOf(packageName to "PowerLock 2")
-            } else {
-                uninstallProtectLabels()
+            val ownLongPress = parts.any { isOwnIdentityText(it) }
+            val iconContext = resolveHomePkgs().contains(lpPkg) ||
+                lpPkg.contains("settings") ||
+                lpPkg.contains("packageinstaller") ||
+                lpPkg.contains("installer")
+            if (!ownLongPress || !iconContext) {
+                // Other app or unknown identity in an icon
+                // context: no early block, and no stale own
+                // stamp may leak into this app's menu.
+                if (resolveHomePkgs().contains(lpPkg) ||
+                    lpPkg.contains("settings")) {
+                    lastOwnIconLongPressAt = 0L
+                }
+                return false
             }
-            val lpTarget = if (lpNorm.contains("powerlock")) {
-                packageName
-            } else {
-                lpLabels.entries.firstOrNull { (pkg2, label) ->
-                    pkg2 != packageName &&
-                        normaliseName(label).length >= 3 &&
-                        lpNorm.contains(normaliseName(label))
-                }?.key
-            }
-            if (lpTarget == packageName) {
-                lastOwnIconLongPressAt = SystemClock.uptimeMillis()
-            }
-            if (lpTarget != null) {
-                lastProtectedIconLongPressAt =
-                    SystemClock.uptimeMillis()
-                lastProtectedIconLongPressPkg = lpTarget
-            } else if (resolveHomePkgs().contains(lpPkg)) {
-                // A named non-protected icon long-pressed: its
-                // menu must not inherit the protected stamp.
-                lastProtectedIconLongPressAt = 0L
-                lastProtectedIconLongPressPkg = null
-            }
-            // Build 245 race fix: the block used to land at the
-            // confirm dialog, and a fast long-press -> Uninstall
-            // -> OK sequence beat it. During a lock the long-press
-            // on a protected icon itself is the trigger: overlay +
-            // Back before the menu can even be tapped.
-            // Build 247 (user correction): this early block only
-            // runs while the "Protect app settings" toggle
-            // (অ্যাপ সেটিংস সুরক্ষা) is ON. Toggle OFF: the menu
-            // opens normally so App info / permissions stay
-            // reachable during a lock; the uninstall confirm
-            // dialog below still blocks.
-            if (guardOn && lpTarget != null && protectingOrArmed() &&
+            lastOwnIconLongPressAt = SystemClock.uptimeMillis()
+            // Build 247: early block only while the "Protect app
+            // settings" toggle is ON and a lock is protecting/
+            // armed, and only from the launcher icon. Toggle OFF:
+            // menu opens, App info reachable, own uninstall
+            // confirm still blocks below.
+            if (guardOn && protectingOrArmed() &&
                 resolveHomePkgs().contains(lpPkg)
             ) {
                 return showUninstallBlock(
-                    lpTarget, lpPkg, guardWindowId(e, null), -1,
-                    lpLabels)
+                    packageName, lpPkg, guardWindowId(e, null), -1,
+                    mapOf(packageName to "PowerLock 2"))
             }
             return false
         }
-        // Build 245: tap on an exact Uninstall item in the launcher /
-        // installer / Settings shortly after long-pressing our icon:
-        // cover + Home at once, before the confirm dialog can be
-        // tapped. Build 246: the same for an exact "App info" item
-        // in the launcher menu after long-pressing our own OR any
-        // protected icon - that page holds Uninstall / Force stop /
-        // Clear storage, so it is the same bypass one step later.
-        // Lock/armed only - with no lock the menu works normally
-        // (the confirm-dialog guard below still applies as before),
-        // and another app's App info is never touched: no recent
-        // protected long-press, no block.
+        // Build 257: tap on an exact Uninstall / App info item
+        // blocks ONLY after a positively identified own-icon
+        // long-press (exact own label/package stamp above, not
+        // cleared by another icon since). No stamp, other app,
+        // or unknown identity: the tap works normally. Lock/
+        // armed and app-settings toggle ON only, as before.
         if (type == AccessibilityEvent.TYPE_VIEW_CLICKED) {
             val cPkg = e.packageName?.toString() ?: return false
-            // Build 247: early menu-item block follows the
-            // app-settings toggle; OFF = menu taps work, only
-            // the confirm dialog blocks (below).
             if (!guardOn) return false
             if (cPkg == packageName || !protectingOrArmed()) return false
             val clickNow = SystemClock.uptimeMillis()
-            val recentOwn = clickNow - lastOwnIconLongPressAt < 30000
-            val recentProtectedPkg =
-                if (clickNow - lastProtectedIconLongPressAt < 30000)
-                    lastProtectedIconLongPressPkg else null
-            if (!recentOwn && recentProtectedPkg == null) return false
+            if (clickNow - lastOwnIconLongPressAt >= 30000) return false
             val parts = ArrayList<String>()
             for (t in e.text) parts.add(t.toString().trim())
             e.contentDescription?.let { parts.add(it.toString().trim()) }
@@ -3405,21 +3591,14 @@ class PowerBlockService : AccessibilityService() {
             val appInfoTap = parts.any { isAppInfoExactText(it) }
             if (!uninstallTap && !appInfoTap) return false
             val fromLauncher = resolveHomePkgs().contains(cPkg)
-            // App info fast-block only from the launcher menu;
-            // Settings pages keep their existing guards/toggle.
             if (appInfoTap && !uninstallTap && !fromLauncher)
                 return false
             if (!fromLauncher &&
                 !cPkg.contains("packageinstaller") &&
                 !cPkg.contains("installer") &&
                 !cPkg.contains("settings")) return false
-            val clickTarget = recentProtectedPkg ?: packageName
-            if (clickTarget != packageName) {
-                try { performGlobalAction(GLOBAL_ACTION_HOME) }
-                catch (_: Exception) { }
-            }
             return showUninstallBlock(
-                clickTarget, cPkg, guardWindowId(e, null), -1,
+                packageName, cPkg, guardWindowId(e, null), -1,
                 uninstallProtectLabels())
         }
         if (type != AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED &&
@@ -3471,71 +3650,43 @@ class PowerBlockService : AccessibilityService() {
             lastPlayStoreProtectedPkg = null
         }
         var hitPkg: String? = null
-        // Build 245 fast path (launcher long-press menu / drag-to-
-        // uninstall zone / generic confirm after our icon long-
-        // press): targeted exact-Uninstall search only, no full
-        // text collect, so the overlay lands before a fast tap.
-        // Lock/armed only for the menu itself; the generic confirm
-        // naming no app also counts right after our long-press.
+        // Build 257: a foreground switch to an ordinary app ends
+        // any own-icon stamp - it must not leak into a later
+        // menu. Launcher/Settings/installer/Store/SystemUI
+        // transients keep it (the menu/dialog flow itself).
+        if (rootOverride == null &&
+            type == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED &&
+            !resolveHomePkgs().contains(pkg) &&
+            !pkg.contains("settings") &&
+            !pkg.contains("packageinstaller") &&
+            !pkg.contains("installer") &&
+            !pkg.contains("systemui") &&
+            pkg != "com.android.vending"
+        ) {
+            lastOwnIconLongPressAt = 0L
+        }
+        // Build 257 early menu block: POSITIVE own identity is
+        // the exact own-icon long-press stamp ONLY. The old
+        // name-in-window path is removed - the launcher window
+        // behind ANY app's menu still shows the PowerLock 2
+        // icon, so "powerlock" in the collected window text
+        // blocked every app's long-press menu. Unknown menu
+        // identity = menu opens; own confirm/Device Admin guard.
+        // Toggle OFF: menu/App info open, confirm still blocks.
         val recentOwnLongPress =
             SystemClock.uptimeMillis() - lastOwnIconLongPressAt < 30000
-        // Build 246: recent protected-icon long-press target, for
-        // the App info menu item (own icon stamps this too).
-        val recentProtectedTarget =
-            if (SystemClock.uptimeMillis() -
-                    lastProtectedIconLongPressAt < 30000)
-                lastProtectedIconLongPressPkg else null
-        // Build 247: menu/drag/App-info-item early paths follow
-        // the app-settings toggle. OFF: they stay open for
-        // permissions; the confirm-dialog paths further down
-        // (generic phrase / findUninstallTarget) still block.
-        if (guardOn && protectingOrArmed() &&
+        if (guardOn && protectingOrArmed() && recentOwnLongPress &&
             (resolveHomePkgs().contains(pkg) ||
                 pkg.contains("packageinstaller") ||
                 pkg.contains("installer") ||
                 pkg.contains("settings"))
         ) {
-            if (hasExactUninstallButton(root) &&
-                (recentOwnLongPress || run {
-                    val nameSb = StringBuilder()
-                    collectVisibleText(root, nameSb)
-                    normaliseName(nameSb.toString())
-                        .contains("powerlock")
-                })
+            if (hasExactUninstallButton(root) ||
+                (resolveHomePkgs().contains(pkg) &&
+                    hasExactAppInfoItem(root))
             ) {
                 hitPkg = packageName
-            } else if (resolveHomePkgs().contains(pkg) &&
-                hasExactAppInfoItem(root)
-            ) {
-                // Build 246: launcher menu showing an exact
-                // "App info" item for our own / a protected app:
-                // block at menu-open, before the tap can reach
-                // the Settings page. Identified by the recent
-                // protected long-press, or by the protected
-                // name in the menu window itself. A menu for
-                // any other app matches neither and stays free.
-                if (recentProtectedTarget != null) {
-                    hitPkg = recentProtectedTarget
-                } else {
-                    val menuSb = StringBuilder()
-                    collectVisibleText(root, menuSb)
-                    val menuText = normaliseName(menuSb.toString())
-                    // Name-only path only for a menu-sized window:
-                    // a whole home screen (icons behind the menu)
-                    // would name protected apps that are not the
-                    // menu's target. The recent-long-press path
-                    // above has no such limit.
-                    hitPkg = if (menuSb.length > 400) {
-                        null
-                    } else if (menuText.contains("powerlock")) {
-                        packageName
-                    } else {
-                        playStorePagePkg(menuText, labels)
-                    }
-                }
-            }
-            if (hitPkg == null && recentOwnLongPress &&
-                resolveHomePkgs().contains(pkg)) {
+            } else if (resolveHomePkgs().contains(pkg)) {
                 // Drag-to-uninstall drop zone: a bare Uninstall
                 // label, not a button, while our icon is dragged.
                 val dragSb = StringBuilder()
@@ -3566,23 +3717,26 @@ class PowerBlockService : AccessibilityService() {
                 if (sb.isNotEmpty()) {
                     val pageText = normaliseName(sb.toString())
                     val pagePkg = playStorePagePkg(pageText, labels)
-                    if (pagePkg != null) {
+                    // The app's page: its name + Uninstall + Open
+                    // (any covered language).
+                    val uninstallWord = pageText.contains("uninstall") ||
+                        pageText.contains(normaliseName("আনইনস্টল")) ||
+                        pageText.contains(normaliseName("अनइंस्टॉल")) ||
+                        pageText.contains(normaliseName("إلغاء التثبيت")) ||
+                        pageText.contains(normaliseName("إلغاء تثبيت"))
+                    val openWord = pageText.contains("open") ||
+                        pageText.contains(normaliseName("খুলুন")) ||
+                        pageText.contains(normaliseName("खोलें")) ||
+                        pageText.contains(normaliseName("فتح"))
+                    if (pagePkg != null && uninstallWord && openWord) {
+                        // Build 257: remember ONLY an installed
+                        // app's own Store page. A search/list page
+                        // merely naming a protected app among
+                        // others must not stamp its identity onto
+                        // a later generic confirm for another app.
                         lastPlayStoreProtectedPkg = pagePkg
                         lastPlayStoreProtectedAt = now
-                        // The app's page: its name + Uninstall + Open
-                        // (any covered language).
-                        val uninstallWord = pageText.contains("uninstall") ||
-                            pageText.contains(normaliseName("আনইনস্টল")) ||
-                            pageText.contains(normaliseName("अनइंस्टॉल")) ||
-                            pageText.contains(normaliseName("إلغاء التثبيت")) ||
-                            pageText.contains(normaliseName("إلغاء تثبيت"))
-                        val openWord = pageText.contains("open") ||
-                            pageText.contains(normaliseName("খুলুন")) ||
-                            pageText.contains(normaliseName("खोलें")) ||
-                            pageText.contains(normaliseName("فتح"))
-                        if (uninstallWord && openWord) {
-                            hitPkg = pagePkg
-                        }
+                        hitPkg = pagePkg
                     } else if (!hasGenericUninstallPhrase(pageText)) {
                         // Build 153: a Store page with no protected label
                         // clears the remembered page, so a stale memory can
@@ -3602,12 +3756,12 @@ class PowerBlockService : AccessibilityService() {
                     ) {
                         val fresh = lastPlayStoreProtectedPkg != null &&
                             now - lastPlayStoreProtectedAt < 60000
+                        // Build 257: exact label node in the
+                        // dialog, or the restricted behind-window
+                        // check - never a substring of the whole
+                        // collected text.
                         hitPkg = if (fresh) lastPlayStoreProtectedPkg
-                            else playStorePagePkg(pageText, labels)
-                                // Build 151: fast tap — the poll never
-                                // remembered the page, and the dialog names
-                                // no app. The Store page behind the dialog
-                                // still lists the protected label.
+                            else exactProtectedNode(root, labels)
                                 ?: findProtectedLabelInAllWindows(labels, pkg, dialogWindowId)
                     }
                 }
@@ -3630,13 +3784,29 @@ class PowerBlockService : AccessibilityService() {
             collectVisibleText(root, sb)
             val pageText = normaliseName(sb.toString())
             if (hasGenericUninstallPhrase(pageText) && hasCancelWord(pageText)) {
+                // Build 257: a generic confirm naming no app
+                // blocks only with POSITIVE identity: the
+                // remembered Store page for an installer dialog,
+                // an exact label node inside a dialog-sized
+                // window, or the restricted behind-window check
+                // (launcher/Settings windows never count - the
+                // home screen shows the PowerLock 2 icon behind
+                // every other app's dialog). Unknown identity:
+                // another app's confirm stays free; the own
+                // title-named confirm below and Device Admin
+                // still guard PowerLock 2 itself.
                 val fresh = lastPlayStoreProtectedPkg != null &&
-                    now - lastPlayStoreProtectedAt < 60000
+                    now - lastPlayStoreProtectedAt < 60000 &&
+                    (pkg.contains("packageinstaller") ||
+                        pkg.contains("installer"))
                 hitPkg = if (fresh) lastPlayStoreProtectedPkg
-                    else playStorePagePkg(pageText, labels)
-                        // Build 151: fast tap — the dialog names no app, so
-                        // look for the label in the windows behind it.
-                        ?: findProtectedLabelInAllWindows(labels, pkg, dialogWindowId)
+                    else if (sb.length <= 600)
+                        exactProtectedNode(root, labels)
+                    else null
+                if (hitPkg == null) {
+                    hitPkg = findProtectedLabelInAllWindows(
+                        labels, pkg, dialogWindowId)
+                }
             }
             // System uninstall dialog / App info: the dialog title names
             // the app (Uninstall "BlockP"?).
@@ -3700,18 +3870,19 @@ class PowerBlockService : AccessibilityService() {
             if (worthChecking) {
                 hitPkg = findUninstallTarget(root, labels)
                 if (hitPkg == null && hasUninstallConfirmShape(root)) {
-                    val fresh = lastPlayStoreProtectedPkg != null &&
-                        now - lastPlayStoreProtectedAt < 60000
-                    if (fresh) {
-                        hitPkg = lastPlayStoreProtectedPkg
-                    } else {
-                        // The dialog window itself may carry the
-                        // label (icon + name above the phrase), then
-                        // the same-package page behind it.
-                        val sb = StringBuilder()
-                        collectVisibleText(root, sb)
-                        hitPkg = playStorePagePkg(normaliseName(sb.toString()), labels)
-                            ?: findProtectedLabelInAllWindows(labels, pkg, dialogWindowId)
+                    // Build 257: exact label node inside a
+                    // dialog-sized window, or the restricted
+                    // behind-window check. A manager list naming
+                    // a protected app among many rows is not
+                    // identity for this confirm.
+                    val sb = StringBuilder()
+                    collectVisibleText(root, sb)
+                    hitPkg = if (sb.length <= 600)
+                        exactProtectedNode(root, labels)
+                    else null
+                    if (hitPkg == null) {
+                        hitPkg = findProtectedLabelInAllWindows(
+                            labels, pkg, dialogWindowId)
                     }
                 }
             }
@@ -4358,9 +4529,12 @@ class PowerBlockService : AccessibilityService() {
         // allowlist-name spoof, "Calculator Update" new app). Identify
         // the target by PACKAGE from the staged install session.
         val targetPkg = installerTargetPackage(pkg, pageText, sessions, labelled)
-        val isPowerLock = pageText.contains("powerlock") ||
+        // Build 257: exact own identity only - a bare
+        // "powerlock" substring in another app's installer
+        // description is not a PowerLock update.
+        val isPowerLock = targetPkg == packageName ||
             pageText.contains(normaliseName(packageName)) ||
-            targetPkg == packageName
+            ownIdentityNode(root)
         if (isPowerLock) {
             blockInstall(pkg, "PowerLock")
             return
@@ -4827,8 +5001,10 @@ class PowerBlockService : AccessibilityService() {
         collectVisibleText(root, sb)
         if (sb.isEmpty()) return
         val pageText = normaliseName(sb.toString())
-        // The app's own label on the page ("PowerLock 2" -> "powerlock2").
-        if (!pageText.contains("powerlock")) return
+        // Build 257: POSITIVE own identity - exact own label /
+        // package node on the page. Another app's App info page
+        // (or a list naming PowerLock among others) stays free.
+        if (!ownIdentityNode(root)) return
         // One of the dangerous actions on the App info page (English, plus
         // Bengali where Settings shows it): Clear storage / Clear data /
         // Clear cache / Force stop / Device admin.
