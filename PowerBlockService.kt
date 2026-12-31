@@ -333,19 +333,19 @@ class PowerBlockService : AccessibilityService() {
     // service. Lock-gated (only fires while protecting()); the uninstall
     // dialog is already covered by onUninstallAttempt.
     private var lastAppInfoBlock = 0L
-    // Build 254 (user's corrected calm guard): own App-info /
+    // Build 255 (user's calm guard, 30 s): own App-info /
     // uninstall / Accessibility / Device-Admin pages during a
-    // lock show ONE stable block screen, FIXED 5 s countdown
+    // lock show ONE stable block screen, FIXED 30 s countdown
     // (cannot be cut, user cannot Back, NO Back button, touch
     // blocked behind it); 2 s after the block starts, ONE
     // global Back acts on the danger page UNDER the overlay
-    // (overlay stays up), and at the 5 s end it goes Home once.
+    // (overlay stays up), and at the 30 s end it goes Home once.
     // No repeated Back, no
     // overlay storm - fighting Settings is what made OriginOS
     // unbind (kill) the Accessibility service in Builds 251-256
     // of the previous attempt. While the countdown runs, repeat
     // detections do nothing; a fresh entry after Home starts a
-    // fresh calm 5 s, so Home fires at most once per 5 s.
+    // fresh calm 30 s, so Home fires at most once per 30 s.
     private var calmUntil = 0L
     private var calmGen = 0
     private var calmPkg: String? = null
@@ -354,14 +354,14 @@ class PowerBlockService : AccessibilityService() {
     private fun calmActive(): Boolean =
         SystemClock.uptimeMillis() < calmUntil && isBlockOverlayAttached()
 
-    /** Show the calm fixed-5 s block screen for an own-settings page.
+    /** Show the calm fixed-30 s block screen for an own-settings page.
      *  Returns true always (the page is handled). */
     private fun calmBlock(
         pkg: String, title: String, subBase: String, kind: String
     ): Boolean {
         val now = SystemClock.uptimeMillis()
         if (now < calmUntil && isBlockOverlayAttached()) return true
-        calmUntil = now + 5000
+        calmUntil = now + 30000
         calmPkg = pkg
         calmBackDone = false
         val gen = ++calmGen
@@ -376,8 +376,8 @@ class PowerBlockService : AccessibilityService() {
             L.num(n.toString()) + " সেকেন্ডে ফিরে যাচ্ছে"
         )
         try {
-            showBlockOverlay(pkg, subFor(5), title, guard = true)
-            // Fixed 5 s: no Home button to cut it short and no
+            showBlockOverlay(pkg, subFor(30), title, guard = true)
+            // Fixed 30 s: no Home button to cut it short and no
             // Back button at all; the one Back at 2 s is a
             // global action under the overlay (see tick below).
             blockOverlayHomeBtn?.visibility = View.GONE
@@ -414,16 +414,16 @@ class PowerBlockService : AccessibilityService() {
                     }
                     return
                 }
-                val n = ((left + 999) / 1000).toInt().coerceIn(1, 5)
+                val n = ((left + 999) / 1000).toInt().coerceIn(1, 30)
                 try { blockOverlaySub?.text = subFor(n) } catch (_: Exception) { }
-                // At 2 s into the block (3 s left): ONE global
+                // At 2 s into the block (28 s left): ONE global
                 // Back on the danger page beneath the overlay,
                 // so that page moves back under the cover. The
-                // overlay itself stays up and the fixed 5 s
+                // overlay itself stays up and the fixed 30 s
                 // still runs to the end, where it goes Home.
                 // Only when the guarded page is still in front;
                 // never press Back in another app.
-                if (left <= 3000 && !calmBackDone) {
+                if (left <= 28000 && !calmBackDone) {
                     calmBackDone = true
                     val fg = lastForegroundPkg
                     val target = calmPkg
@@ -3638,7 +3638,7 @@ class PowerBlockService : AccessibilityService() {
         lastUninstallBlock = now
         // Build 251: OWN uninstall (menu, App info tap, confirm
         // dialog - protection ON or OFF) gets the calm screen:
-        // 5 s countdown, touch blocked, then one Home. No Back,
+        // 30 s countdown, touch blocked, then one Home. No Back,
         // no repeat. Other protected apps keep the fast path.
         if (target == packageName) {
             return calmBlock(
