@@ -350,9 +350,35 @@ class PowerBlockService : AccessibilityService() {
     private var calmGen = 0
     private var calmPkg: String? = null
     private var calmBackDone = false
+    // Build 256: the countdown is TIME state, not overlay state.
+    // On Build 255 a power-button assistant window ("I'm
+    // listening") took the foreground, the foreground-follow
+    // hide took the calm screen down at 23 s / 17 s remaining,
+    // and calmActive() (which required the overlay attached)
+    // then read false - the fixed 30 s was cut. Now the calm
+    // state lives until calmUntil whatever transient surface
+    // (assistant, power menu, launcher/Recents, shade) comes
+    // in front, and the tick re-asserts the same screen with
+    // the REMAINING seconds if it was taken down. Title/sub
+    // are kept so the re-shown screen is the same screen.
+    private var calmTitle: String? = null
+    private var calmSubBase: String? = null
+    private var calmWasProtecting = false
+    private var calmLastReassert = 0L
 
     private fun calmActive(): Boolean =
-        SystemClock.uptimeMillis() < calmUntil && isBlockOverlayAttached()
+        calmPkg != null && SystemClock.uptimeMillis() < calmUntil
+
+    /** Dialer / in-call in front: emergency calling must stay
+     *  reachable even inside the fixed 30 s. The countdown
+     *  keeps running; the screen is simply not re-asserted
+     *  over the dialer, and no Home is pressed into a call. */
+    private fun calmDialerFg(): Boolean {
+        val fg = lastForegroundPkg ?: return false
+        if (fg == resolveDialerPkg()) return true
+        return (fg.contains("telecom") || fg.contains("incall")) &&
+            isSystemApp(fg)
+    }
 
     /** Show the calm fixed-30 s block screen for an own-settings page.
      *  Returns true always (the page is handled). */
@@ -360,9 +386,16 @@ class PowerBlockService : AccessibilityService() {
         pkg: String, title: String, subBase: String, kind: String
     ): Boolean {
         val now = SystemClock.uptimeMillis()
-        if (now < calmUntil && isBlockOverlayAttached()) return true
+        // Build 256: a repeat detection NEVER restarts the
+        // 30 s, even if a transient surface took the overlay
+        // down - the tick re-asserts with remaining time.
+        if (now < calmUntil && calmPkg != null) return true
         calmUntil = now + 30000
         calmPkg = pkg
+        calmTitle = title
+        calmSubBase = subBase
+        calmWasProtecting = protecting()
+        calmLastReassert = now
         calmBackDone = false
         val gen = ++calmGen
         limitBlockActive = true
@@ -384,6 +417,9 @@ class PowerBlockService : AccessibilityService() {
         } catch (ex: Exception) {
             // Overlay failed: go Home once, never a Back loop.
             calmUntil = 0L
+            calmPkg = null
+            calmTitle = null
+            calmSubBase = null
             try { performGlobalAction(GLOBAL_ACTION_HOME) } catch (_: Exception) { }
             Extra.logAttempt(this, kind, pkg)
             return true
@@ -396,25 +432,72 @@ class PowerBlockService : AccessibilityService() {
         val tick = object : Runnable {
             override fun run() {
                 if (gen != calmGen) return
+                // Lock ended during the block: release at once,
+                // no Home press. (A calm block that started
+                // with no lock - own uninstall is always-on -
+                // still runs its full fixed 30 s.)
+                if (calmWasProtecting && !protecting()) {
+                    calmUntil = 0L
+                    calmPkg = null
+                    calmTitle = null
+                    calmSubBase = null
+                    try { hideBlockOverlay(rescanAfter = false) } catch (_: Exception) { }
+                    blockOverlayHomeBtn?.visibility = View.VISIBLE
+                    return
+                }
                 val left = calmUntil - SystemClock.uptimeMillis()
                 if (left <= 0) {
                     val target = calmPkg
                     calmUntil = 0L
                     calmPkg = null
+                    calmTitle = null
+                    calmSubBase = null
                     try { hideBlockOverlay(rescanAfter = false) } catch (_: Exception) { }
                     blockOverlayHomeBtn?.visibility = View.VISIBLE
-                    // Go Home only if the guarded page is still in
-                    // front; if the user already moved to another
-                    // app, do not press Home there.
+                    // Go Home only if the guarded page or a
+                    // transient surface (launcher/Recents,
+                    // SystemUI shade/power menu, assistant) is
+                    // in front; never press Home into the
+                    // dialer or another real app.
                     val fg = lastForegroundPkg
-                    if (fg == null || fg == target ||
-                        fg.contains("settings") || fg.contains("installer")
+                    if (!calmDialerFg() && (fg == null || fg == target ||
+                        fg.contains("settings") || fg.contains("installer") ||
+                        isLauncherPkg(fg) || isSystemUiPkg(fg) ||
+                        fg.contains("assistant"))
                     ) {
                         try { performGlobalAction(GLOBAL_ACTION_HOME) } catch (_: Exception) { }
                     }
                     return
                 }
                 val n = ((left + 999) / 1000).toInt().coerceIn(1, 30)
+                // Build 256: if a transient surface took the
+                // screen down, put the SAME screen back with
+                // the remaining seconds - calmly, at most one
+                // re-assert per 700 ms, no Back/Home storm.
+                // Over the dialer it stays down (emergency).
+                if (!isBlockOverlayAttached() && !calmDialerFg()) {
+                    val nowR = SystemClock.uptimeMillis()
+                    if (nowR - calmLastReassert >= 700) {
+                        calmLastReassert = nowR
+                        try {
+                            val top = overlayStack.lastOrNull()
+                            if (top != null && top.guard &&
+                                top.pkg == calmPkg
+                            ) {
+                                blockedPkg = top.pkg
+                                attachBlockOverlay(top)
+                            } else {
+                                showBlockOverlay(
+                                    calmPkg ?: pkg, subFor(n),
+                                    calmTitle, guard = true
+                                )
+                            }
+                            blockOverlayHomeBtn?.visibility = View.GONE
+                            handler.removeCallbacks(uninstallOverlayHide)
+                            handler.removeCallbacks(uninstallOverlayHideChecked)
+                        } catch (_: Exception) { }
+                    }
+                }
                 try { blockOverlaySub?.text = subFor(n) } catch (_: Exception) { }
                 // At 2 s into the block (28 s left): ONE global
                 // Back on the danger page beneath the overlay,
@@ -424,12 +507,17 @@ class PowerBlockService : AccessibilityService() {
                 // Only when the guarded page is still in front;
                 // never press Back in another app.
                 if (left <= 28000 && !calmBackDone) {
-                    calmBackDone = true
                     val fg = lastForegroundPkg
                     val target = calmPkg
                     if (fg == null || fg == target ||
                         fg.contains("settings") || fg.contains("installer")
                     ) {
+                        // Build 256: mark done only when the
+                        // Back actually fires. If the assistant
+                        // / power menu is in front at 2 s, the
+                        // one Back waits for the danger page to
+                        // be in front again - still once only.
+                        calmBackDone = true
                         try { performGlobalAction(GLOBAL_ACTION_BACK) } catch (_: Exception) { }
                     }
                 }
@@ -711,6 +799,7 @@ class PowerBlockService : AccessibilityService() {
     private var uninstallHideDeadline = 0L
     private val uninstallOverlayHideChecked = object : Runnable {
         override fun run() {
+            if (calmActive()) return // Build 256: never hide the calm screen
             // build 226: a newer overlay superseded this timer - the
             // screen now up is not the uninstall one, never hide it
             if (blockHideScheduledGen != blockOverlayGen) return
@@ -751,7 +840,9 @@ class PowerBlockService : AccessibilityService() {
     // work stops. A 3 s auto-hide means the overlay is never attached
     // for long, so there is normally nothing to leak when the app is
     // swiped away.
-    private val uninstallOverlayHide = Runnable {
+    private val uninstallOverlayHide = object : Runnable {
+        override fun run() {
+        if (calmActive()) return // Build 256
         // build 226: only hide the overlay this timer was armed for
         if (blockHideScheduledGen == blockOverlayGen) {
             try {
@@ -769,6 +860,7 @@ class PowerBlockService : AccessibilityService() {
             } catch (_: Exception) {
                 try { popGuardOverlay() } catch (_: Exception) { }
             }
+        }
         }
     }
 
@@ -802,6 +894,7 @@ class PowerBlockService : AccessibilityService() {
     /** Build 226: arm the plain 3 s guard-overlay auto-hide for the
      * overlay generation currently up (call AFTER showBlockOverlay). */
     private fun scheduleBlockOverlayHide() {
+        if (calmActive()) return // Build 256: calm screen has no auto-hide
         overlayStack.lastOrNull()?.let {
             if (it.guard) it.hideKind = "plain"
         }
@@ -813,6 +906,7 @@ class PowerBlockService : AccessibilityService() {
 
     /** Build 226: arm the checked 3 s uninstall auto-hide, same rule. */
     private fun scheduleBlockOverlayHideChecked() {
+        if (calmActive()) return // Build 256: calm screen has no auto-hide
         overlayStack.lastOrNull()?.let {
             if (it.guard) it.hideKind = "checked"
         }
@@ -1610,12 +1704,20 @@ class PowerBlockService : AccessibilityService() {
             if (e.eventType == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED && pkg != packageName) {
                 lastForegroundPkg = pkg
             }
-            // Build 251: calm screen up over an own-settings page:
-            // repeat Settings/installer/launcher events are ignored
-            // until the countdown ends with its one Home action.
+            // Build 251/256: calm countdown running: repeat
+            // events are ignored until it ends with its one
+            // Home action - Settings, installer, launcher/
+            // Recents and the power-button assistant alike
+            // (Build 255: the assistant event fell through to
+            // the foreground-follow hide and cut the screen).
+            // SystemUI still flows so the power-menu shield
+            // works as before; the dialer still flows so
+            // emergency calling stays reachable.
             if (calmActive() && pkg != packageName &&
-                (isGuarded(pkg) || pkg.contains("settings") ||
-                    pkg.contains("installer") || resolveHomePkgs().contains(pkg))
+                !pkg.contains("systemui") &&
+                pkg != resolveDialerPkg() &&
+                !((pkg.contains("telecom") || pkg.contains("incall")) &&
+                    isSystemApp(pkg))
             ) return
             // Uninstall protection: runs before the lock-gated routing below —
             // a protected app's uninstall must be blocked instantly even with
@@ -1737,7 +1839,7 @@ class PowerBlockService : AccessibilityService() {
                     val gen = blockOverlayGen
                     val forPkg = blockedPkg
                     handler.postDelayed({
-                        if (blockOverlayGen == gen && blockedPkg == forPkg &&
+                        if (!calmActive() && blockOverlayGen == gen && blockedPkg == forPkg &&
                             isBlockOverlayAttached() && !blockedPkgStillVisible() &&
                             (isLauncherPkg(lastForegroundPkg) ||
                                 isSystemUiPkg(lastForegroundPkg))
@@ -5029,7 +5131,7 @@ class PowerBlockService : AccessibilityService() {
             // the hide branches required leaving the app first.
             val dlPkg = dailyLimitOverlayPkg
             if (dlPkg != null && isBlockOverlayAttached() && !protecting() &&
-                !limitReached(dlPkg)
+                !limitReached(dlPkg) && !calmActive()
             ) {
                 // Batch 2 (item 2): a guard entry on top of the
                 // limit block survives the limit lifting.
@@ -5084,7 +5186,7 @@ class PowerBlockService : AccessibilityService() {
                     !it.guard && it.pkg == cur
                 }
                 if (cur != null && limitMap.containsKey(cur) && limitReached(cur) &&
-                    limitEntryMissing &&
+                    limitEntryMissing && !calmActive() &&
                     (!isBlockOverlayAttached() ||
                         overlayStack.lastOrNull()?.guard == true)
                 ) {
@@ -5097,11 +5199,14 @@ class PowerBlockService : AccessibilityService() {
                     Extra.logAttempt(this, "limit", cur)
                 }
             }
-            if (isBlockOverlayAttached() && !protecting() && !limitBlockActive) {
+            if (isBlockOverlayAttached() && !protecting() && !limitBlockActive &&
+                !calmActive()
+            ) {
                 hideBlockOverlay()
             } else if (isBlockOverlayAttached() && blockedPkg != null &&
                 lastForegroundPkg != null && lastForegroundPkg != blockedPkg &&
-                lastForegroundPkg != packageName && !blockedPkgStillVisible()
+                lastForegroundPkg != packageName && !blockedPkgStillVisible() &&
+                !calmActive()
             ) {
                 // The blocked window is really gone and another app (or
                 // Home/Recents) is in front, yet the screen is still up:
@@ -5248,6 +5353,8 @@ class PowerBlockService : AccessibilityService() {
                 // so its tick cannot press Home again seconds later.
                 calmUntil = 0L
                 calmPkg = null
+                calmTitle = null
+                calmSubBase = null
                 calmGen++
                 hideBlockOverlay(rescanAfter = false)
                 performGlobalAction(GLOBAL_ACTION_HOME)
@@ -5340,10 +5447,10 @@ class PowerBlockService : AccessibilityService() {
 
     /** Put [entry]'s text on the block view. */
     private fun refreshBlockOverlayText(entry: OverlayEntry) {
-        // Outside the calm block the normal Home button shows.
-        if (!calmActive()) {
-            blockOverlayHomeBtn?.visibility = View.VISIBLE
-        }
+        // Outside the calm block the normal Home button shows;
+        // inside it there is no button to cut the 30 s.
+        blockOverlayHomeBtn?.visibility =
+            if (calmActive()) View.GONE else View.VISIBLE
         blockOverlayTitle?.text = entry.title
         blockOverlaySub?.text = entry.sub
         blockOverlayMsg?.text = blockMsg
@@ -5543,6 +5650,9 @@ class PowerBlockService : AccessibilityService() {
      *  Home/SystemUI transition grace - never resurrection over
      *  Home long after Back already left the guard page (item 2). */
     private fun guardEntryValid(entry: OverlayEntry): Boolean {
+        // Build 256: the calm entry stays valid for the whole
+        // fixed 30 s, whatever transient surface is in front.
+        if (calmActive() && entry.pkg == calmPkg) return true
         if (!protecting() && !entry.limitActive) return false
         if (pkgStillVisible(entry.pkg)) return true
         val fg = lastForegroundPkg
@@ -5624,6 +5734,11 @@ class PowerBlockService : AccessibilityService() {
      *  This is what guard auto-hide timers call - a guard timer
      *  must never uncover a persistent block. */
     private fun popGuardOverlay() {
+        // Build 256: a guard timer/pop must never take the
+        // calm screen down before its 30 s end.
+        if (calmActive() &&
+            overlayStack.lastOrNull()?.pkg == calmPkg
+        ) return
         val top = overlayStack.lastOrNull()
         if (top == null || !top.guard) {
             hideBlockOverlay()
@@ -8247,7 +8362,8 @@ class PowerBlockService : AccessibilityService() {
             if (!protecting() && !wasLimit) return // block no longer applies
             val fg = lastForegroundPkg
             if (fg != null && fg != pkg && fg != packageName &&
-                !isSystemUiPkg(fg) && !isLauncherPkg(fg)
+                !isSystemUiPkg(fg) && !isLauncherPkg(fg) &&
+                !(calmActive() && pkg == calmPkg)
             ) return // user is in another app now
             // Verification edges (item 2): NO fallback resurrection.
             // The old else-branch re-showed a captured title/sub as
@@ -8283,7 +8399,7 @@ class PowerBlockService : AccessibilityService() {
             if (isLauncherPkg(fg) || isSystemUiPkg(fg)) {
                 val gen = blockOverlayGen
                 handler.postDelayed({
-                    if (blockOverlayGen == gen && blockedPkg == pkg &&
+                    if (!calmActive() && blockOverlayGen == gen && blockedPkg == pkg &&
                         isBlockOverlayAttached() && !blockedPkgStillVisible() &&
                         (isLauncherPkg(lastForegroundPkg) ||
                             isSystemUiPkg(lastForegroundPkg))
