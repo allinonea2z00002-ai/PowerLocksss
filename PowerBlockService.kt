@@ -361,19 +361,20 @@ class PowerBlockService : AccessibilityService() {
     // service. Lock-gated (only fires while protecting()); the uninstall
     // dialog is already covered by onUninstallAttempt.
     private var lastAppInfoBlock = 0L
-    // Build 255 (user's calm guard, 30 s): own App-info /
+    // Build 255 (user's calm guard; 30 s then, 5 s from
+    // Build 266 at his order): own App-info /
     // uninstall / Accessibility / Device-Admin pages during a
-    // lock show ONE stable block screen, FIXED 30 s countdown
+    // lock show ONE stable block screen, FIXED 5 s countdown
     // (cannot be cut, user cannot Back, NO Back button, touch
     // blocked behind it); 2 s after the block starts, ONE
     // global Back acts on the danger page UNDER the overlay
-    // (overlay stays up), and at the 30 s end it goes Home once.
+    // (overlay stays up), and at the 5 s end it goes Home once.
     // No repeated Back, no
     // overlay storm - fighting Settings is what made OriginOS
     // unbind (kill) the Accessibility service in Builds 251-256
     // of the previous attempt. While the countdown runs, repeat
     // detections do nothing; a fresh entry after Home starts a
-    // fresh calm 30 s, so Home fires at most once per 30 s.
+    // fresh calm 5 s, so Home fires at most once per 5 s.
     private var calmUntil = 0L
     private var calmGen = 0
     private var calmPkg: String? = null
@@ -398,7 +399,7 @@ class PowerBlockService : AccessibilityService() {
         calmPkg != null && SystemClock.uptimeMillis() < calmUntil
 
     /** Dialer / in-call in front: emergency calling must stay
-     *  reachable even inside the fixed 30 s. The countdown
+     *  reachable even inside the fixed 5 s. The countdown
      *  keeps running; the screen is simply not re-asserted
      *  over the dialer, and no Home is pressed into a call. */
     private fun calmDialerFg(): Boolean {
@@ -408,17 +409,17 @@ class PowerBlockService : AccessibilityService() {
             isSystemApp(fg)
     }
 
-    /** Show the calm fixed-30 s block screen for an own-settings page.
+    /** Show the calm fixed-5 s block screen for an own-settings page.
      *  Returns true always (the page is handled). */
     private fun calmBlock(
         pkg: String, title: String, subBase: String, kind: String
     ): Boolean {
         val now = SystemClock.uptimeMillis()
         // Build 256: a repeat detection NEVER restarts the
-        // 30 s, even if a transient surface took the overlay
+        // countdown, even if a transient surface took the overlay
         // down - the tick re-asserts with remaining time.
         if (now < calmUntil && calmPkg != null) return true
-        calmUntil = now + 30000
+        calmUntil = now + 5000
         calmPkg = pkg
         calmTitle = title
         calmSubBase = subBase
@@ -437,8 +438,8 @@ class PowerBlockService : AccessibilityService() {
             L.num(n.toString()) + " সেকেন্ডে ফিরে যাচ্ছে"
         )
         try {
-            showBlockOverlay(pkg, subFor(30), title, guard = true)
-            // Fixed 30 s: no Home button to cut it short and no
+            showBlockOverlay(pkg, subFor(5), title, guard = true)
+            // Fixed 5 s: no Home button to cut it short and no
             // Back button at all; the one Back at 2 s is a
             // global action under the overlay (see tick below).
             blockOverlayHomeBtn?.visibility = View.GONE
@@ -462,7 +463,7 @@ class PowerBlockService : AccessibilityService() {
                 if (gen != calmGen) return
                 // Lock ended during the block: release at once,
                 // no Home press. (A calm block that started
-                // armed-only still runs its full fixed 30 s;
+                // armed-only still runs its full fixed 5 s;
                 // Build 259: no calm uninstall block starts
                 // with no lock protecting/armed at all.)
                 if (calmWasProtecting && !protecting()) {
@@ -498,7 +499,7 @@ class PowerBlockService : AccessibilityService() {
                     }
                     return
                 }
-                val n = ((left + 999) / 1000).toInt().coerceIn(1, 30)
+                val n = ((left + 999) / 1000).toInt().coerceIn(1, 5)
                 // Build 256: if a transient surface took the
                 // screen down, put the SAME screen back with
                 // the remaining seconds - calmly, at most one
@@ -528,14 +529,14 @@ class PowerBlockService : AccessibilityService() {
                     }
                 }
                 try { blockOverlaySub?.text = subFor(n) } catch (_: Exception) { }
-                // At 2 s into the block (28 s left): ONE global
+                // At 2 s into the block (3 s left): ONE global
                 // Back on the danger page beneath the overlay,
                 // so that page moves back under the cover. The
-                // overlay itself stays up and the fixed 30 s
+                // overlay itself stays up and the fixed 5 s
                 // still runs to the end, where it goes Home.
                 // Only when the guarded page is still in front;
                 // never press Back in another app.
-                if (left <= 28000 && !calmBackDone) {
+                if (left <= 3000 && !calmBackDone) {
                     val fg = lastForegroundPkg
                     val target = calmPkg
                     if (fg == null || fg == target ||
@@ -3940,11 +3941,18 @@ class PowerBlockService : AccessibilityService() {
             }
             return false
         }
-        // Build 257/258: tap on an exact Uninstall / App info
-        // item blocks ONLY after a positively identified own-icon
-        // long-press stamp (not cleared by another icon since).
-        // No stamp, other app, or unknown identity: the tap works
-        // normally. Lock/armed and app-settings toggle ON only.
+        // Build 266 (user order, all-apps accepted): tap on an
+        // exact Uninstall / App info item blocks immediately,
+        // for ANY app - the launcher gives no package at menu
+        // stage, so no identity is guessed and no own-icon
+        // stamp is required (that stamp path phone-failed).
+        // Lock/armed and app-settings toggle ON only; toggle
+        // OFF keeps menu/App info open (permission granting),
+        // lock OFF blocks nothing here. Exact label text only,
+        // own package excluded, and only in launcher /
+        // installer / Settings context (App info: launcher
+        // only), so other menu items and other apps' internal
+        // buttons with similar words stay normal.
         // A tap on a launcher icon itself only remembers that
         // icon's bounded identity (it may precede a menu); opening
         // the app then clears it on the window switch above.
@@ -3974,9 +3982,6 @@ class PowerBlockService : AccessibilityService() {
                 return false
             }
             if (!guardOn || !protectingOrArmed()) return false
-            val clickNow = SystemClock.uptimeMillis()
-            if (lastOwnIconLongPressAt <= 0L ||
-                clickNow - lastOwnIconLongPressAt >= 30000) return false
             val fromLauncher = resolveHomePkgs().contains(cPkg)
             if (appInfoTap && !uninstallTap && !fromLauncher)
                 return false
@@ -4345,7 +4350,7 @@ class PowerBlockService : AccessibilityService() {
         // Build 251: OWN uninstall (menu, App info tap, confirm
         // dialog - protection ON or OFF, lock protecting/armed
         // per Build 259) gets the calm screen:
-        // 30 s countdown, touch blocked, then one Home. No Back,
+        // 5 s countdown (Build 266), touch blocked, then one Home. No Back,
         // no repeat. Other protected apps keep the fast path.
         if (target == packageName) {
             return calmBlock(
@@ -6058,7 +6063,7 @@ class PowerBlockService : AccessibilityService() {
     /** Put [entry]'s text on the block view. */
     private fun refreshBlockOverlayText(entry: OverlayEntry) {
         // Outside the calm block the normal Home button shows;
-        // inside it there is no button to cut the 30 s.
+        // inside it there is no button to cut the 5 s.
         blockOverlayHomeBtn?.visibility =
             if (calmActive()) View.GONE else View.VISIBLE
         blockOverlayTitle?.text = entry.title
@@ -6261,7 +6266,7 @@ class PowerBlockService : AccessibilityService() {
      *  Home long after Back already left the guard page (item 2). */
     private fun guardEntryValid(entry: OverlayEntry): Boolean {
         // Build 256: the calm entry stays valid for the whole
-        // fixed 30 s, whatever transient surface is in front.
+        // fixed countdown, whatever transient surface is in front.
         if (calmActive() && entry.pkg == calmPkg) return true
         if (!protecting() && !entry.limitActive) return false
         if (pkgStillVisible(entry.pkg)) return true
@@ -6345,7 +6350,7 @@ class PowerBlockService : AccessibilityService() {
      *  must never uncover a persistent block. */
     private fun popGuardOverlay() {
         // Build 256: a guard timer/pop must never take the
-        // calm screen down before its 30 s end.
+        // calm screen down before its countdown ends.
         if (calmActive() &&
             overlayStack.lastOrNull()?.pkg == calmPkg
         ) return
