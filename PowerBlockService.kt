@@ -78,6 +78,16 @@ class PowerBlockService : AccessibilityService() {
          * in the Diagnostic card so it reads simply. Capped at 60 lines. */
         val debugSummary = mutableListOf<String>()
 
+        /** Build 261 (diagnostics only): last two launcher
+         *  long-press / context-click / menu sequences, each a
+         *  capped list of short lines, shown at the top of the
+         *  existing Diagnostics dialog (newest sequence first)
+         *  and in the Diagnostic card log. Node label texts are
+         *  included - this is the user's own phone and his own
+         *  Diagnostics, like the names already shown there.
+         *  Nothing here changes any block decision. */
+        val longPressDiagSeqs = mutableListOf<MutableList<String>>()
+
     }
 
     private val handler = Handler(Looper.getMainLooper())
@@ -327,6 +337,20 @@ class PowerBlockService : AccessibilityService() {
     private var lastMenuIdentityLogAt = 0L
     private var lastMenuIdentityLogKey = ""
     private var lastMenuAnchorTryAt = 0L
+    // Build 261 diagnostics-only capture state (see
+    // longPressDiagSeqs): active sequence start, per-sequence
+    // line budgets so content-event floods cannot fill it, a
+    // small ring of launcher events just before a sequence
+    // (focus / click / window-state), and decision dedupe.
+    private var lpDiagSeqStartAt = 0L
+    private var lpDiagMenuSeen = false
+    private var lpDiagWindowLines = 0
+    private var lpDiagFocusLines = 0
+    private var lpDiagClickLines = 0
+    private var lpDiagLastMenuScanAt = 0L
+    private var lpDiagLastDecisionKey = ""
+    private var lpDiagLastDecisionAt = 0L
+    private val lpDiagPre = ArrayDeque<Pair<Long, String>>()
     // Build 257: the early menu/App-info block is OWN-ONLY and
     // needs POSITIVE own identity (exact "PowerLock 2" label or
     // com.powerlock.app in the long-press event/source). The old
@@ -3557,6 +3581,613 @@ class PowerBlockService : AccessibilityService() {
         lastLongPressReason = ""
     }
 
+    // ---------- Build 261: long-press diagnostic capture ----------
+    // DIAGNOSTICS ONLY. Phone evidence on Build 260: lock ON,
+    // app-settings protection ON, Accessibility restarted, own
+    // icon long-press still opened the menu and the block came
+    // only at the uninstall confirm - identity recognition is
+    // failing somewhere, and guessing another identity rule
+    // without seeing what the launcher actually sends has
+    // already failed repeatedly. This capture records, for the
+    // last two launcher long-press / context-click / menu
+    // sequences, exactly what arrived and what was decided, in
+    // the existing Diagnostics. It reads nodes and writes log
+    // lines only; every block / no-block decision below is the
+    // Build 260 decision, unchanged. The one config change is
+    // typeViewContextClicked in service_config.xml, so a
+    // context-click (if OriginOS sends that instead of a
+    // long-click) is at least seen and recorded; it is NOT a
+    // new block trigger.
+
+    private fun lpDiagShort(v: String?, max: Int = 42): String {
+        val t = (v ?: "").trim().replace("\n", " ")
+        return if (t.length <= max) t else t.substring(0, max) + "~"
+    }
+
+    /** Presence + value: Y:'text' or N. */
+    private fun lpDiagPart(v: String?): String {
+        val t = (v ?: "").trim()
+        return if (t.isEmpty()) "N" else "Y:'" + lpDiagShort(t) + "'"
+    }
+
+    private fun lpDiagBounds(r: Rect?): String =
+        if (r == null || r.width() <= 0 || r.height() <= 0) "none"
+        else "[" + r.left + "," + r.top + "," + r.right + "," +
+            r.bottom + "]"
+
+    private fun lpDiagClassOf(parts: List<String>): String {
+        var other = false
+        for (part in parts) {
+            val t = part.trim()
+            if (t.isEmpty()) continue
+            if (ownIdentityInPart(t)) return "own"
+            if (labelLikePart(t)) other = true
+        }
+        return if (other) "other" else "unknown"
+    }
+
+    private fun lpDiagTypeName(type: Int): String = when (type) {
+        AccessibilityEvent.TYPE_VIEW_LONG_CLICKED -> "LONG_CLICK"
+        AccessibilityEvent.TYPE_VIEW_CONTEXT_CLICKED -> "CONTEXT_CLICK"
+        AccessibilityEvent.TYPE_VIEW_CLICKED -> "CLICK"
+        AccessibilityEvent.TYPE_VIEW_FOCUSED -> "FOCUS"
+        AccessibilityEvent.TYPE_VIEW_SELECTED -> "SELECTED"
+        AccessibilityEvent.TYPE_VIEW_ACCESSIBILITY_FOCUSED ->
+            "A11Y_FOCUS"
+        AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED -> "WIN_STATE"
+        AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED ->
+            "WIN_CONTENT"
+        AccessibilityEvent.TYPE_WINDOWS_CHANGED -> "WINDOWS_CHANGED"
+        else -> "TYPE_" + type
+    }
+
+    /** One compact event line: relative time, type, package,
+     *  event class, source package/class/bounds, text and
+     *  contentDescription presence + values (event and source),
+     *  and the own/other/unknown classification of those parts. */
+    private fun lpDiagEventLine(
+        e: AccessibilityEvent, relMs: Long
+    ): String {
+        var src: AccessibilityNodeInfo? = null
+        try {
+            src = try { e.source } catch (_: Exception) { null }
+            val srcTxt = try {
+                src?.text?.toString()
+            } catch (_: Exception) { null }
+            val srcCd = try {
+                src?.contentDescription?.toString()
+            } catch (_: Exception) { null }
+            val evTxt = e.text.joinToString(" | ") { it.toString() }
+            val evCd = e.contentDescription?.toString()
+            val parts = listOfNotNull(srcTxt, srcCd, evTxt, evCd)
+            val sign = if (relMs >= 0) "+" else ""
+            return sign + relMs + "ms " +
+                lpDiagTypeName(e.eventType) +
+                " pkg=" + (e.packageName?.toString() ?: "?") +
+                " evCls=" + lpDiagShort(
+                    e.className?.toString(), 60) +
+                " srcPkg=" + lpDiagShort(
+                    try { src?.packageName?.toString() }
+                    catch (_: Exception) { null }, 60) +
+                " srcCls=" + lpDiagShort(
+                    try { src?.className?.toString() }
+                    catch (_: Exception) { null }, 60) +
+                " b=" + lpDiagBounds(
+                    if (src != null) nodeBounds(src) else null) +
+                " txt=" + lpDiagPart(srcTxt) +
+                " cd=" + lpDiagPart(srcCd) +
+                " evTxt=" + lpDiagPart(evTxt) +
+                " evCd=" + lpDiagPart(evCd) +
+                " class=" + lpDiagClassOf(parts)
+        } catch (_: Exception) {
+            return lpDiagTypeName(e.eventType) + " (unreadable)"
+        } finally {
+            try { src?.recycle() } catch (_: Exception) { }
+        }
+    }
+
+    private fun lpDiagAppend(line: String) {
+        try {
+            val seq = longPressDiagSeqs.lastOrNull() ?: return
+            if (seq.size >= 40) {
+                if (seq.last() != "...(capped)") {
+                    seq[seq.size - 1] = "...(capped)"
+                }
+                return
+            }
+            seq.add(line)
+        } catch (_: Exception) { }
+    }
+
+    private fun lpDiagActive(withinMs: Long): Boolean =
+        lpDiagSeqStartAt > 0L &&
+            SystemClock.uptimeMillis() - lpDiagSeqStartAt < withinMs &&
+            longPressDiagSeqs.isNotEmpty()
+
+    /** Final decision line for a stage, deduped so repeated
+     *  menu scans do not flood the sequence. */
+    private fun lpDiagDecision(
+        stage: String, action: String, own: Boolean?,
+        reason: String
+    ) {
+      try {
+        if (!lpDiagActive(60000)) return
+        val key = stage + "|" + action + "|" + own + "|" + reason
+        val now = SystemClock.uptimeMillis()
+        if (key == lpDiagLastDecisionKey &&
+            now - lpDiagLastDecisionAt < 5000) return
+        lpDiagLastDecisionKey = key
+        lpDiagLastDecisionAt = now
+        lpDiagAppend(
+            "+" + (now - lpDiagSeqStartAt) + "ms DECISION stage=" +
+                stage + " action=" + action + " class=" + when (own) {
+                    true -> "own"
+                    false -> "other"
+                    null -> "unknown"
+                } + " reason=" + reason +
+                " guard=" + if (guardOn) "ON" else "OFF" +
+                " lock=" + if (protectingOrArmed()) "ON" else "OFF")
+      } catch (_: Exception) { }
+    }
+
+    /** Ancestors of the event source: depth, class, child
+     *  count, bounds, text/contentDescription presence+value,
+     *  view id. This is where a sibling label would live. */
+    private fun lpDiagAncestors(e: AccessibilityEvent) {
+        var src: AccessibilityNodeInfo? = null
+        val chain = ArrayList<AccessibilityNodeInfo>()
+        try {
+            src = try { e.source } catch (_: Exception) { null }
+            if (src == null) {
+                lpDiagAppend("ancestors: no source node")
+                return
+            }
+            var cur: AccessibilityNodeInfo = src
+            var depth = 0
+            while (depth < 4) {
+                val parent = try { cur.parent }
+                    catch (_: Exception) { null } ?: break
+                chain.add(parent)
+                cur = parent
+                depth++
+                lpDiagAppend(
+                    "anc" + depth + " cls=" + lpDiagShort(
+                        try { parent.className?.toString() }
+                        catch (_: Exception) { null }, 60) +
+                        " child=" + (try { parent.childCount }
+                            catch (_: Exception) { -1 }) +
+                        " b=" + lpDiagBounds(nodeBounds(parent)) +
+                        " txt=" + lpDiagPart(try {
+                            parent.text?.toString()
+                        } catch (_: Exception) { null }) +
+                        " cd=" + lpDiagPart(try {
+                            parent.contentDescription?.toString()
+                        } catch (_: Exception) { null }) +
+                        " viewId=" + lpDiagShort(try {
+                            parent.viewIdResourceName
+                        } catch (_: Exception) { null }, 60))
+            }
+            if (depth == 0) lpDiagAppend("ancestors: none")
+        } catch (_: Exception) {
+            lpDiagAppend("ancestors: unreadable")
+        } finally {
+            for (n in chain) {
+                try { n.recycle() } catch (_: Exception) { }
+            }
+            try { src?.recycle() } catch (_: Exception) { }
+        }
+    }
+
+    private fun lpDiagCandText(
+        cands: List<IconCand>, from: Rect?, cap: Int
+    ): String {
+        if (cands.isEmpty()) return "none"
+        return cands.take(cap).joinToString(" | ") { c ->
+            (if (c.own) "own" else "other") + ":'" +
+                lpDiagShort(c.text, 24) + "'@" +
+                lpDiagBounds(c.bounds) +
+                if (from != null && from.width() > 0)
+                    " dx=" + (c.bounds.centerX() - from.centerX()) +
+                        " dy=" + (c.bounds.centerY() - from.centerY())
+                else ""
+        } + (if (cands.size > cap)
+            " | +" + (cands.size - cap) + " more" else "")
+    }
+
+    /** Same-cell label candidates (source subtree + ancestors,
+     *  the bounded read the identity itself uses) and spatial
+     *  label candidates (nearest labels in the launcher window
+     *  to the pressed bounds, with centre offsets). */
+    private fun lpDiagCandidates(e: AccessibilityEvent) {
+        var src: AccessibilityNodeInfo? = null
+        val chain = ArrayList<AccessibilityNodeInfo>()
+        try {
+            src = try { e.source } catch (_: Exception) { null }
+            val srcBounds = if (src != null) nodeBounds(src)
+                else Rect()
+            val srcValid = srcBounds.width() > 0 &&
+                srcBounds.height() > 0
+            if (src != null) {
+                val cands = ArrayList<IconCand>()
+                collectIconCands(
+                    src, srcBounds, srcValid, 0, intArrayOf(48), cands)
+                var cur: AccessibilityNodeInfo = src
+                var level = 0
+                while (level < 3) {
+                    val parent = try { cur.parent }
+                        catch (_: Exception) { null } ?: break
+                    chain.add(parent)
+                    cur = parent
+                    level++
+                    collectIconCands(
+                        parent, srcBounds, srcValid, 0,
+                        intArrayOf(64), cands)
+                }
+                val deduped = ArrayList<IconCand>()
+                for (c in cands.sortedBy { it.dist }) {
+                    val dup = deduped.any {
+                        it.own == c.own &&
+                            normaliseName(it.text) ==
+                                normaliseName(c.text) &&
+                            kotlin.math.abs(it.bounds.centerX() -
+                                c.bounds.centerX()) <= dp(8) &&
+                            kotlin.math.abs(it.bounds.centerY() -
+                                c.bounds.centerY()) <= dp(8)
+                    }
+                    if (!dup) deduped.add(c)
+                }
+                lpDiagAppend(
+                    "cell cands(" + deduped.size + "): " +
+                        lpDiagCandText(
+                            deduped,
+                            if (srcValid) srcBounds else null, 6))
+            } else {
+                lpDiagAppend("cell cands: no source node")
+            }
+            val pkg = e.packageName?.toString()
+            if (srcValid && pkg != null && isLauncherPkg(pkg)) {
+                val labels = launcherWindowLabels()
+                val near = labels.sortedBy {
+                    kotlin.math.abs(
+                        it.bounds.centerX() - srcBounds.centerX()) +
+                        kotlin.math.abs(
+                            it.bounds.centerY() - srcBounds.centerY())
+                }
+                lpDiagAppend(
+                    "spatial cands(" + labels.size +
+                        " labels, nearest): " +
+                        lpDiagCandText(near, srcBounds, 6))
+            } else {
+                lpDiagAppend(
+                    "spatial cands: skipped (bounds=" +
+                        lpDiagBounds(srcBounds) + " launcher=" +
+                        (pkg != null && isLauncherPkg(pkg)) + ")")
+            }
+        } catch (_: Exception) {
+            lpDiagAppend("candidates: unreadable")
+        } finally {
+            for (n in chain) {
+                try { n.recycle() } catch (_: Exception) { }
+            }
+            try { src?.recycle() } catch (_: Exception) { }
+        }
+    }
+
+    /** getWindows snapshot: count, each window's type, root
+     *  package, bounds, focus/active, and whether a launcher
+     *  window is present behind a menu. */
+    private fun lpDiagWindows(menuWindowId: Int = -1) {
+        try {
+            val wins = windows ?: emptyList()
+            val parts = ArrayList<String>()
+            var launcherCount = 0
+            var launcherBehind = false
+            for (w in wins) {
+                var root: AccessibilityNodeInfo? = null
+                try {
+                    root = try { w.root } catch (_: Exception) { null }
+                    val rp = try { root?.packageName?.toString() }
+                        catch (_: Exception) { null }
+                    val b = Rect()
+                    try { w.getBoundsInScreen(b) }
+                        catch (_: Exception) { }
+                    val typeName = when (try { w.type }
+                        catch (_: Exception) { -1 }) {
+                        AccessibilityWindowInfo.TYPE_APPLICATION ->
+                            "app"
+                        AccessibilityWindowInfo.TYPE_INPUT_METHOD ->
+                            "ime"
+                        AccessibilityWindowInfo.TYPE_SYSTEM -> "system"
+                        AccessibilityWindowInfo
+                            .TYPE_ACCESSIBILITY_OVERLAY -> "a11y-overlay"
+                        AccessibilityWindowInfo
+                            .TYPE_SPLIT_SCREEN_DIVIDER -> "split-divider"
+                        else -> "type" + (try { w.type }
+                            catch (_: Exception) { -1 })
+                    }
+                    if (isLauncherPkg(rp)) {
+                        launcherCount++
+                        if (menuWindowId < 0 ||
+                            (try { w.id } catch (_: Exception) { -2 }) !=
+                                menuWindowId) {
+                            launcherBehind = true
+                        }
+                    }
+                    if (parts.size < 8) {
+                        parts.add(
+                            typeName + " pkg=" +
+                                lpDiagShort(rp, 48) +
+                                " b=" + lpDiagBounds(b) +
+                                " focus=" + (try { w.isFocused }
+                                    catch (_: Exception) { false }) +
+                                " active=" + (try { w.isActive }
+                                    catch (_: Exception) { false }))
+                    }
+                } catch (_: Exception) {
+                } finally {
+                    try { root?.recycle() } catch (_: Exception) { }
+                    try { w.recycle() } catch (_: Exception) { }
+                }
+            }
+            lpDiagAppend(
+                "windows=" + wins.size + " [" +
+                    parts.joinToString(" | ") + "]" +
+                    " launcherWin=" + launcherCount +
+                    " launcherBehindMenu=" + launcherBehind)
+        } catch (_: Exception) {
+            lpDiagAppend("windows: unreadable")
+        }
+    }
+
+    /** Start a new sequence (keeping the last two, so the
+     *  own-icon attempt and the other-app attempt both survive
+     *  to one Diagnostics screenshot). */
+    private fun lpDiagBegin(kind: String, e: AccessibilityEvent) {
+        try {
+            val now = SystemClock.uptimeMillis()
+            lpDiagSeqStartAt = now
+            lpDiagMenuSeen = false
+            lpDiagWindowLines = 0
+            lpDiagFocusLines = 0
+            lpDiagClickLines = 0
+            lpDiagLastDecisionKey = ""
+            val seq = mutableListOf<String>()
+            longPressDiagSeqs.add(seq)
+            while (longPressDiagSeqs.size > 2) {
+                longPressDiagSeqs.removeAt(0)
+            }
+            val wall = try {
+                SimpleDateFormat("HH:mm:ss", Locale.US)
+                    .format(Date())
+            } catch (_: Exception) { "?" }
+            lpDiagAppend(
+                "=== LP-DIAG " + kind + " " + wall +
+                    " guard=" + if (guardOn) "ON" else "OFF" +
+                    " lock=" +
+                    if (protectingOrArmed()) "ON" else "OFF" +
+                    " ===")
+            // Launcher events just before this sequence (focus /
+            // click / window-state within 8 s), oldest first.
+            val pre = lpDiagPre.filter { now - it.first in 1L..7999L }
+                .takeLast(4)
+            if (pre.isEmpty()) {
+                lpDiagAppend("pre: none in last 8s")
+            } else {
+                for ((at, line) in pre) {
+                    lpDiagAppend(
+                        "pre -" + (now - at) + "ms " + line)
+                }
+            }
+            lpDiagAppend(lpDiagEventLine(e, 0L))
+            lpDiagAncestors(e)
+            lpDiagCandidates(e)
+            lpDiagWindows()
+        } catch (_: Exception) { }
+    }
+
+    /** Menu detection for the capture: exact Uninstall / App
+     *  info items in this event's window root, the menu anchor
+     *  bounds, nearest launcher labels to the anchor, and the
+     *  windows snapshot. Returns true when a menu was seen. */
+    private fun lpDiagMenuCheck(
+        e: AccessibilityEvent, relMs: Long
+    ): Boolean {
+        var root: AccessibilityNodeInfo? = null
+        try {
+            root = eventWindowRoot(e) ?: return false
+            val uninstall = hasExactUninstallButton(root)
+            val appInfo = hasExactAppInfoItem(root)
+            if (!uninstall && !appInfo) return false
+            val anchor = menuAnchorBounds(root)
+            val sign = if (relMs >= 0) "+" else ""
+            lpDiagAppend(
+                sign + relMs + "ms MENU detected items=" +
+                    (if (uninstall) "uninstall " else "") +
+                    (if (appInfo) "app-info" else "") +
+                    " anchor=" + lpDiagBounds(anchor) +
+                    " rootPkg=" + lpDiagShort(
+                        try { root.packageName?.toString() }
+                        catch (_: Exception) { null }, 48) +
+                    " rootCls=" + lpDiagShort(
+                        try { root.className?.toString() }
+                        catch (_: Exception) { null }, 60))
+            if (anchor != null) {
+                val labels = launcherWindowLabels()
+                val near = labels.sortedBy {
+                    kotlin.math.abs(
+                        it.bounds.centerX() - anchor.centerX()) +
+                        kotlin.math.abs(
+                            it.bounds.centerY() - anchor.centerY())
+                }
+                lpDiagAppend(
+                    "menu-anchor cands(" + labels.size +
+                        " labels, nearest): " +
+                        lpDiagCandText(near, anchor, 6))
+            }
+            lpDiagWindows(rootWindowId(root))
+            return true
+        } catch (_: Exception) {
+            return false
+        } finally {
+            try { root?.recycle() } catch (_: Exception) { }
+        }
+    }
+
+    /** Observe launcher focus / click / window events around a
+     *  sequence. Before any sequence they go to the pre ring;
+     *  during one they append (budgeted). A menu seen with no
+     *  sequence in the last 15 s starts a MENU-ONLY sequence -
+     *  that is the evidence that no long-click arrived.
+     *  Read-only; never alters routing. */
+    private fun lpDiagObserve(e: AccessibilityEvent) {
+        try {
+            val type = e.eventType
+            val pkg = e.packageName?.toString() ?: return
+            if (pkg == packageName) return
+            val now = SystemClock.uptimeMillis()
+            val launcher = isLauncherPkg(pkg)
+            when (type) {
+                AccessibilityEvent.TYPE_VIEW_FOCUSED,
+                AccessibilityEvent.TYPE_VIEW_SELECTED,
+                AccessibilityEvent.TYPE_VIEW_ACCESSIBILITY_FOCUSED -> {
+                    if (!launcher) return
+                    if (lpDiagActive(8000)) {
+                        if (lpDiagFocusLines < 3) {
+                            lpDiagFocusLines++
+                            lpDiagAppend(lpDiagEventLine(
+                                e, now - lpDiagSeqStartAt))
+                        }
+                    } else {
+                        lpDiagPre.addLast(
+                            now to lpDiagEventLine(e, -1L)
+                                .removePrefix("-1ms "))
+                        while (lpDiagPre.size > 8) {
+                            lpDiagPre.removeFirst()
+                        }
+                    }
+                }
+                AccessibilityEvent.TYPE_VIEW_CLICKED -> {
+                    val menuCtx = launcher ||
+                        pkg.contains("settings") ||
+                        pkg.contains("packageinstaller") ||
+                        pkg.contains("installer")
+                    if (!menuCtx) return
+                    if (lpDiagActive(30000)) {
+                        if (lpDiagClickLines < 3) {
+                            lpDiagClickLines++
+                            lpDiagAppend(lpDiagEventLine(
+                                e, now - lpDiagSeqStartAt))
+                        }
+                    } else if (launcher) {
+                        // A menu-item tap with no sequence: the
+                        // menu existed but neither a long-click
+                        // nor the menu scan was captured.
+                        val parts = ArrayList<String>()
+                        for (t in e.text) parts.add(t.toString())
+                        e.contentDescription?.let {
+                            parts.add(it.toString())
+                        }
+                        if (parts.any {
+                                isUninstallExactText(it.trim()) ||
+                                    isAppInfoExactText(it.trim())
+                            }) {
+                            lpDiagBegin("MENU-TAP-ONLY", e)
+                            lpDiagMenuSeen = true
+                        } else {
+                            lpDiagPre.addLast(
+                                now to lpDiagEventLine(e, -1L)
+                                    .removePrefix("-1ms "))
+                            while (lpDiagPre.size > 8) {
+                                lpDiagPre.removeFirst()
+                            }
+                        }
+                    }
+                }
+                AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED,
+                AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED -> {
+                    val menuCtx = launcher ||
+                        pkg.contains("settings") ||
+                        pkg.contains("packageinstaller") ||
+                        pkg.contains("installer")
+                    if (!menuCtx) return
+                    val active = lpDiagActive(15000)
+                    if (type ==
+                        AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED &&
+                        launcher && !active) {
+                        lpDiagPre.addLast(
+                            now to lpDiagEventLine(e, -1L)
+                                .removePrefix("-1ms "))
+                        while (lpDiagPre.size > 8) {
+                            lpDiagPre.removeFirst()
+                        }
+                    }
+                    // Menu scan: window-state always, content
+                    // throttled, and only until the menu is seen
+                    // once in this sequence (or to start a
+                    // menu-only sequence).
+                    if (lpDiagMenuSeen && active) {
+                        if (type == AccessibilityEvent
+                                .TYPE_WINDOW_STATE_CHANGED &&
+                            lpDiagWindowLines < 6) {
+                            lpDiagWindowLines++
+                            lpDiagAppend(lpDiagEventLine(
+                                e, now - lpDiagSeqStartAt))
+                        }
+                        return
+                    }
+                    if (type == AccessibilityEvent
+                            .TYPE_WINDOW_CONTENT_CHANGED &&
+                        now - lpDiagLastMenuScanAt < 400) return
+                    lpDiagLastMenuScanAt = now
+                    if (active) {
+                        if (lpDiagWindowLines < 6) {
+                            lpDiagWindowLines++
+                            lpDiagAppend(lpDiagEventLine(
+                                e, now - lpDiagSeqStartAt))
+                        }
+                        if (lpDiagMenuCheck(
+                                e, now - lpDiagSeqStartAt)) {
+                            lpDiagMenuSeen = true
+                            if (!guardOn || !protectingOrArmed()) {
+                                lpDiagDecision(
+                                    "menu", "MENU_OPEN_GATE_OFF",
+                                    null, "guard/lock-off")
+                            }
+                        }
+                    } else if (launcher) {
+                        // No sequence: probe for a menu first
+                        // without starting one, so ordinary home
+                        // screen events record nothing.
+                        var root: AccessibilityNodeInfo? = null
+                        var isMenu = false
+                        try {
+                            root = eventWindowRoot(e)
+                            if (root != null) {
+                                isMenu =
+                                    hasExactUninstallButton(root) ||
+                                        hasExactAppInfoItem(root)
+                            }
+                        } catch (_: Exception) {
+                        } finally {
+                            try { root?.recycle() }
+                            catch (_: Exception) { }
+                        }
+                        if (isMenu) {
+                            lpDiagBegin("MENU-ONLY", e)
+                            if (lpDiagMenuCheck(e, 0L)) {
+                                lpDiagMenuSeen = true
+                            }
+                            lpDiagDecision(
+                                "menu", "MENU_SEEN_NO_LONGPRESS",
+                                null, "no-long-click-in-15s")
+                        }
+                    }
+                }
+                else -> return
+            }
+        } catch (_: Exception) { }
+    }
+
     /** Build 260: collect label candidates from one window tree
      *  (bounded walk). A candidate is an exact own label/package
      *  node, or another label-like text; menu words, numbers
@@ -4232,6 +4863,11 @@ class PowerBlockService : AccessibilityService() {
         force: Boolean = false
     ): Boolean {
         val type = e.eventType
+        // Build 261 diagnostics only: observe launcher focus /
+        // click / window events around a long-press sequence
+        // (and start a MENU-ONLY sequence if a menu appears
+        // with no long-click). Read-only, routing unchanged.
+        lpDiagObserve(e)
         // Build 258: opening any ordinary app (own included)
         // ends the own-icon stamp and the remembered launcher
         // identity - neither may leak into a later menu. The
@@ -4278,6 +4914,30 @@ class PowerBlockService : AccessibilityService() {
             }
             return false
         }
+        // Build 261 diagnostics only: a context-click is
+        // recorded (with the identity it WOULD have read) but
+        // is not a block trigger - Build 260 behaviour for this
+        // event type was "ignore", and that is unchanged. If
+        // OriginOS sends context-click instead of long-click,
+        // this line is the proof.
+        if (type == AccessibilityEvent.TYPE_VIEW_CONTEXT_CLICKED) {
+            val cpPkg = e.packageName?.toString() ?: return false
+            if (cpPkg != packageName &&
+                (resolveHomePkgs().contains(cpPkg) ||
+                    cpPkg.contains("settings") ||
+                    cpPkg.contains("packageinstaller") ||
+                    cpPkg.contains("installer"))) {
+                lpDiagBegin("CONTEXT_CLICK", e)
+                val cpIdentity = iconIdentityFromEvent(
+                    e,
+                    if (resolveHomePkgs().contains(cpPkg)) cpPkg
+                    else null)
+                lpDiagDecision(
+                    "context-click", "NO_ACTION_DIAG_ONLY",
+                    cpIdentity?.own, cpIdentity?.reason ?: "none")
+            }
+            return false
+        }
         // Build 258: long-press identity must be POSITIVE and
         // OWN-ONLY, but read from the whole bounded item: event
         // text/description, source node, its descendants, and
@@ -4300,6 +4960,10 @@ class PowerBlockService : AccessibilityService() {
                 lpPkg.contains("packageinstaller") ||
                 lpPkg.contains("installer")
             if (!iconContext) return false
+            // Build 261 diagnostics only: start the capture
+            // sequence for a launcher long-press before the
+            // (unchanged) identity decision below.
+            if (fromLauncher) lpDiagBegin("LONG_CLICK", e)
             // Build 260 layers 1+2: bounded item identity, then
             // the spatial label bound to the pressed bounds in
             // the launcher window (own label elsewhere on the
@@ -4337,10 +5001,17 @@ class PowerBlockService : AccessibilityService() {
                         "remembered-focus", lpPkg)
                     lastOwnIconLongPressAt = nowLp
                     if (guardOn && protectingOrArmed() && fromLauncher) {
-                        return showUninstallBlock(
+                        val r = showUninstallBlock(
                             packageName, lpPkg, guardWindowId(e, null), -1,
                             mapOf(packageName to "PowerLock 2"))
+                        lpDiagDecision(
+                            "long-press", "BLOCK_ATTEMPT", true,
+                            "remembered-focus")
+                        return r
                     }
+                    if (fromLauncher) lpDiagDecision(
+                        "long-press", "MENU_OPEN_GATE_OFF", true,
+                        "remembered-focus")
                     return false
                 }
                 // Build 260 layer 3: record this long-press as
@@ -4359,6 +5030,13 @@ class PowerBlockService : AccessibilityService() {
                 }
                 lastOwnIconLongPressAt = 0L
                 clearLauncherIcon()
+                if (fromLauncher) lpDiagDecision(
+                    "long-press",
+                    if (rememberedFresh) "MENU_OPEN_OTHER"
+                    else "MENU_OPEN_UNKNOWN",
+                    if (rememberedFresh) false else null,
+                    if (rememberedFresh) "remembered-focus"
+                    else "none")
                 return false
             }
             if (!identity.own) {
@@ -4371,6 +5049,9 @@ class PowerBlockService : AccessibilityService() {
                         identity.reason)
                 }
                 lastOwnIconLongPressAt = 0L
+                if (fromLauncher) lpDiagDecision(
+                    "long-press", "MENU_OPEN_OTHER", false,
+                    identity.reason)
                 return false
             }
             // Own icon, positively identified.
@@ -4387,10 +5068,17 @@ class PowerBlockService : AccessibilityService() {
             // own uninstall confirm still blocks below (Build
             // 259: with no lock protecting/armed it does not).
             if (guardOn && protectingOrArmed() && fromLauncher) {
-                return showUninstallBlock(
+                val r = showUninstallBlock(
                     packageName, lpPkg, guardWindowId(e, null), -1,
                     mapOf(packageName to "PowerLock 2"))
+                lpDiagDecision(
+                    "long-press", "BLOCK_ATTEMPT", true,
+                    identity.reason)
+                return r
             }
+            if (fromLauncher) lpDiagDecision(
+                "long-press", "MENU_OPEN_GATE_OFF", true,
+                identity.reason)
             return false
         }
         // Build 257/258: tap on an exact Uninstall / App info
@@ -4428,7 +5116,12 @@ class PowerBlockService : AccessibilityService() {
                 }
                 return false
             }
-            if (!guardOn || !protectingOrArmed()) return false
+            if (!guardOn || !protectingOrArmed()) {
+                lpDiagDecision(
+                    "menu-tap", "MENU_TAP_OPEN_GATE_OFF", null,
+                    "guard/lock-off")
+                return false
+            }
             val clickNow = SystemClock.uptimeMillis()
             if (lastOwnIconLongPressAt <= 0L ||
                 clickNow - lastOwnIconLongPressAt >= 30000) {
@@ -4442,7 +5135,12 @@ class PowerBlockService : AccessibilityService() {
                 val lpOtherFresh = lastLongPressAt > 0L &&
                     clickNow - lastLongPressAt < 15000 &&
                     lastLongPressOwn == false
-                if (lpOtherFresh) return false
+                if (lpOtherFresh) {
+                    lpDiagDecision(
+                        "menu-tap", "MENU_TAP_OPEN_OTHER", false,
+                        lastLongPressReason)
+                    return false
+                }
                 if (!resolveHomePkgs().contains(cPkg) &&
                     !isLauncherPkg(cPkg)) return false
                 val anchorId = menuAnchorIdentity(
@@ -4450,7 +5148,12 @@ class PowerBlockService : AccessibilityService() {
                 logIdentity(
                     "menu tap", anchorId?.own,
                     anchorId?.reason ?: "none", cPkg)
-                if (anchorId?.own != true) return false
+                if (anchorId?.own != true) {
+                    lpDiagDecision(
+                        "menu-tap", "MENU_TAP_OPEN",
+                        anchorId?.own, anchorId?.reason ?: "none")
+                    return false
+                }
                 recordLongPress(
                     true, cPkg, anchorId.bounds, anchorId.reason)
                 lastOwnIconLongPressAt = clickNow
@@ -4462,9 +5165,12 @@ class PowerBlockService : AccessibilityService() {
                 !cPkg.contains("packageinstaller") &&
                 !cPkg.contains("installer") &&
                 !cPkg.contains("settings")) return false
-            return showUninstallBlock(
+            val tapResult = showUninstallBlock(
                 packageName, cPkg, guardWindowId(e, null), -1,
                 uninstallProtectLabels())
+            lpDiagDecision(
+                "menu-tap", "BLOCK_ATTEMPT", true, "own-stamp")
+            return tapResult
         }
         if (type != AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED &&
             type != AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED
@@ -4612,6 +5318,13 @@ class PowerBlockService : AccessibilityService() {
                     lastMenuIdentityLogAt = menuNow
                     logIdentity("menu", true, reason, pkg)
                 }
+                lpDiagDecision("menu", "BLOCK_ATTEMPT", true, reason)
+            } else if (menuItems && lpOther) {
+                // Build 261 diagnostics only: menu opens because
+                // the last long-press was positively another app.
+                lpDiagDecision(
+                    "menu", "MENU_OPEN_OTHER", false,
+                    lastLongPressReason)
             } else if (menuItems && !lpOther &&
                 (resolveHomePkgs().contains(pkg) ||
                     isLauncherPkg(pkg))
@@ -4643,6 +5356,11 @@ class PowerBlockService : AccessibilityService() {
                         "menu", anchorId?.own,
                         anchorId?.reason ?: "none", pkg)
                 }
+                lpDiagDecision(
+                    "menu",
+                    if (anchorId?.own == true) "BLOCK_ATTEMPT"
+                    else "MENU_OPEN",
+                    anchorId?.own, anchorId?.reason ?: "none")
                 if (anchorId != null) {
                     recordLongPress(
                         anchorId.own, pkg, anchorId.bounds,
@@ -4663,6 +5381,8 @@ class PowerBlockService : AccessibilityService() {
                 collectVisibleText(root, dragSb)
                 if (containsUninstallTerm(dragSb.toString())) {
                     hitPkg = packageName
+                    lpDiagDecision(
+                        "menu", "BLOCK_ATTEMPT", true, "drag-zone")
                 }
             }
         }
@@ -4878,6 +5598,11 @@ class PowerBlockService : AccessibilityService() {
         // confirm scan and blocks; lock ON + toggle ON blocks
         // early exactly as before.
         if (!protectingOrArmed()) return false
+        // Build 261 diagnostics only: final block action on the
+        // active long-press sequence, if any.
+        lpDiagDecision(
+            "block", "BLOCK_ATTEMPT", target == packageName,
+            "target=" + target)
         val now = SystemClock.uptimeMillis()
         // 200 ms dedup (was 1000 ms): a fast re-tap must be blocked too.
         // Batch 2 (item 3): a dedup drop is rechecked after the

@@ -96,7 +96,7 @@ object Extra {
 
     /** Build number, bumped on every push — shown in Settings so the user can
      * confirm which build is installed. A String because L.num takes a String. */
-    const val BUILD_ID = "260"
+    const val BUILD_ID = "261"
 
     // ---------- extend time (never reduce) ----------
 
@@ -3876,7 +3876,14 @@ fun MainActivity.diagnosticCard(): View {
         // the dialog shows the plain summary; copying includes the full
         // technical log too, so the details are available when sent for analysis
         val summary = PowerBlockService.debugSummary
-        val text = if (summary.isEmpty()) L.t("No log yet — open a reels app during a lock first.", "এখনো লগ নেই — আগে লক চলাকালীন রিলস অ্যাপ খুলুন।") else summary.joinToString("\n")
+        // Build 261: the long-press diagnostic sequences are
+        // shown here in full (newest first), not only copied.
+        val lpDiag = PowerBlockService.longPressDiagSeqs
+            .reversed().joinToString("\n\n") { it.joinToString("\n") }
+        val baseText = if (summary.isEmpty()) L.t("No log yet — open a reels app during a lock first.", "এখনো লগ নেই — আগে লক চলাকালীন রিলস অ্যাপ খুলুন।") else summary.joinToString("\n")
+        val text = if (lpDiag.isEmpty()) baseText
+            else L.t("Long-press diagnostic (Build 261):", "Long-press diagnostic (Build 261):") +
+                "\n" + lpDiag + "\n\n" + baseText
         val detail = PowerBlockService.debugLog.joinToString("\n")
         val copyText = if (detail.isEmpty()) text else text + "\n\n--- " + L.t("Details", "বিস্তারিত") + " ---\n" + detail
         val tvLog = tv(text, 11f, C.text)
@@ -3902,6 +3909,7 @@ fun MainActivity.diagnosticCard(): View {
     clearBtn.setOnClickListener {
         PowerBlockService.debugLog.clear()
         PowerBlockService.debugSummary.clear()
+        PowerBlockService.longPressDiagSeqs.clear()
         Toast.makeText(this, L.t("Log cleared", "লগ মুছে ফেলা হয়েছে"), Toast.LENGTH_SHORT).show()
     }
     row.addView(clearBtn, lp(0, WRAP, weight = 1f))
@@ -4975,6 +4983,23 @@ fun MainActivity.showDiagDialog() {
     val inner = LinearLayout(this)
     inner.orientation = LinearLayout.VERTICAL
     inner.setPadding(dp(20), dp(4), dp(20), dp(4))
+    // Build 261: last two long-press diagnostic sequences at
+    // the top (newest first, each chronological), small
+    // monospace so one screenshot shows both attempts.
+    val lpSeqs = PowerBlockService.longPressDiagSeqs
+    if (lpSeqs.isNotEmpty()) {
+        inner.addView(
+            tv(L.t("Long-press diagnostic (Build 261)",
+                "Long-press diagnostic (Build 261)"),
+                14f, C.mint, 1),
+            lp(MATCH, WRAP, t = dp(10)))
+        val lpText = tv(
+            lpSeqs.reversed().joinToString("\n\n") {
+                it.joinToString("\n")
+            }, 10f, C.text)
+        lpText.typeface = android.graphics.Typeface.MONOSPACE
+        inner.addView(lpText, lp(MATCH, WRAP, t = dp(6)))
+    }
     if (list.isEmpty()) {
         inner.addView(tv(L.t("No blocks yet.", "এখনো কোনো ব্লক হয়নি।"), 14f, C.muted))
     } else {
@@ -4983,7 +5008,7 @@ fun MainActivity.showDiagDialog() {
         }
     }
     sv.addView(inner)
-    body.addView(sv, lp(MATCH, dp(420)))
+    body.addView(sv, lp(MATCH, dp(560)))
     dlg()
         .setTitle(L.t("Diagnostics", "ডায়াগনস্টিক"))
         .setView(body)
