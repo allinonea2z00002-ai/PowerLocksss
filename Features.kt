@@ -96,7 +96,7 @@ object Extra {
 
     /** Build number, bumped on every push — shown in Settings so the user can
      * confirm which build is installed. A String because L.num takes a String. */
-    const val BUILD_ID = "261"
+    const val BUILD_ID = "262"
 
     // ---------- extend time (never reduce) ----------
 
@@ -3876,13 +3876,13 @@ fun MainActivity.diagnosticCard(): View {
         // the dialog shows the plain summary; copying includes the full
         // technical log too, so the details are available when sent for analysis
         val summary = PowerBlockService.debugSummary
-        // Build 261: the long-press diagnostic sequences are
+        // Build 261/262: the long-press diagnostic sequences are
         // shown here in full (newest first), not only copied.
         val lpDiag = PowerBlockService.longPressDiagSeqs
             .reversed().joinToString("\n\n") { it.joinToString("\n") }
         val baseText = if (summary.isEmpty()) L.t("No log yet — open a reels app during a lock first.", "এখনো লগ নেই — আগে লক চলাকালীন রিলস অ্যাপ খুলুন।") else summary.joinToString("\n")
         val text = if (lpDiag.isEmpty()) baseText
-            else L.t("Long-press diagnostic (Build 261):", "Long-press diagnostic (Build 261):") +
+            else L.t("Long-press diagnostic (Build 262):", "Long-press diagnostic (Build 262):") +
                 "\n" + lpDiag + "\n\n" + baseText
         val detail = PowerBlockService.debugLog.joinToString("\n")
         val copyText = if (detail.isEmpty()) text else text + "\n\n--- " + L.t("Details", "বিস্তারিত") + " ---\n" + detail
@@ -4983,14 +4983,14 @@ fun MainActivity.showDiagDialog() {
     val inner = LinearLayout(this)
     inner.orientation = LinearLayout.VERTICAL
     inner.setPadding(dp(20), dp(4), dp(20), dp(4))
-    // Build 261: last two long-press diagnostic sequences at
+    // Build 261/262: last two long-press diagnostic sequences at
     // the top (newest first, each chronological), small
     // monospace so one screenshot shows both attempts.
     val lpSeqs = PowerBlockService.longPressDiagSeqs
     if (lpSeqs.isNotEmpty()) {
         inner.addView(
-            tv(L.t("Long-press diagnostic (Build 261)",
-                "Long-press diagnostic (Build 261)"),
+            tv(L.t("Long-press diagnostic (Build 262)",
+                "Long-press diagnostic (Build 262)"),
                 14f, C.mint, 1),
             lp(MATCH, WRAP, t = dp(10)))
         val lpText = tv(

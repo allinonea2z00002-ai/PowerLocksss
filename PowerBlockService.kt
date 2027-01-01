@@ -337,6 +337,13 @@ class PowerBlockService : AccessibilityService() {
     private var lastMenuIdentityLogAt = 0L
     private var lastMenuIdentityLogKey = ""
     private var lastMenuAnchorTryAt = 0L
+    // Build 262: bounded menu-geometry re-scan chain (launcher
+    // root/labels can arrive after the menu). Generation cancels
+    // a chain when the menu is decided/gone or an app opens.
+    private var menuGeoRetryGen = 0
+    private var menuGeoRetryPkg = ""
+    private var menuGeoRetryUntil = 0L
+    private var menuGeoRetryLastStartAt = 0L
     // Build 261 diagnostics-only capture state (see
     // longPressDiagSeqs): active sequence start, per-sequence
     // line budgets so content-event floods cannot fill it, a
@@ -3582,6 +3589,9 @@ class PowerBlockService : AccessibilityService() {
     }
 
     // ---------- Build 261: long-press diagnostic capture ----------
+    // Build 262: kept one more version, now also showing the
+    // GEO_OWN / GEO_OTHER / GEO_AMBIGUOUS / GEO_NONE decision
+    // with chosen label bounds + dx/dy.
     // DIAGNOSTICS ONLY. Phone evidence on Build 260: lock ON,
     // app-settings protection ON, Accessibility restarted, own
     // icon long-press still opened the menu and the block came
@@ -4329,7 +4339,13 @@ class PowerBlockService : AccessibilityService() {
         val scored = ArrayList<Pair<IconCand, Int>>()
         for (c in launcherWindowLabels()) {
             val b = c.bounds
-            if (b.width() > maxOf(pressed.width() * 12 / 5, dp(170))) {
+            // Build 262: a wide container/row (phone evidence:
+            // 607x48) is not a label and must never name the
+            // pressed icon; label-sized nodes only.
+            if (b.width() > maxOf(dp(170), pressed.width() * 4 / 3)) {
+                continue
+            }
+            if (b.height() > maxOf(dp(72), pressed.height() + dp(24))) {
                 continue
             }
             val dx = kotlin.math.abs(
@@ -4426,35 +4442,60 @@ class PowerBlockService : AccessibilityService() {
         return anchor
     }
 
-    /** Build 260 layer 4: name the icon behind a launcher menu
-     *  from the menu anchor alone (the long-click event never
-     *  arrived, or carried no identity). Only a label in the
-     *  launcher window that is UNIQUELY aligned with the anchor
-     *  - centre close to the anchor centre, vertically near the
-     *  menu, and clearly ahead of every rival label - counts.
-     *  A full-screen page, no launcher window, no aligned
-     *  label, or a near-tie is unknown: the menu opens and the
-     *  uninstall confirm / Device Admin remain the guard. */
+    /** Build 262: menu-geometry result. [identity] is non-null
+     *  only for a decided GEO_OWN / GEO_OTHER; [code] is also
+     *  GEO_AMBIGUOUS / GEO_NONE when undecided, and [detail]
+     *  carries the chosen label bounds + dx/dy for Diagnostics. */
+    private data class MenuGeo(
+        val identity: IconIdentity?, val code: String,
+        val detail: String
+    )
+
+    /** Build 262 (from Build 261 phone diagnostic): OriginOS
+     *  sent NO long-click/context/focus event for the own icon -
+     *  only window/content events and menu clicks - and the
+     *  remembered long-press identity was a stale/wrong OTHER
+     *  that vetoed the menu check, while a 607-wide container
+     *  candidate was treated as a label. So at menu detection
+     *  the pressed icon is named from menu GEOMETRY alone:
+     *  scan the launcher window labels, keep only label-sized
+     *  nodes (wide containers/rows rejected), require centre-x
+     *  alignment with the menu anchor (the icon column), prefer
+     *  a label at/below the anchor (menu above the icon: the
+     *  label sits below the menu/icon zone) over one above it,
+     *  and let only a cross-class near-tie be ambiguous.
+     *  Exact "PowerLock 2" aligned = GEO_OWN, another aligned
+     *  label = GEO_OTHER, near-tie = GEO_AMBIGUOUS (menu opens;
+     *  confirm/Device Admin guard), nothing aligned = GEO_NONE.
+     *  Remembered long-press/focus identity never decides here
+     *  and can never veto an aligned own label. */
     private fun menuAnchorIdentity(
         menuRoot: AccessibilityNodeInfo?, anchorOverride: Rect?
-    ): IconIdentity? {
+    ): MenuGeo {
         val anchor = anchorOverride
             ?: menuRoot?.let { menuAnchorBounds(it) }
-            ?: return null
+            ?: return MenuGeo(null, "GEO_NONE", "GEO_NONE anchor=none")
         if (anchor.width() <= 0 || anchor.height() <= 0) {
-            return null
+            return MenuGeo(null, "GEO_NONE", "GEO_NONE anchor=empty")
         }
         val dm = resources.displayMetrics
-        if (anchor.width() > dm.widthPixels * 17 / 20) return null
-        val tolX = maxOf(dp(56), anchor.width() * 38 / 100)
+        if (anchor.width() > dm.widthPixels * 17 / 20) {
+            return MenuGeo(null, "GEO_NONE", "GEO_NONE anchor=wide")
+        }
+        val tolX = maxOf(dp(52), anchor.width() * 45 / 100)
+        val maxLabelW = maxOf(dp(170), anchor.width() * 8 / 5)
         val scored = ArrayList<Pair<IconCand, Int>>()
         for (c in launcherWindowLabels()) {
             val b = c.bounds
+            // Label-sized only: a wide container/row carrying
+            // text is not the icon label (607x48 evidence).
+            if (b.width() > maxLabelW || b.height() > dp(72)) {
+                continue
+            }
             // A non-own label INSIDE the menu itself is a menu
             // shortcut/header word, not the icon behind the
-            // menu - it must not name (or rival) the icon. An
-            // exact own label inside the menu (app-name header)
-            // still counts as positive own identity.
+            // menu. An exact own label inside the menu (app-name
+            // header) still counts as positive own identity.
             if (!c.own &&
                 b.centerX() >= anchor.left - dp(12) &&
                 b.centerX() <= anchor.right + dp(12) &&
@@ -4464,28 +4505,178 @@ class PowerBlockService : AccessibilityService() {
             val dx = kotlin.math.abs(
                 b.centerX() - anchor.centerX())
             if (dx > tolX) continue
+            val above = b.bottom < anchor.top - dp(8)
             val vGap = when {
-                b.bottom < anchor.top -> anchor.top - b.bottom
+                above -> anchor.top - b.bottom
                 b.top > anchor.bottom -> b.top - anchor.bottom
                 else -> 0
             }
-            if (vGap > dp(190)) continue
-            scored.add(c to (dx * 2 + vGap))
+            if (above && vGap > dp(110)) continue
+            if (!above && vGap > dp(190)) continue
+            // Below/at the anchor is the expected label zone
+            // (menu above icon); a label above the menu is
+            // possible (menu below icon, label just above it)
+            // but carries a heavy penalty so a row above can
+            // never beat the aligned label below.
+            val score = dx * 2 + vGap +
+                (if (above) dp(130) else 0)
+            scored.add(c to score)
         }
-        if (scored.isEmpty()) return null
+        if (scored.isEmpty()) {
+            return MenuGeo(
+                null, "GEO_NONE",
+                "GEO_NONE anchor=" + lpDiagBounds(anchor))
+        }
         scored.sortBy { it.second }
         val best = scored[0]
-        // Uniqueness: the winner must beat every rival label
-        // (own or other) by a clear margin, so a neighbouring
-        // column's icon can never be named by mistake.
-        val rival = scored.getOrNull(1)
+        val bb = best.first.bounds
+        val detail = " b=" + lpDiagBounds(bb) +
+            " dx=" + (bb.centerX() - anchor.centerX()) +
+            " dy=" + (bb.centerY() - anchor.centerY()) +
+            " anchor=" + lpDiagBounds(anchor)
+        // Only a cross-class near-tie is ambiguous; duplicate
+        // labels of the same class never block the decision.
+        val rival = scored.firstOrNull {
+            it.first.own != best.first.own
+        }
         if (rival != null &&
-            rival.second - best.second <= dp(28)
-        ) return null
-        return IconIdentity(
-            best.first.own,
-            if (best.first.own) "PowerLock 2" else best.first.text,
-            Rect(anchor), "menu-anchor")
+            rival.second - best.second <= dp(24)
+        ) {
+            return MenuGeo(
+                null, "GEO_AMBIGUOUS",
+                "GEO_AMBIGUOUS" + detail +
+                    " rivalDx=" +
+                    (rival.first.bounds.centerX() -
+                        anchor.centerX()) +
+                    " rivalDy=" +
+                    (rival.first.bounds.centerY() -
+                        anchor.centerY()))
+        }
+        val code = if (best.first.own) "GEO_OWN" else "GEO_OTHER"
+        return MenuGeo(
+            IconIdentity(
+                best.first.own,
+                if (best.first.own) "PowerLock 2"
+                else best.first.text,
+                Rect(bb), code),
+            code, code + detail)
+    }
+
+    private fun cancelMenuGeoRetry() {
+        menuGeoRetryGen++
+        menuGeoRetryUntil = 0L
+    }
+
+    /** Build 262: bounded re-scan after a menu appears whose
+     *  geometry was undecided - the launcher root/labels can
+     *  arrive late. At most 4 scans over ~600 ms, no storm;
+     *  stops when the menu is gone or geometry decides, and
+     *  blocks as soon as GEO_OWN is seen while the menu is
+     *  still present (protection + lock re-checked). */
+    private fun scheduleMenuGeoRetry(pkg: String) {
+        if (!guardOn || !protectingOrArmed()) return
+        val now = SystemClock.uptimeMillis()
+        if (menuGeoRetryPkg == pkg && now < menuGeoRetryUntil) {
+            return
+        }
+        // One chain per menu episode: never restart within 5 s
+        // for the same launcher (the immediate geometry scan on
+        // the next menu event still runs).
+        if (menuGeoRetryPkg == pkg &&
+            now - menuGeoRetryLastStartAt < 5000
+        ) return
+        menuGeoRetryLastStartAt = now
+        val gen = ++menuGeoRetryGen
+        menuGeoRetryPkg = pkg
+        menuGeoRetryUntil = now + 750
+        fun attempt(n: Int) {
+            handler.postDelayed({
+                if (gen == menuGeoRetryGen) {
+                    menuGeoRetryStep(gen, n)
+                }
+            }, 150)
+        }
+        // Step chain is driven from menuGeoRetryStep via this
+        // holder so each step can schedule the next.
+        menuGeoRetryNext = { n -> attempt(n) }
+        attempt(1)
+    }
+
+    private var menuGeoRetryNext: ((Int) -> Unit)? = null
+
+    private fun menuGeoRetryStep(gen: Int, n: Int) {
+        if (gen != menuGeoRetryGen) return
+        if (!guardOn || !protectingOrArmed()) {
+            cancelMenuGeoRetry()
+            return
+        }
+        var foundPkg: String? = null
+        var geo: MenuGeo? = null
+        var wid = -1
+        try {
+            for (w in windows ?: emptyList()) {
+                var root: AccessibilityNodeInfo? = null
+                try {
+                    root = w.root
+                    if (root != null && foundPkg == null) {
+                        val rp = try {
+                            root.packageName?.toString()
+                        } catch (_: Exception) { null }
+                        if (rp != null &&
+                            (resolveHomePkgs().contains(rp) ||
+                                isLauncherPkg(rp)) &&
+                            (hasExactUninstallButton(root) ||
+                                hasExactAppInfoItem(root))
+                        ) {
+                            foundPkg = rp
+                            wid = rootWindowId(root)
+                            geo = menuAnchorIdentity(root, null)
+                        }
+                    }
+                } catch (_: Exception) {
+                } finally {
+                    try { root?.recycle() }
+                    catch (_: Exception) { }
+                    try { w.recycle() } catch (_: Exception) { }
+                }
+            }
+        } catch (_: Exception) { }
+        val fp = foundPkg
+        val g = geo
+        if (fp == null || g == null) {
+            cancelMenuGeoRetry()
+            lpDiagDecision(
+                "menu-geo-retry", "MENU_GONE", null,
+                "GEO_AMBIGUOUS")
+            return
+        }
+        val id = g.identity
+        if (id != null && id.own) {
+            cancelMenuGeoRetry()
+            recordLongPress(true, fp, id.bounds, g.code)
+            lastOwnIconLongPressAt = SystemClock.uptimeMillis()
+            logIdentity("menu-geo-retry", true, g.detail, fp)
+            lpDiagDecision(
+                "menu-geo-retry", "BLOCK_ATTEMPT", true, g.detail)
+            showUninstallBlock(
+                packageName, fp, wid, -1,
+                mapOf(packageName to "PowerLock 2"))
+            return
+        }
+        if (id != null && !id.own) {
+            cancelMenuGeoRetry()
+            recordLongPress(false, fp, id.bounds, g.code)
+            lpDiagDecision(
+                "menu-geo-retry", "MENU_OPEN", false, g.detail)
+            return
+        }
+        if (n < 4) {
+            menuGeoRetryNext?.invoke(n + 1)
+        } else {
+            cancelMenuGeoRetry()
+            lpDiagDecision(
+                "menu-geo-retry", "MENU_OPEN", null, g.detail)
+        }
     }
 
     /** Build 257: a node in [root] whose whole text or content
@@ -4889,6 +5080,7 @@ class PowerBlockService : AccessibilityService() {
                 lastOwnIconLongPressAt = 0L
                 clearLauncherIcon()
                 clearLongPressRecord()
+                cancelMenuGeoRetry()
             }
         }
         // Build 258: a launcher icon that gains focus / selection
@@ -5125,37 +5317,30 @@ class PowerBlockService : AccessibilityService() {
             val clickNow = SystemClock.uptimeMillis()
             if (lastOwnIconLongPressAt <= 0L ||
                 clickNow - lastOwnIconLongPressAt >= 30000) {
-                // Build 260 layer 4 at the tap itself: no own
-                // stamp (long-click event missed / unknown), but
+                // Build 262 geometry at the tap itself: no own
+                // stamp (long-click event never arrived), but
                 // the tapped menu item's bounds anchor the menu
-                // over the launcher window behind it. Only a
-                // uniquely aligned own label blocks; a fresh
-                // OTHER long-press record, an aligned other
-                // label, or ambiguity lets the tap work normally.
-                val lpOtherFresh = lastLongPressAt > 0L &&
-                    clickNow - lastLongPressAt < 15000 &&
-                    lastLongPressOwn == false
-                if (lpOtherFresh) {
-                    lpDiagDecision(
-                        "menu-tap", "MENU_TAP_OPEN_OTHER", false,
-                        lastLongPressReason)
-                    return false
-                }
+                // over the launcher window behind it. Only an
+                // aligned exact own label (GEO_OWN) blocks; the
+                // remembered long-press record - stale/wrong
+                // OTHER on the phone evidence - never vetoes
+                // geometry. GEO_OTHER / GEO_AMBIGUOUS lets the
+                // tap work normally (confirm still guards).
                 if (!resolveHomePkgs().contains(cPkg) &&
                     !isLauncherPkg(cPkg)) return false
-                val anchorId = menuAnchorIdentity(
+                val geo = menuAnchorIdentity(
                     null, eventSourceBounds(e))
+                val anchorId = geo.identity
                 logIdentity(
-                    "menu tap", anchorId?.own,
-                    anchorId?.reason ?: "none", cPkg)
+                    "menu tap", anchorId?.own, geo.detail, cPkg)
                 if (anchorId?.own != true) {
                     lpDiagDecision(
                         "menu-tap", "MENU_TAP_OPEN",
-                        anchorId?.own, anchorId?.reason ?: "none")
+                        anchorId?.own, geo.detail)
                     return false
                 }
                 recordLongPress(
-                    true, cPkg, anchorId.bounds, anchorId.reason)
+                    true, cPkg, anchorId.bounds, geo.code)
                 lastOwnIconLongPressAt = clickNow
             }
             val fromLauncher = resolveHomePkgs().contains(cPkg)
@@ -5254,6 +5439,7 @@ class PowerBlockService : AccessibilityService() {
             lastOwnIconLongPressAt = 0L
             clearLauncherIcon()
             clearLongPressRecord()
+            cancelMenuGeoRetry()
         }
         // Build 257 early menu block: POSITIVE own identity is
         // the exact own-icon long-press stamp ONLY. The old
@@ -5283,8 +5469,9 @@ class PowerBlockService : AccessibilityService() {
             (lastLongPressPkg == pkg ||
                 resolveHomePkgs().contains(pkg))
         val lpOwn = lpRecordFresh && lastLongPressOwn == true
-        val lpOther = lpRecordFresh && lastLongPressOwn == false
-        val rememberedOwnMenu = !lpOther &&
+        // Build 262: lastLongPressOwn == false is recorded for
+        // Diagnostics only; it no longer vetoes geometry.
+        val rememberedOwnMenu =
             lastLauncherIconOwn == true &&
             lastLauncherIconAt > 0L &&
             menuNow - lastLauncherIconAt < 4000 &&
@@ -5298,79 +5485,98 @@ class PowerBlockService : AccessibilityService() {
             val menuItems = hasExactUninstallButton(root) ||
                 (resolveHomePkgs().contains(pkg) &&
                     hasExactAppInfoItem(root))
-            if (menuItems &&
+            val launcherMenu = menuItems &&
+                (resolveHomePkgs().contains(pkg) ||
+                    isLauncherPkg(pkg))
+            if (launcherMenu) {
+                // Build 262 geometry-first: name the pressed
+                // icon from the menu anchor over the launcher
+                // window labels. The remembered long-press /
+                // focus record never decides and a stale OTHER
+                // never vetoes an aligned own label (phone
+                // evidence: no long-click event at all, stale
+                // OTHER veto, 607-wide container candidate).
+                // GEO_OWN blocks, GEO_OTHER opens, ambiguous /
+                // none opens unless a FRESH own record is
+                // corroborated by the anchor column, and a
+                // bounded re-scan (~600 ms) catches late
+                // launcher labels while the menu stays up.
+                if (menuNow - lastMenuAnchorTryAt < 200) {
+                    scheduleMenuGeoRetry(pkg)
+                } else {
+                    lastMenuAnchorTryAt = menuNow
+                    val geo = menuAnchorIdentity(root, null)
+                    val anchorId = geo.identity
+                    val logKey = geo.code + "|" + pkg
+                    if (logKey != lastMenuIdentityLogKey ||
+                        menuNow - lastMenuIdentityLogAt >= 5000
+                    ) {
+                        lastMenuIdentityLogKey = logKey
+                        lastMenuIdentityLogAt = menuNow
+                        logIdentity(
+                            "menu", anchorId?.own, geo.detail, pkg)
+                    }
+                    if (anchorId != null && anchorId.own) {
+                        cancelMenuGeoRetry()
+                        hitPkg = packageName
+                        lastOwnIconLongPressAt = menuNow
+                        recordLongPress(
+                            true, pkg, anchorId.bounds, geo.code)
+                        lpDiagDecision(
+                            "menu", "BLOCK_ATTEMPT", true,
+                            geo.detail)
+                    } else if (anchorId != null && !anchorId.own) {
+                        cancelMenuGeoRetry()
+                        lastOwnIconLongPressAt = 0L
+                        recordLongPress(
+                            false, pkg, anchorId.bounds, geo.code)
+                        lpDiagDecision(
+                            "menu", "MENU_OPEN", false, geo.detail)
+                    } else {
+                        // Undecided geometry: a fresh own
+                        // long-press/focus record counts only
+                        // when its bounds sit in the anchor
+                        // column (corroborated); otherwise the
+                        // menu opens and the bounded re-scan
+                        // runs. Ambiguous never blocks all.
+                        val anchor = menuAnchorBounds(root)
+                        val corroborated = anchor != null &&
+                            ((lpOwn || recentOwnLongPress) &&
+                                iconBoundsMatch(
+                                    lastLongPressBounds, anchor) ||
+                                rememberedOwnMenu &&
+                                    iconBoundsMatch(
+                                        lastLauncherIconBounds,
+                                        anchor))
+                        if (corroborated) {
+                            cancelMenuGeoRetry()
+                            hitPkg = packageName
+                            lastOwnIconLongPressAt = menuNow
+                            lpDiagDecision(
+                                "menu", "BLOCK_ATTEMPT", true,
+                                geo.detail + "+LP_OWN_CORROB")
+                        } else {
+                            lpDiagDecision(
+                                "menu", "MENU_OPEN", null,
+                                geo.detail)
+                            scheduleMenuGeoRetry(pkg)
+                        }
+                    }
+                }
+            } else if (menuItems &&
                 (recentOwnLongPress || lpOwn || rememberedOwnMenu)
             ) {
+                // Non-launcher menu context (installer /
+                // Settings): no launcher geometry exists, the
+                // fresh own stamp decides as before.
                 hitPkg = packageName
-                // Build 258: stamp the fallback hit so the App
-                // info tap / confirm that follows stays guarded.
                 lastOwnIconLongPressAt = menuNow
                 val reason = when {
                     lpOwn -> lastLongPressReason
                     rememberedOwnMenu -> "remembered-focus"
                     else -> "bounded"
                 }
-                val logKey = "own|$reason|$pkg"
-                if (logKey != lastMenuIdentityLogKey ||
-                    menuNow - lastMenuIdentityLogAt >= 5000
-                ) {
-                    lastMenuIdentityLogKey = logKey
-                    lastMenuIdentityLogAt = menuNow
-                    logIdentity("menu", true, reason, pkg)
-                }
                 lpDiagDecision("menu", "BLOCK_ATTEMPT", true, reason)
-            } else if (menuItems && lpOther) {
-                // Build 261 diagnostics only: menu opens because
-                // the last long-press was positively another app.
-                lpDiagDecision(
-                    "menu", "MENU_OPEN_OTHER", false,
-                    lastLongPressReason)
-            } else if (menuItems && !lpOther &&
-                (resolveHomePkgs().contains(pkg) ||
-                    isLauncherPkg(pkg))
-            ) {
-                // Build 260 layer 4: no usable long-press record
-                // (event never arrived, or unknown) - name the
-                // icon from the menu anchor over the launcher
-                // window behind the menu. Only a uniquely
-                // aligned exact own label blocks; aligned other
-                // or ambiguity = unknown/other, menu opens, and
-                // the uninstall confirm / Device Admin guard.
-                // Launcher menus only: a Settings/App-info page
-                // is a full page, never an anchor over Home.
-                // Bounded retry rate while a menu animates in;
-                // the rescan/recheck paths revisit a static menu.
-                if (menuNow - lastMenuAnchorTryAt < 200) {
-                    // fall through to the confirm scans below
-                } else {
-                lastMenuAnchorTryAt = menuNow
-                val anchorId = menuAnchorIdentity(root, null)
-                val logKey = (anchorId?.own?.toString() ?: "null") +
-                    "|" + (anchorId?.reason ?: "none") + "|" + pkg
-                if (logKey != lastMenuIdentityLogKey ||
-                    menuNow - lastMenuIdentityLogAt >= 5000
-                ) {
-                    lastMenuIdentityLogKey = logKey
-                    lastMenuIdentityLogAt = menuNow
-                    logIdentity(
-                        "menu", anchorId?.own,
-                        anchorId?.reason ?: "none", pkg)
-                }
-                lpDiagDecision(
-                    "menu",
-                    if (anchorId?.own == true) "BLOCK_ATTEMPT"
-                    else "MENU_OPEN",
-                    anchorId?.own, anchorId?.reason ?: "none")
-                if (anchorId != null) {
-                    recordLongPress(
-                        anchorId.own, pkg, anchorId.bounds,
-                        anchorId.reason)
-                    if (anchorId.own) {
-                        hitPkg = packageName
-                        lastOwnIconLongPressAt = menuNow
-                    }
-                }
-                }
             } else if (!menuItems &&
                 (recentOwnLongPress || lpOwn || rememberedOwnMenu) &&
                 resolveHomePkgs().contains(pkg)
