@@ -96,7 +96,7 @@ object Extra {
 
     /** Build number, bumped on every push — shown in Settings so the user can
      * confirm which build is installed. A String because L.num takes a String. */
-    const val BUILD_ID = "258"
+    const val BUILD_ID = "259"
 
     // ---------- extend time (never reduce) ----------
 
@@ -321,7 +321,7 @@ object Extra {
         }
     }
 
-    // ---------- uninstall protection (instant, no lock needed) ----------
+    // ---------- uninstall protection (instant while lock/armed) ----------
 
     /** Apps whose uninstall is blocked instantly (comma-separated packages in settings). */
     fun uninstallProtectApps(ctx: Context): Set<String> {
@@ -2769,10 +2769,11 @@ fun MainActivity.uninstallBlockCard(): View {
     return c
 }
 
-// UI: uninstall protection for other apps (Settings) — instant, no lock needed.
-// Pick the apps; if someone tries to uninstall one of them, the uninstall
-// dialog is blocked the moment it appears (the service watches the
-// installer, not the lock). This is separate from the device-admin
+// UI: uninstall protection for other apps (Settings) — instant while a
+// lock is protecting/armed (Build 259: no lock, no confirm block).
+// Pick the apps; if someone tries to uninstall one of them during a
+// lock, the uninstall dialog is blocked the moment it appears. This is
+// separate from the device-admin
 // uninstall block above, which only protects PowerLock 2 itself.
 fun MainActivity.uninstallProtectCard(): View {
     val c = card()
@@ -2780,8 +2781,8 @@ fun MainActivity.uninstallProtectCard(): View {
     c.addView(
         tv(
             L.t(
-                "If someone tries to uninstall a protected app, it is blocked instantly — no lock needed.",
-                "সুরক্ষিত অ্যাপ আনইনস্টল করতে গেলে সাথে সাথে ব্লক হবে — লক লাগবে না।"
+                "During a lock, if someone tries to uninstall a protected app, it is blocked instantly. With no lock, uninstall works normally.",
+                "লক চলাকালীন সুরক্ষিত অ্যাপ আনইনস্টল করতে গেলে সাথে সাথে ব্লক হবে। লক না থাকলে আনইনস্টল স্বাভাবিকভাবে হবে।"
             ),
             12f, C.muted
         ),

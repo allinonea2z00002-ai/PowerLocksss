@@ -270,8 +270,9 @@ class PowerBlockService : AccessibilityService() {
     private var lastCheckedUrl = ""
     private var lastSiteOverlayAt = 0L
     private var lastSiteOverlayDomain = ""
-    // Uninstall protection: apps whose uninstall dialog is blocked instantly,
-    // lock or no lock. Labels are cached and rebuilt when the list changes,
+    // Uninstall protection: apps whose uninstall dialog is blocked instantly
+    // while a lock is protecting/armed (Build 259: lock OFF and not armed =
+    // no confirm block, own app included). Labels are cached and rebuilt when the list changes,
     // or when the cache is older than 60 s (build 153).
     private var uninstallProtectPkgs: Set<String> = emptySet()
     private var uninstallProtectLabels: Map<String, String> = emptyMap()
@@ -326,8 +327,9 @@ class PowerBlockService : AccessibilityService() {
     private var lastPlayStoreProtectedPkg: String? = null
     private var lastPlayStoreProtectedAt = 0L
     // DNS change block (build 108): the phone's Private DNS is the Kahf
-    // Guard filter — changing it would bypass the website block. Always-on,
-    // like uninstall protection (no lock needed). Toggle: "dns_guard".
+    // Guard filter — changing it would bypass the website block. Always-on
+    // (no lock needed; Build 259 made uninstall lock-gated, DNS is not).
+    // Toggle: "dns_guard".
     private var dnsGuardOn = true
     private var lastDnsBlock = 0L
     private var userGuardOn = true
@@ -460,8 +462,9 @@ class PowerBlockService : AccessibilityService() {
                 if (gen != calmGen) return
                 // Lock ended during the block: release at once,
                 // no Home press. (A calm block that started
-                // with no lock - own uninstall is always-on -
-                // still runs its full fixed 30 s.)
+                // armed-only still runs its full fixed 30 s;
+                // Build 259: no calm uninstall block starts
+                // with no lock protecting/armed at all.)
                 if (calmWasProtecting && !protecting()) {
                     calmUntil = 0L
                     calmPkg = null
@@ -798,7 +801,10 @@ class PowerBlockService : AccessibilityService() {
                 // innocent focused pane.
                 val dialogState = if (labels.isEmpty()) -1
                     else uninstallDialogFocusState(labels)
-                if (dialogState >= 0 && uninstallBackTries < 50 &&
+                // Build 259: if the lock ended under the dialog,
+                // stop pressing Back - lock OFF = confirm free.
+                if (dialogState >= 0 && protectingOrArmed() &&
+                    uninstallBackTries < 50 &&
                     SystemClock.uptimeMillis() < uninstallBackDeadline
                 ) {
                     uninstallBackTries++
@@ -831,7 +837,10 @@ class PowerBlockService : AccessibilityService() {
             if (blockHideScheduledGen != blockOverlayGen) return
             try {
                 val labels = uninstallProtectLabels()
-                val stillThere = labels.isNotEmpty() && isUninstallDialogShowing(labels)
+                // Build 259: lock ended = do not keep the screen
+                // over the confirm; pop below instead.
+                val stillThere = protectingOrArmed() &&
+                    labels.isNotEmpty() && isUninstallDialogShowing(labels)
                 if (stillThere && SystemClock.uptimeMillis() < uninstallHideDeadline) {
                     handler.postDelayed(this, 500)
                 } else if (stillThere) {
@@ -1122,7 +1131,8 @@ class PowerBlockService : AccessibilityService() {
         when (guard) {
             "rescan" -> {
                 // Verification edges (item 3): no protecting gate -
-                // the always-on guards (uninstall/DNS/user) and
+                // the always-on guards (DNS/user; uninstall gates
+                // itself since Build 259) and
                 // daily limits gate themselves inside the rescan,
                 // and a guard pop with no lock running still needs
                 // its re-check.
@@ -1433,7 +1443,8 @@ class PowerBlockService : AccessibilityService() {
             scheduleRescanForeground()
         }
         // Lock end uncovers whatever static page was under the
-        // block screen: always-on guards (uninstall/DNS/user) and
+        // block screen: always-on guards (DNS/user; uninstall
+        // no longer re-blocks lock-off since Build 259) and
         // a daily-limit app must re-check at once, not wait for
         // an event/ticker that may never come on a static screen.
         if (lockJustEnded) {
@@ -1745,15 +1756,16 @@ class PowerBlockService : AccessibilityService() {
                 !((pkg.contains("telecom") || pkg.contains("incall")) &&
                     isSystemApp(pkg))
             ) return
-            // Uninstall protection: runs before the lock-gated routing below —
-            // a protected app's uninstall must be blocked instantly even with
-            // no lock running.
+            // Uninstall protection: runs before the lock-gated routing below
+            // so a protected app's uninstall confirm is blocked instantly
+            // during a lock/armed session (Build 259 gate inside: lock OFF
+            // and not armed = no confirm block; identity logging still runs).
             // Build 237: a hit already showed the block screen;
             // running every later guard on this event only delays
             // the Back-repeat loop.
             if (onUninstallAttempt(e)) return
-            // DNS change block (build 108): always-on, like uninstall
-            // protection — changing Private DNS would bypass the filter.
+            // DNS change block (build 108): always-on — changing
+            // Private DNS would bypass the filter.
             onDnsGuard(e)
             // Guest user block (build 111): always-on, like DNS — a Guest
             // profile has no PowerLock, so switching to it bypasses every block.
@@ -3780,7 +3792,11 @@ class PowerBlockService : AccessibilityService() {
     }
 
     /**
-     * Uninstall protection (instant, no lock needed): the installer — or a
+     * Uninstall protection (instant while protecting/armed; Build 259:
+     * lock OFF and not armed = no confirm block at all, own app and
+     * user-listed apps alike, whatever the app-settings toggle says;
+     * lock ON + toggle OFF still blocks the final confirm): the
+     * installer — or a
      * system screen such as App info — is showing an uninstall confirmation
      * for a protected app: a real clickable "Uninstall" button plus the
      * dialog title naming the app (Uninstall "BlockP"?). The block fires the
@@ -3914,8 +3930,9 @@ class PowerBlockService : AccessibilityService() {
             // Build 247: early block only while the "Protect app
             // settings" toggle is ON and a lock is protecting/
             // armed, and only from the launcher icon. Toggle OFF:
-            // menu opens, App info reachable, own uninstall
-            // confirm still blocks below.
+            // menu opens, App info reachable; during the lock the
+            // own uninstall confirm still blocks below (Build
+            // 259: with no lock protecting/armed it does not).
             if (guardOn && protectingOrArmed() && fromLauncher) {
                 return showUninstallBlock(
                     packageName, lpPkg, guardWindowId(e, null), -1,
@@ -3974,6 +3991,23 @@ class PowerBlockService : AccessibilityService() {
         if (type != AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED &&
             type != AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED
         ) return false
+        // Build 259 gate: the window scan below is every confirm
+        // entry point (launcher menu/drag, Play Store page and
+        // generic confirm, installer/Settings title-named and
+        // generic confirm, OEM/manager confirm, synthetic
+        // rescan/recheck). None of it blocks with no lock
+        // protecting/armed. The long-press/menu-tap paths above
+        // already required guardOn + protectingOrArmed, and
+        // showUninstallBlock re-checks this gate centrally.
+        // Identity remembering/logging above stays, so lock-on
+        // behaviour is unchanged; the remembered Store page is
+        // dropped so a page seen lock-off can never stamp a
+        // later confirm for a different app.
+        if (!protectingOrArmed()) {
+            lastPlayStoreProtectedPkg = null
+            lastPlayStoreProtectedAt = 0L
+            return false
+        }
         // Never scan our own screens: an uninstall is confirmed in the launcher
         // or the installer, never inside PowerLocksss. Scanning our own huge
         // Settings tree on every scroll event is what made scrolling stutter
@@ -4043,7 +4077,8 @@ class PowerBlockService : AccessibilityService() {
         // icon, so "powerlock" in the collected window text
         // blocked every app's long-press menu. Unknown menu
         // identity = menu opens; own confirm/Device Admin guard.
-        // Toggle OFF: menu/App info open, confirm still blocks.
+        // Toggle OFF: menu/App info open, confirm still blocks
+        // during the lock (Build 259: never with no lock).
         // Build 258 fallback: the long-press event itself was
         // missed/unknown, but the own icon was positively
         // identified on a focus/selected/click event seconds
@@ -4286,6 +4321,16 @@ class PowerBlockService : AccessibilityService() {
         target: String, pkg: String, wid: Int, dialogWindowId: Int,
         labels: Map<String, String>
     ): Boolean {
+        // Build 259 central gate: EVERY uninstall block (own
+        // long-press/menu tap/drag, own or user-listed confirm
+        // from any dialog scan) requires a lock protecting or
+        // an armed location session. Lock OFF + not armed = no
+        // block, whatever the app-settings toggle says. The
+        // toggle still only decides the EARLY menu/App-info
+        // block: lock ON + toggle OFF reaches here from the
+        // confirm scan and blocks; lock ON + toggle ON blocks
+        // early exactly as before.
+        if (!protectingOrArmed()) return false
         val now = SystemClock.uptimeMillis()
         // 200 ms dedup (was 1000 ms): a fast re-tap must be blocked too.
         // Batch 2 (item 3): a dedup drop is rechecked after the
@@ -4298,7 +4343,8 @@ class PowerBlockService : AccessibilityService() {
         }
         lastUninstallBlock = now
         // Build 251: OWN uninstall (menu, App info tap, confirm
-        // dialog - protection ON or OFF) gets the calm screen:
+        // dialog - protection ON or OFF, lock protecting/armed
+        // per Build 259) gets the calm screen:
         // 30 s countdown, touch blocked, then one Home. No Back,
         // no repeat. Other protected apps keep the fast path.
         if (target == packageName) {
@@ -4352,8 +4398,8 @@ class PowerBlockService : AccessibilityService() {
      * the Private DNS settings page — or the Wi-Fi static-IP DNS fields —
      * block it and go Back. The phone's Private DNS is the Kahf Guard
      * filter; changing it to Off/Automatic (or another hostname) would
-     * bypass the website block. Always-on, like uninstall protection
-     * (no lock needed). Toggle: "dns_guard" in Settings.
+     * bypass the website block. Always-on (no lock needed).
+     * Toggle: "dns_guard" in Settings.
      */
     /** Batch 1 (item 10): language-independent Private DNS detail
      *  shape - the acronym DNS stays Latin in Hindi/Arabic Settings,
