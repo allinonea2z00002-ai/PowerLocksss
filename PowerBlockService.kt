@@ -344,6 +344,29 @@ class PowerBlockService : AccessibilityService() {
     private var menuGeoRetryPkg = ""
     private var menuGeoRetryUntil = 0L
     private var menuGeoRetryLastStartAt = 0L
+    // Build 263: learned own-icon cell (persisted in settings
+    // prefs, so it survives service/app restart). Phone evidence
+    // on Build 262: OriginOS sent no long-click, menu geometry
+    // was GEO_AMBIGUOUS and the own label was not a usable
+    // candidate, so the menu opened lock+guard ON. The cell is
+    // learned two ways, neither gated by guard/lock (teach first,
+    // then test): (a) a launcher click immediately followed by
+    // our own app coming to the foreground - the clicked node
+    // bounds are the own cell, updated every time; (b) the exact
+    // own label node seen alone (one distinct position) in the
+    // launcher window. Menu anchor adjacent/aligned to this
+    // cell = own, unless a clearly aligned other label's icon
+    // is clearly nearer the anchor.
+    private var learnedOwnCell: Rect? = null
+    private var learnedOwnCellPkg = ""
+    private var learnedOwnCellSrc = ""
+    private var learnedOwnCellScreenW = 0
+    private var learnedOwnCellScreenH = 0
+    private var learnedOwnCellLoaded = false
+    private var pendingOwnCellClick: Rect? = null
+    private var pendingOwnCellClickPkg = ""
+    private var pendingOwnCellClickAt = 0L
+    private var lastOwnLabelScanAt = 0L
     // Build 261 diagnostics-only capture state (see
     // longPressDiagSeqs): active sequence start, per-sequence
     // line budgets so content-event floods cannot fill it, a
@@ -3515,6 +3538,11 @@ class PowerBlockService : AccessibilityService() {
         lastLauncherIconAt = SystemClock.uptimeMillis()
         lastLauncherIconPkg = pkg
         lastLauncherIconBounds = Rect(id.bounds)
+        // Build 263: a positively identified own icon (focus /
+        // click / long-press, bounded or spatial identity) is
+        // also a learned-cell sighting. Cell-size gate inside
+        // learnOwnCell rejects rows/containers.
+        if (id.own) learnOwnCell(id.bounds, pkg, "icon-identity")
     }
 
     private fun clearLauncherIcon() {
@@ -3588,10 +3616,207 @@ class PowerBlockService : AccessibilityService() {
         lastLongPressReason = ""
     }
 
+    // ---------- Build 263: learned own-icon cell ----------
+
+    /** A bounds that could be one launcher icon cell or its
+     *  label: never a full-width row/container (drawer list row,
+     *  wide text container), never a widget. */
+    private fun ownCellPlausible(b: Rect?): Boolean {
+        if (b == null || b.width() <= 0 || b.height() <= 0) {
+            return false
+        }
+        val dm = resources.displayMetrics
+        if (b.centerX() !in 0..dm.widthPixels ||
+            b.centerY() !in 0..dm.heightPixels) return false
+        if (b.width() !in dp(20)..dp(240)) return false
+        if (b.height() !in dp(12)..dp(280)) return false
+        if (b.width() > dp(170) && b.height() < dp(40)) {
+            return false
+        }
+        return true
+    }
+
+    private fun loadLearnedOwnCell(): Rect? {
+        if (!learnedOwnCellLoaded) {
+            learnedOwnCellLoaded = true
+            try {
+                val p = Store.settings(this)
+                val l = Store.safeInt(p, "own_cell_l", -1)
+                val t = Store.safeInt(p, "own_cell_t", -1)
+                val r = Store.safeInt(p, "own_cell_r", -1)
+                val b = Store.safeInt(p, "own_cell_b", -1)
+                if (r > l && b > t) {
+                    val cell = Rect(l, t, r, b)
+                    if (ownCellPlausible(cell)) {
+                        learnedOwnCell = cell
+                        learnedOwnCellPkg = Store.safeString(
+                            p, "own_cell_pkg", "") ?: ""
+                        learnedOwnCellSrc = Store.safeString(
+                            p, "own_cell_src", "") ?: ""
+                        learnedOwnCellScreenW = Store.safeInt(
+                            p, "own_cell_sw", 0)
+                        learnedOwnCellScreenH = Store.safeInt(
+                            p, "own_cell_sh", 0)
+                    }
+                }
+            } catch (_: Exception) { }
+        }
+        return learnedOwnCell
+    }
+
+    /** Persist [bounds] as the own cell. [force] (click-open
+     *  teach) updates every time; label/identity sightings only
+     *  write when the position actually moved, so home-screen
+     *  scans cannot flood prefs. */
+    private fun learnOwnCell(
+        bounds: Rect?, pkg: String, src: String,
+        force: Boolean = false
+    ) {
+        if (!ownCellPlausible(bounds) || pkg.isEmpty()) return
+        val b = bounds!!
+        val cur = loadLearnedOwnCell()
+        val same = cur != null &&
+            kotlin.math.abs(cur.centerX() - b.centerX()) <= dp(4) &&
+            kotlin.math.abs(cur.centerY() - b.centerY()) <= dp(4) &&
+            kotlin.math.abs(cur.width() - b.width()) <= dp(8) &&
+            kotlin.math.abs(cur.height() - b.height()) <= dp(8) &&
+            learnedOwnCellPkg == pkg
+        if (same && !force) return
+        learnedOwnCell = Rect(b)
+        learnedOwnCellPkg = pkg
+        learnedOwnCellSrc = src
+        val dm = resources.displayMetrics
+        learnedOwnCellScreenW = dm.widthPixels
+        learnedOwnCellScreenH = dm.heightPixels
+        try {
+            Store.settings(this).edit()
+                .putInt("own_cell_l", b.left)
+                .putInt("own_cell_t", b.top)
+                .putInt("own_cell_r", b.right)
+                .putInt("own_cell_b", b.bottom)
+                .putString("own_cell_pkg", pkg)
+                .putString("own_cell_src", src)
+                .putInt("own_cell_sw", dm.widthPixels)
+                .putInt("own_cell_sh", dm.heightPixels)
+                .putLong("own_cell_at",
+                    System.currentTimeMillis())
+                .apply()
+        } catch (_: Exception) { }
+        try {
+            debugLog.add(
+                "own-cell learned src=" + src + " cell=" +
+                    lpDiagBounds(b) + " pkg=" + pkg)
+            while (debugLog.size > 60) debugLog.removeAt(0)
+        } catch (_: Exception) { }
+    }
+
+    /** Learn from the exact own label node in the launcher
+     *  window, only when it sits at ONE distinct position
+     *  (dock + home copies, or a wide container, never teach a
+     *  guessed position - the click-open teach decides then). */
+    private fun learnOwnCellFromLabels(
+        labels: List<IconCand>, pkg: String?
+    ) {
+        if (pkg.isNullOrEmpty()) return
+        val distinct = ArrayList<IconCand>()
+        for (c in labels) {
+            if (!c.own) continue
+            val b = c.bounds
+            if (b.width() !in dp(20)..dp(220) ||
+                b.height() !in dp(12)..dp(80)) continue
+            if (b.width() > dp(170) && b.height() < dp(40)) {
+                continue
+            }
+            val dup = distinct.any {
+                kotlin.math.abs(it.bounds.centerX() -
+                    b.centerX()) <= dp(24) &&
+                    kotlin.math.abs(it.bounds.centerY() -
+                        b.centerY()) <= dp(24)
+            }
+            if (!dup) distinct.add(c)
+        }
+        if (distinct.size == 1) {
+            learnOwnCell(distinct[0].bounds, pkg, "own-label")
+        }
+    }
+
+    /** Throttled own-label scan when the launcher comes to the
+     *  front, so the cell is learned before any menu, lock or
+     *  no lock. */
+    private fun maybeLearnOwnLabel(pkg: String) {
+        val now = SystemClock.uptimeMillis()
+        if (now - lastOwnLabelScanAt < 2000) return
+        lastOwnLabelScanAt = now
+        learnOwnCellFromLabels(launcherWindowLabels(), pkg)
+    }
+
+    /** A launcher click that may be opening our own app: keep
+     *  its bounds briefly. A positively-other icon never arms
+     *  the teach; own/unknown does, and only our own app
+     *  reaching the foreground right after confirms it. */
+    private fun noteLauncherClickForOwnCell(
+        bounds: Rect?, pkg: String, identityOwn: Boolean?
+    ) {
+        if (identityOwn == false || !ownCellPlausible(bounds)) {
+            pendingOwnCellClick = null
+            pendingOwnCellClickPkg = ""
+            pendingOwnCellClickAt = 0L
+            return
+        }
+        pendingOwnCellClick = Rect(bounds!!)
+        pendingOwnCellClickPkg = pkg
+        pendingOwnCellClickAt = SystemClock.uptimeMillis()
+    }
+
+    /** Foreground confirmation for the click teach: own package
+     *  window-state within 3 s of the launcher click persists
+     *  the clicked bounds (updated every teach). Any other
+     *  ordinary app reaching the foreground first cancels it;
+     *  launcher/SystemUI transients keep it inside the window. */
+    private fun onForegroundForOwnCell(pkg: String) {
+        if (pkg == packageName) {
+            val pending = pendingOwnCellClick
+            val age = SystemClock.uptimeMillis() -
+                pendingOwnCellClickAt
+            if (pending != null && age in 0L..3000L) {
+                learnOwnCell(
+                    pending, pendingOwnCellClickPkg,
+                    "click-open", force = true)
+            }
+            pendingOwnCellClick = null
+            pendingOwnCellClickPkg = ""
+            pendingOwnCellClickAt = 0L
+            return
+        }
+        if (pendingOwnCellClick == null) return
+        if (isLauncherPkg(pkg) ||
+            resolveHomePkgs().contains(pkg) ||
+            pkg.contains("systemui")) return
+        pendingOwnCellClick = null
+        pendingOwnCellClickPkg = ""
+        pendingOwnCellClickAt = 0L
+    }
+
+    /** Diagnostic fragment: learned cell present or not, its
+     *  bounds/source, and the anchor delta from its centre. */
+    private fun learnedCellDiag(anchor: Rect?): String {
+        val cell = loadLearnedOwnCell()
+            ?: return " learned=N"
+        val delta = if (anchor != null &&
+            anchor.width() > 0 && anchor.height() > 0) {
+            " adx=" + (anchor.centerX() - cell.centerX()) +
+                " ady=" + (anchor.centerY() - cell.centerY())
+        } else " adx=na ady=na"
+        return " learned=Y cell=" + lpDiagBounds(cell) +
+            " src=" + learnedOwnCellSrc + delta
+    }
+
     // ---------- Build 261: long-press diagnostic capture ----------
-    // Build 262: kept one more version, now also showing the
-    // GEO_OWN / GEO_OTHER / GEO_AMBIGUOUS / GEO_NONE decision
-    // with chosen label bounds + dx/dy.
+    // Build 262/263: kept, now also showing the LEARNED_OWN /
+    // GEO_OWN / GEO_OTHER / OWN_PRESENT_FALLBACK /
+    // GEO_AMBIGUOUS / GEO_NONE decision with chosen label
+    // bounds + dx/dy, learned cell present or not, the anchor
+    // delta (adx/ady) and the decision reason.
     // DIAGNOSTICS ONLY. Phone evidence on Build 260: lock ON,
     // app-settings protection ON, Accessibility restarted, own
     // icon long-press still opened the menu and the block came
@@ -3975,7 +4200,7 @@ class PowerBlockService : AccessibilityService() {
                     " guard=" + if (guardOn) "ON" else "OFF" +
                     " lock=" +
                     if (protectingOrArmed()) "ON" else "OFF" +
-                    " ===")
+                    learnedCellDiag(null) + " ===")
             // Launcher events just before this sequence (focus /
             // click / window-state within 8 s), oldest first.
             val pre = lpDiagPre.filter { now - it.first in 1L..7999L }
@@ -4020,7 +4245,8 @@ class PowerBlockService : AccessibilityService() {
                         catch (_: Exception) { null }, 48) +
                     " rootCls=" + lpDiagShort(
                         try { root.className?.toString() }
-                        catch (_: Exception) { null }, 60))
+                        catch (_: Exception) { null }, 60) +
+                    learnedCellDiag(anchor))
             if (anchor != null) {
                 val labels = launcherWindowLabels()
                 val near = labels.sortedBy {
@@ -4451,41 +4677,64 @@ class PowerBlockService : AccessibilityService() {
         val detail: String
     )
 
-    /** Build 262 (from Build 261 phone diagnostic): OriginOS
-     *  sent NO long-click/context/focus event for the own icon -
-     *  only window/content events and menu clicks - and the
-     *  remembered long-press identity was a stale/wrong OTHER
-     *  that vetoed the menu check, while a 607-wide container
-     *  candidate was treated as a label. So at menu detection
-     *  the pressed icon is named from menu GEOMETRY alone:
-     *  scan the launcher window labels, keep only label-sized
-     *  nodes (wide containers/rows rejected), require centre-x
-     *  alignment with the menu anchor (the icon column), prefer
-     *  a label at/below the anchor (menu above the icon: the
-     *  label sits below the menu/icon zone) over one above it,
-     *  and let only a cross-class near-tie be ambiguous.
-     *  Exact "PowerLock 2" aligned = GEO_OWN, another aligned
-     *  label = GEO_OTHER, near-tie = GEO_AMBIGUOUS (menu opens;
-     *  confirm/Device Admin guard), nothing aligned = GEO_NONE.
-     *  Remembered long-press/focus identity never decides here
-     *  and can never veto an aligned own label. */
+    /** Build 262 geometry, Build 263 learned cell (from the
+     *  Build 262 phone result: no long-click, GEO_AMBIGUOUS,
+     *  own label not a usable candidate, menu opened lock+guard
+     *  ON). Decision order at menu detection:
+     *  1. LEARNED_OWN - menu anchor adjacent/aligned to the
+     *     learned own cell (centre-x within a column tolerance,
+     *     menu above/below/overlapping the cell): block at
+     *     once, unless a clearly aligned other label's implied
+     *     icon is clearly nearer the anchor than the learned
+     *     icon (same-column neighbour below/above), which is
+     *     GEO_OTHER and opens.
+     *  2. GEO_OWN / GEO_OTHER - the Build 262 label geometry:
+     *     label-sized nodes only, centre-x aligned with the
+     *     anchor, below/at preferred over above, cross-class
+     *     near-tie ambiguous.
+     *  3. OWN_PRESENT_FALLBACK - geometry ambiguous/none, the
+     *     exact own label is present on the launcher page near
+     *     the anchor, and NO clearly aligned other candidate
+     *     exists: block. Narrow on purpose - a clearly aligned
+     *     other label always opens, and an own label far from
+     *     the anchor never blocks another app's menu.
+     *  4. GEO_AMBIGUOUS / GEO_NONE - menu opens; the bounded
+     *     re-scan, the final confirm and Device Admin guard.
+     *  Every detail carries learned=Y/N, the cell, the anchor
+     *  delta (adx/ady) and the decision reason code. */
     private fun menuAnchorIdentity(
-        menuRoot: AccessibilityNodeInfo?, anchorOverride: Rect?
+        menuRoot: AccessibilityNodeInfo?, anchorOverride: Rect?,
+        menuPkg: String? = null
     ): MenuGeo {
         val anchor = anchorOverride
             ?: menuRoot?.let { menuAnchorBounds(it) }
-            ?: return MenuGeo(null, "GEO_NONE", "GEO_NONE anchor=none")
+            ?: return MenuGeo(
+                null, "GEO_NONE",
+                "GEO_NONE anchor=none reason=GEO_NONE" +
+                    learnedCellDiag(null))
         if (anchor.width() <= 0 || anchor.height() <= 0) {
-            return MenuGeo(null, "GEO_NONE", "GEO_NONE anchor=empty")
+            return MenuGeo(
+                null, "GEO_NONE",
+                "GEO_NONE anchor=empty reason=GEO_NONE" +
+                    learnedCellDiag(anchor))
         }
         val dm = resources.displayMetrics
         if (anchor.width() > dm.widthPixels * 17 / 20) {
-            return MenuGeo(null, "GEO_NONE", "GEO_NONE anchor=wide")
+            return MenuGeo(
+                null, "GEO_NONE",
+                "GEO_NONE anchor=wide reason=GEO_NONE" +
+                    learnedCellDiag(anchor))
         }
+        val labels = launcherWindowLabels()
+        // Build 263: an exact own label at one distinct
+        // position in this launcher window teaches/refreshes
+        // the cell even while a menu is up - its position is
+        // the own icon's wherever the menu came from.
+        learnOwnCellFromLabels(labels, menuPkg)
         val tolX = maxOf(dp(52), anchor.width() * 45 / 100)
         val maxLabelW = maxOf(dp(170), anchor.width() * 8 / 5)
         val scored = ArrayList<Pair<IconCand, Int>>()
-        for (c in launcherWindowLabels()) {
+        for (c in labels) {
             val b = c.bounds
             // Label-sized only: a wide container/row carrying
             // text is not the icon label (607x48 evidence).
@@ -4522,44 +4771,190 @@ class PowerBlockService : AccessibilityService() {
                 (if (above) dp(130) else 0)
             scored.add(c to score)
         }
-        if (scored.isEmpty()) {
-            return MenuGeo(
-                null, "GEO_NONE",
-                "GEO_NONE anchor=" + lpDiagBounds(anchor))
-        }
         scored.sortBy { it.second }
-        val best = scored[0]
-        val bb = best.first.bounds
-        val detail = " b=" + lpDiagBounds(bb) +
-            " dx=" + (bb.centerX() - anchor.centerX()) +
-            " dy=" + (bb.centerY() - anchor.centerY()) +
-            " anchor=" + lpDiagBounds(anchor)
-        // Only a cross-class near-tie is ambiguous; duplicate
-        // labels of the same class never block the decision.
-        val rival = scored.firstOrNull {
-            it.first.own != best.first.own
+        val best = scored.firstOrNull()
+        val rival = if (best == null) null else scored
+            .firstOrNull { it.first.own != best.first.own }
+        val geoCode = when {
+            best == null -> "GEO_NONE"
+            rival != null &&
+                rival.second - best.second <= dp(24) ->
+                "GEO_AMBIGUOUS"
+            best.first.own -> "GEO_OWN"
+            else -> "GEO_OTHER"
         }
-        if (rival != null &&
-            rival.second - best.second <= dp(24)
-        ) {
+        val bestDetail = if (best == null) ""
+        else " b=" + lpDiagBounds(best.first.bounds) +
+            " dx=" + (best.first.bounds.centerX() -
+                anchor.centerX()) +
+            " dy=" + (best.first.bounds.centerY() -
+                anchor.centerY())
+        val baseDetail = " geo=" + geoCode + bestDetail +
+            " anchor=" + lpDiagBounds(anchor) +
+            learnedCellDiag(anchor)
+        // Clearly aligned other: the best other candidate sits
+        // in the anchor column close to the menu, the way the
+        // pressed icon's own label would. Such a menu opens
+        // unless the learned cell is nearer still (below).
+        val bestOther = scored.firstOrNull { !it.first.own }
+        var clearOther = false
+        var otherIconDist = Int.MAX_VALUE
+        if (bestOther != null) {
+            val ob = bestOther.first.bounds
+            val odx = kotlin.math.abs(
+                ob.centerX() - anchor.centerX())
+            val oAbove = ob.bottom < anchor.top - dp(8)
+            val oVGap = when {
+                oAbove -> anchor.top - ob.bottom
+                ob.top > anchor.bottom -> ob.top - anchor.bottom
+                else -> 0
+            }
+            clearOther = odx <= dp(52) && oVGap <= dp(160)
+            // Implied icon centre: label under its icon, unless
+            // the candidate is cell-sized itself.
+            val oIconY = if (ob.height() > dp(60)) ob.centerY()
+                else ob.centerY() - dp(48)
+            otherIconDist = odx * 2 + kotlin.math.abs(
+                anchor.centerY() - oIconY)
+        }
+        // Learned-cell alignment: same column as the anchor
+        // (tolerance capped below a column pitch so the
+        // neighbouring column never matches), menu above,
+        // below or overlapping the cell, same launcher and
+        // same screen size as when it was learned.
+        val cell = loadLearnedOwnCell()
+        if (cell != null) {
+            val screenOk = learnedOwnCellScreenW == 0 ||
+                (kotlin.math.abs(learnedOwnCellScreenW -
+                    dm.widthPixels) <= dp(40) &&
+                    kotlin.math.abs(learnedOwnCellScreenH -
+                        dm.heightPixels) <= dp(40))
+            val pkgOk = learnedOwnCellPkg.isEmpty() ||
+                menuPkg == null ||
+                learnedOwnCellPkg == menuPkg ||
+                (resolveHomePkgs().contains(learnedOwnCellPkg) &&
+                    resolveHomePkgs().contains(menuPkg))
+            val adx = kotlin.math.abs(
+                anchor.centerX() - cell.centerX())
+            val tolLearnX = maxOf(
+                dp(36), minOf(dp(64), cell.width() * 55 / 100))
+            val anchorAboveCell = anchor.bottom < cell.top
+            val vGapLearn = when {
+                anchorAboveCell -> cell.top - anchor.bottom
+                anchor.top > cell.bottom ->
+                    anchor.top - cell.bottom
+                else -> 0
+            }
+            val vGapMax = if (anchorAboveCell) dp(190)
+                else dp(120)
+            val learnedIconY =
+                if (learnedOwnCellSrc == "own-label" &&
+                    cell.height() <= dp(60)) {
+                    cell.centerY() - dp(48)
+                } else cell.centerY()
+            val learnedIconDist = adx * 2 + kotlin.math.abs(
+                anchor.centerY() - learnedIconY)
+            val learnedAligned = screenOk && pkgOk &&
+                adx <= tolLearnX && vGapLearn <= vGapMax &&
+                kotlin.math.abs(anchor.centerY() -
+                    learnedIconY) <= dp(210)
+            if (learnedAligned) {
+                if (clearOther && bestOther != null &&
+                    otherIconDist + dp(24) < learnedIconDist
+                ) {
+                    // Clearly aligned other icon, clearly
+                    // nearer the menu than the learned cell:
+                    // another app's menu, it opens.
+                    return MenuGeo(
+                        IconIdentity(
+                            false, bestOther.first.text,
+                            Rect(bestOther.first.bounds),
+                            "GEO_OTHER"),
+                        "GEO_OTHER",
+                        "GEO_OTHER reason=clear-other-nearer" +
+                            baseDetail)
+                }
+                return MenuGeo(
+                    IconIdentity(
+                        true, "PowerLock 2", Rect(cell),
+                        "LEARNED_OWN"),
+                    "LEARNED_OWN",
+                    "LEARNED_OWN reason=learned-cell-aligned" +
+                        baseDetail)
+            }
+        }
+        if (geoCode == "GEO_OWN" && best != null) {
             return MenuGeo(
-                null, "GEO_AMBIGUOUS",
-                "GEO_AMBIGUOUS" + detail +
-                    " rivalDx=" +
-                    (rival.first.bounds.centerX() -
-                        anchor.centerX()) +
-                    " rivalDy=" +
-                    (rival.first.bounds.centerY() -
-                        anchor.centerY()))
+                IconIdentity(
+                    true, "PowerLock 2",
+                    Rect(best.first.bounds), "GEO_OWN"),
+                "GEO_OWN",
+                "GEO_OWN reason=aligned-own-label" + baseDetail)
         }
-        val code = if (best.first.own) "GEO_OWN" else "GEO_OTHER"
+        if (geoCode == "GEO_OTHER" && best != null) {
+            return MenuGeo(
+                IconIdentity(
+                    false, best.first.text,
+                    Rect(best.first.bounds), "GEO_OTHER"),
+                "GEO_OTHER",
+                "GEO_OTHER reason=aligned-other-label" +
+                    baseDetail)
+        }
+        // Ambiguous/none narrow fallback: exact own label
+        // present on the launcher page near the anchor (outside
+        // the menu itself) and no clearly aligned other
+        // candidate. The own label far away, or any clearly
+        // aligned other label, keeps the menu open.
+        val ownPresent = labels
+            .filter {
+                it.own &&
+                    it.bounds.width() in dp(20)..dp(220) &&
+                    it.bounds.height() in dp(12)..dp(80) &&
+                    !(it.bounds.centerX() >=
+                        anchor.left - dp(12) &&
+                        it.bounds.centerX() <=
+                        anchor.right + dp(12) &&
+                        it.bounds.centerY() >=
+                        anchor.top - dp(12) &&
+                        it.bounds.centerY() <=
+                        anchor.bottom + dp(12))
+            }
+            .minByOrNull {
+                kotlin.math.abs(it.bounds.centerX() -
+                    anchor.centerX()) +
+                    kotlin.math.abs(it.bounds.centerY() -
+                        anchor.centerY())
+            }
+        if (ownPresent != null && !clearOther) {
+            val odx = kotlin.math.abs(
+                ownPresent.bounds.centerX() - anchor.centerX())
+            val ody = kotlin.math.abs(
+                ownPresent.bounds.centerY() - anchor.centerY())
+            if (odx <= dp(110) && ody <= dp(280)) {
+                return MenuGeo(
+                    IconIdentity(
+                        true, "PowerLock 2",
+                        Rect(ownPresent.bounds),
+                        "OWN_PRESENT_FALLBACK"),
+                    "OWN_PRESENT_FALLBACK",
+                    "OWN_PRESENT_FALLBACK" +
+                        " reason=own-present-no-clear-other" +
+                        " ownB=" +
+                        lpDiagBounds(ownPresent.bounds) +
+                        baseDetail)
+            }
+        }
         return MenuGeo(
-            IconIdentity(
-                best.first.own,
-                if (best.first.own) "PowerLock 2"
-                else best.first.text,
-                Rect(bb), code),
-            code, code + detail)
+            null, geoCode,
+            geoCode + " reason=undecided" + baseDetail +
+                if (rival != null) {
+                    " rivalDx=" +
+                        (rival.first.bounds.centerX() -
+                            anchor.centerX()) +
+                        " rivalDy=" +
+                        (rival.first.bounds.centerY() -
+                            anchor.centerY())
+                } else "")
     }
 
     private fun cancelMenuGeoRetry() {
@@ -4630,7 +5025,7 @@ class PowerBlockService : AccessibilityService() {
                         ) {
                             foundPkg = rp
                             wid = rootWindowId(root)
-                            geo = menuAnchorIdentity(root, null)
+                            geo = menuAnchorIdentity(root, null, rp)
                         }
                     }
                 } catch (_: Exception) {
@@ -5059,6 +5454,25 @@ class PowerBlockService : AccessibilityService() {
         // (and start a MENU-ONLY sequence if a menu appears
         // with no long-click). Read-only, routing unchanged.
         lpDiagObserve(e)
+        // Build 263 teach hooks, deliberately BEFORE every
+        // guard/lock gate below: opening our own app from its
+        // home icon (lock OFF, protection either way) is how
+        // the own cell is learned, and returning to the
+        // launcher refreshes it from the exact own label.
+        if (rootOverride == null &&
+            type == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED
+        ) {
+            val fgPkg2 = e.packageName?.toString()
+            if (fgPkg2 != null) {
+                onForegroundForOwnCell(fgPkg2)
+                if (fgPkg2 != packageName &&
+                    (isLauncherPkg(fgPkg2) ||
+                        resolveHomePkgs().contains(fgPkg2))
+                ) {
+                    maybeLearnOwnLabel(fgPkg2)
+                }
+            }
+        }
         // Build 258: opening any ordinary app (own included)
         // ends the own-icon stamp and the remembered launcher
         // identity - neither may leak into a later menu. The
@@ -5298,13 +5712,25 @@ class PowerBlockService : AccessibilityService() {
             val uninstallTap = parts.any { isUninstallExactText(it) }
             val appInfoTap = parts.any { isAppInfoExactText(it) }
             if (!uninstallTap && !appInfoTap) {
-                if (isLauncherPkg(cPkg)) {
-                    iconIdentityFromEvent(e, cPkg)?.let {
-                        rememberLauncherIcon(it, cPkg)
-                        if (!it.own) lastOwnIconLongPressAt = 0L
-                        if (it.own) logIdentity(
-                            "icon click", true, it.reason, cPkg)
+                if (isLauncherPkg(cPkg) ||
+                    resolveHomePkgs().contains(cPkg)
+                ) {
+                    val clickId = iconIdentityFromEvent(e, cPkg)
+                    if (clickId != null) {
+                        rememberLauncherIcon(clickId, cPkg)
+                        if (!clickId.own) {
+                            lastOwnIconLongPressAt = 0L
+                        }
+                        if (clickId.own) logIdentity(
+                            "icon click", true,
+                            clickId.reason, cPkg)
                     }
+                    // Build 263 teach: arm the clicked bounds;
+                    // our own app reaching the foreground right
+                    // after confirms this was the own cell. A
+                    // positively-other icon never arms it.
+                    noteLauncherClickForOwnCell(
+                        eventSourceBounds(e), cPkg, clickId?.own)
                 }
                 return false
             }
@@ -5317,19 +5743,19 @@ class PowerBlockService : AccessibilityService() {
             val clickNow = SystemClock.uptimeMillis()
             if (lastOwnIconLongPressAt <= 0L ||
                 clickNow - lastOwnIconLongPressAt >= 30000) {
-                // Build 262 geometry at the tap itself: no own
-                // stamp (long-click event never arrived), but
-                // the tapped menu item's bounds anchor the menu
-                // over the launcher window behind it. Only an
-                // aligned exact own label (GEO_OWN) blocks; the
-                // remembered long-press record - stale/wrong
-                // OTHER on the phone evidence - never vetoes
-                // geometry. GEO_OTHER / GEO_AMBIGUOUS lets the
-                // tap work normally (confirm still guards).
+                // Build 262/263 at the tap itself: no own stamp
+                // (long-click event never arrived), but the
+                // tapped menu item's bounds anchor the menu over
+                // the launcher window behind it. LEARNED_OWN /
+                // GEO_OWN / OWN_PRESENT_FALLBACK blocks; a
+                // clearly aligned other label (GEO_OTHER) or
+                // undecided geometry lets the tap work normally
+                // (confirm still guards). The remembered
+                // long-press record never vetoes this.
                 if (!resolveHomePkgs().contains(cPkg) &&
                     !isLauncherPkg(cPkg)) return false
                 val geo = menuAnchorIdentity(
-                    null, eventSourceBounds(e))
+                    null, eventSourceBounds(e), cPkg)
                 val anchorId = geo.identity
                 logIdentity(
                     "menu tap", anchorId?.own, geo.detail, cPkg)
@@ -5489,23 +5915,27 @@ class PowerBlockService : AccessibilityService() {
                 (resolveHomePkgs().contains(pkg) ||
                     isLauncherPkg(pkg))
             if (launcherMenu) {
-                // Build 262 geometry-first: name the pressed
-                // icon from the menu anchor over the launcher
-                // window labels. The remembered long-press /
-                // focus record never decides and a stale OTHER
-                // never vetoes an aligned own label (phone
-                // evidence: no long-click event at all, stale
-                // OTHER veto, 607-wide container candidate).
-                // GEO_OWN blocks, GEO_OTHER opens, ambiguous /
-                // none opens unless a FRESH own record is
+                // Build 263 learned-cell first, then geometry:
+                // anchor adjacent/aligned to the learned own
+                // cell blocks at once (LEARNED_OWN); a clearly
+                // aligned other label opens (GEO_OTHER); aligned
+                // own label blocks (GEO_OWN); ambiguous/none
+                // with the own label present near the anchor
+                // and no clearly aligned other blocks
+                // (OWN_PRESENT_FALLBACK); otherwise the menu
+                // opens unless a FRESH own record is
                 // corroborated by the anchor column, and a
                 // bounded re-scan (~600 ms) catches late
-                // launcher labels while the menu stays up.
+                // launcher labels while the menu stays up. The
+                // remembered long-press/focus record never
+                // vetoes any of this. Protection OFF / lock OFF
+                // never reach here (guard+lock gate above), so
+                // the menu opens normally then.
                 if (menuNow - lastMenuAnchorTryAt < 200) {
                     scheduleMenuGeoRetry(pkg)
                 } else {
                     lastMenuAnchorTryAt = menuNow
-                    val geo = menuAnchorIdentity(root, null)
+                    val geo = menuAnchorIdentity(root, null, pkg)
                     val anchorId = geo.identity
                     val logKey = geo.code + "|" + pkg
                     if (logKey != lastMenuIdentityLogKey ||
