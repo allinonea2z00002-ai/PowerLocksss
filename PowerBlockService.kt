@@ -78,8 +78,6 @@ class PowerBlockService : AccessibilityService() {
          * in the Diagnostic card so it reads simply. Capped at 60 lines. */
         val debugSummary = mutableListOf<String>()
 
-        // Build 264: long-press diagnostic sequences removed with
-        // the whole long-press identity system (icon hide instead).
     }
 
     private val handler = Handler(Looper.getMainLooper())
@@ -283,11 +281,41 @@ class PowerBlockService : AccessibilityService() {
     // forever — the set never changed, so the cache never rebuilt.
     private var uninstallProtectLabelsBuiltAt = 0L
     private var lastUninstallBlock = 0L
-    // Build 264: the whole long-press identity / learned-cell /
-    // long-press-diagnostic system is removed. While a lock is
-    // protecting the launcher icon is hidden instead (IconHide);
-    // the final uninstall confirm, the App-info guard and Device
-    // Admin remain the walls, exactly as before.
+    // Build 245 (phone report): launcher long-press on the PowerLock
+    // icon -> Uninstall, fast, during a lock, succeeded. The menu
+    // sheet names no app (icon + items only) and the confirm dialog
+    // is generic, so neither old gate could name the target. Stamp
+    // the long-press on our own icon; a launcher Uninstall item /
+    // drag zone / generic confirm shortly after is ours.
+    private var lastOwnIconLongPressAt = 0L
+    // Build 258: last launcher icon identity seen on a focus /
+    // selected / accessibility-focus / click / long-press event,
+    // with its bounds and time. Build 257 read only the
+    // long-press source node and its direct children, so on
+    // OriginOS (label as a SIBLING of the icon node, or a
+    // decorated content description) the own icon read as
+    // unknown and its menu opened - block only at the final
+    // uninstall confirm. The remembered identity is used only
+    // when a menu/long-press follows within a short window and
+    // the bounds match the same icon; another icon's identity,
+    // an unknown long-press elsewhere, or opening any ordinary
+    // app clears/replaces it. Never a whole-screen name search.
+    private var lastLauncherIconOwn: Boolean? = null
+    private var lastLauncherIconLabel = ""
+    private var lastLauncherIconAt = 0L
+    private var lastLauncherIconPkg = ""
+    private var lastLauncherIconBounds: Rect? = null
+    // Build 257: the early menu/App-info block is OWN-ONLY and
+    // needs POSITIVE own identity (exact "PowerLock 2" label or
+    // com.powerlock.app in the long-press event/source). The old
+    // protected-icon stamp (Build 246) plus name-in-window checks
+    // blocked ANY app's long-press menu: the launcher window
+    // behind the menu still shows the PowerLock 2 icon, so
+    // collectVisibleText contained "powerlock" for every menu,
+    // and a stale own stamp was never cleared by another icon's
+    // long-press. Other/unknown identity now clears the stamp
+    // and the menu opens normally; the own uninstall confirm
+    // dialog and Device Admin still guard.
     // Stamp of the last positively identified own Accessibility
     // page, so a generic "Turn off this service?" dialog right
     // after it still blocks, while another service's dialog
@@ -1273,10 +1301,6 @@ class PowerBlockService : AccessibilityService() {
             handler.postDelayed(rescanRunnable, 1500)
             Store.kickService(this)
             Scheduler.onAlarm(this)
-            // Build 264: service (re)connect is an icon restore
-            // point; also drop the removed learned-cell data once.
-            IconHide.clearLearnedCell(this)
-            IconHide.sync(this)
             handler.removeCallbacks(limitTicker)
             handler.postDelayed(limitTicker, 30_000)
         } catch (e: Exception) {
@@ -1396,11 +1420,6 @@ class PowerBlockService : AccessibilityService() {
         if (siteListChanged) resetSiteCheckDedup()
         lastSiteUrlOnState = siteUrlOn
         lastSiteKwOnState = siteKwOn
-        // Build 264: icon hidden exactly while protecting (armed
-        // does not hide it). readState runs on every lock-pref
-        // write and on service connect, so engage/end/expiry all
-        // land here; apply() writes only when the state differs.
-        IconHide.apply(this, nowProtecting)
         val lockJustEnded = lastProtectingState && !nowProtecting
         lastLockActive = active
         lastLockStart = start
@@ -1740,7 +1759,7 @@ class PowerBlockService : AccessibilityService() {
             // Uninstall protection: runs before the lock-gated routing below
             // so a protected app's uninstall confirm is blocked instantly
             // during a lock/armed session (Build 259 gate inside: lock OFF
-            // and not armed = no confirm block).
+            // and not armed = no confirm block; identity logging still runs).
             // Build 237: a hit already showed the block screen;
             // running every later guard on this event only delays
             // the Back-repeat loop.
@@ -2984,6 +3003,19 @@ class PowerBlockService : AccessibilityService() {
             t == "إلغاء التثبيت" || t == "إلغاء تثبيت" || t == "حذف"
     }
 
+    /** Build 246: exact launcher-menu "App info" item texts.
+     *  Exact only, like the Uninstall gate - a page merely
+     *  mentioning app info never matches. */
+    private fun isAppInfoExactText(text: String): Boolean {
+        val t = text.trim()
+        return t.equals("App info", ignoreCase = true) ||
+            t.equals("Application info", ignoreCase = true) ||
+            t == "অ্যাপের তথ্য" || t == "অ্যাপ তথ্য" ||
+            t == "ऐप जानकारी" || t == "ऐप की जानकारी" ||
+            t == "एप्लिकेशन जानकारी" ||
+            t == "معلومات التطبيق" || t == "معلومات حول التطبيق"
+    }
+
     private fun isCancelExactText(text: String): Boolean {
         val t = text.trim()
         return t.equals("Cancel", ignoreCase = true) || t == "বাতিল" ||
@@ -3119,13 +3151,292 @@ class PowerBlockService : AccessibilityService() {
         return ownLabel.isNotBlank() && t.equals(ownLabel, ignoreCase = true)
     }
 
-    // Kept from the removed identity block: the overlay builders
-    // below use this exact dp conversion.
+    /** Build 258: own identity inside ONE bounded part (an icon
+     *  label / content description from the long-pressed item
+     *  itself, never a whole window). Exact label/package, the
+     *  exact label on a boundary with punctuation or a state /
+     *  uninstall word after it ("PowerLock 2, On" - decorated
+     *  launcher descriptions), or an own view-id. "PowerLock 2
+     *  Pro" (another app) still never counts. */
+    private fun ownIdentityInPart(text: String): Boolean {
+        val t = text.trim()
+        if (t.isEmpty()) return false
+        if (isOwnIdentityText(t)) return true
+        if (t.startsWith("$packageName:") ||
+            t.startsWith("$packageName/")) return true
+        return rawContainsOwnLabel(t)
+    }
+
+    /** Build 258: one bounded label candidate near an icon. */
+    private data class IconCand(
+        val text: String, val bounds: Rect,
+        val dist: Int, val own: Boolean
+    )
+
+    /** Build 258: the positively identified icon an event came
+     *  from - own, or another app's exact label. */
+    private data class IconIdentity(
+        val own: Boolean, val label: String, val bounds: Rect
+    )
+
+    private fun nodeBounds(n: AccessibilityNodeInfo): Rect {
+        val r = Rect()
+        try { n.getBoundsInScreen(r) } catch (_: Exception) { }
+        return r
+    }
+
+    private fun rectGap(a: Rect, b: Rect): Int {
+        val dx = maxOf(0, maxOf(a.left - b.right, b.left - a.right))
+        val dy = maxOf(0, maxOf(a.top - b.bottom, b.top - a.bottom))
+        return dx + dy
+    }
+
+    /** Build 258: menu/action words are never an icon label, so
+     *  focus/click on a menu item cannot stamp a false identity. */
+    private fun isMenuWordPart(text: String): Boolean {
+        val t = text.trim()
+        if (isUninstallExactText(t) || isAppInfoExactText(t) ||
+            isCancelExactText(t)) return true
+        val norm = normaliseName(t)
+        val words = listOf(
+            "remove", "delete", "open", "share", "edit", "rename",
+            "select", "more", "details", "widgets", "wallpaper",
+            "settings", "home", "back", "ok", "yes", "no",
+            "new", "beta", "paused", "disabled", "enabled",
+            "on", "off",
+            normaliseName("সরান"), normaliseName("মুছুন"),
+            normaliseName("খুলুন"), normaliseName("শেয়ার"),
+            normaliseName("সেটিংস"), normaliseName("হোম"))
+        return words.contains(norm)
+    }
+
+    private fun labelLikePart(text: String): Boolean {
+        val t = text.trim()
+        if (t.length !in 1..48) return false
+        if (!t.any { it.isLetter() }) return false
+        if (isMenuWordPart(t)) return false
+        return true
+    }
+
+    /** Build 258: collect label candidates from ONE bounded
+     *  subtree (the source node, or one item container): depth
+     *  and node budget capped, each candidate carries its bounds
+     *  and its gap distance from the source bounds. */
+    private fun collectIconCands(
+        node: AccessibilityNodeInfo, src: Rect, srcValid: Boolean,
+        depth: Int, budget: IntArray, out: ArrayList<IconCand>
+    ) {
+        if (budget[0] <= 0) return
+        budget[0]--
+        try {
+            val b = nodeBounds(node)
+            val dist = if (srcValid && b.width() > 0 && b.height() > 0)
+                rectGap(src, b) else 0
+            val nodePkg = try {
+                node.packageName?.toString()
+            } catch (_: Exception) { null }
+            if (nodePkg == packageName) {
+                out.add(IconCand("PowerLock 2", b, dist, true))
+            }
+            val viewId = try {
+                node.viewIdResourceName
+            } catch (_: Exception) { null }
+            if (viewId != null && ownIdentityInPart(viewId)) {
+                out.add(IconCand("PowerLock 2", b, dist, true))
+            }
+            val parts = listOfNotNull(
+                try { node.text?.toString() } catch (_: Exception) { null },
+                try {
+                    node.contentDescription?.toString()
+                } catch (_: Exception) { null })
+            for (part in parts) {
+                val t = part.trim()
+                if (t.isEmpty()) continue
+                if (ownIdentityInPart(t)) {
+                    out.add(IconCand(t, b, dist, true))
+                } else if (labelLikePart(t)) {
+                    out.add(IconCand(t, b, dist, false))
+                }
+            }
+            if (depth >= 3) return
+            var ci = 0
+            val count = try { node.childCount } catch (_: Exception) { 0 }
+            while (ci < count && ci < 24 && budget[0] > 0) {
+                var child: AccessibilityNodeInfo? = null
+                try {
+                    child = node.getChild(ci)
+                    if (child != null) {
+                        collectIconCands(
+                            child, src, srcValid, depth + 1, budget, out)
+                    }
+                } catch (_: Exception) {
+                } finally {
+                    try { child?.recycle() } catch (_: Exception) { }
+                }
+                ci++
+            }
+        } catch (_: Exception) { }
+    }
+
+    /** Build 258: positive identity of the icon/item an event
+     *  came from, or null when unknown. Sources, all bounded to
+     *  the item itself: the event text/content description, the
+     *  source node and its descendants, then ancestors one level
+     *  at a time ONLY while the ancestor is still one item
+     *  container (few children, cell/row sized, never a
+     *  scrollable grid/page - that is the whole home screen and
+     *  searching it blocked every app's menu in Build 256).
+     *  The label NEAREST the source bounds decides, inside a
+     *  proximity gate, so a dock row or a neighbouring icon's
+     *  label can never name this icon. Other label = other app;
+     *  no label = unknown. */
+    private fun iconIdentityFromEvent(
+        e: AccessibilityEvent
+    ): IconIdentity? {
+        val cands = ArrayList<IconCand>()
+        var src: AccessibilityNodeInfo? = null
+        val ancestors = ArrayList<AccessibilityNodeInfo>()
+        try {
+            src = try { e.source } catch (_: Exception) { null }
+            val srcBounds = if (src != null) nodeBounds(src) else Rect()
+            val srcValid = srcBounds.width() > 0 && srcBounds.height() > 0
+            // Event parts come from the source itself: distance 0.
+            val eventParts = ArrayList<String>()
+            for (t in e.text) eventParts.add(t.toString())
+            e.contentDescription?.let { eventParts.add(it.toString()) }
+            for (part in eventParts) {
+                val t = part.trim()
+                if (t.isEmpty()) continue
+                if (ownIdentityInPart(t)) {
+                    cands.add(IconCand(t, srcBounds, 0, true))
+                } else if (labelLikePart(t)) {
+                    cands.add(IconCand(t, srcBounds, 0, false))
+                }
+            }
+            if (src != null) {
+                collectIconCands(
+                    src, srcBounds, srcValid, 0, intArrayOf(48), cands)
+                // Always read the first ancestor when it is a
+                // single item container (the label may be a
+                // sibling of the icon node); climb further only
+                // while no label found yet, and only through
+                // item-sized containers.
+                val dm = resources.displayMetrics
+                var level = 0
+                var cur: AccessibilityNodeInfo = src
+                while ((level == 0 || cands.isEmpty()) && level < 3) {
+                    val parent = try {
+                        cur.parent
+                    } catch (_: Exception) { null } ?: break
+                    ancestors.add(parent)
+                    cur = parent
+                    level++
+                    val cls = try {
+                        parent.className?.toString() ?: ""
+                    } catch (_: Exception) { "" }
+                    if (cls.contains("RecyclerView") ||
+                        cls.contains("GridView") ||
+                        cls.contains("ListView") ||
+                        cls.contains("ScrollView") ||
+                        cls.contains("ViewPager")) break
+                    val childCount = try {
+                        parent.childCount
+                    } catch (_: Exception) { 0 }
+                    if (childCount !in 1..10) break
+                    val pb = nodeBounds(parent)
+                    if (pb.width() <= 0 || pb.height() <= 0) break
+                    val cellLike = pb.width() <= dm.widthPixels * 3 / 5 &&
+                        pb.height() <= dm.heightPixels * 2 / 5
+                    val rowLike = pb.height() <= dm.heightPixels / 5 &&
+                        pb.width() <= dm.widthPixels
+                    if (!cellLike && !rowLike) break
+                    collectIconCands(
+                        parent, srcBounds, srcValid, 0,
+                        intArrayOf(64), cands)
+                }
+            }
+            if (cands.isEmpty()) return null
+            // Dedupe by normalised label, keeping the nearest.
+            val best = LinkedHashMap<String, IconCand>()
+            for (c in cands) {
+                val key = normaliseName(c.text)
+                val old = best[key]
+                if (old == null || c.dist < old.dist) best[key] = c
+            }
+            val sorted = best.values.sortedWith(
+                compareBy<IconCand> { it.dist }
+                    .thenByDescending { it.own })
+            val nearest = sorted[0]
+            // Proximity gate: the deciding label must sit on or
+            // beside the pressed icon, not on a neighbour.
+            if (srcValid) {
+                val gate = maxOf(
+                    srcBounds.width(), srcBounds.height(),
+                    (64 * dmDensity()).toInt())
+                if (nearest.dist > gate) return null
+            }
+            val bounds = if (srcValid) srcBounds else nearest.bounds
+            return IconIdentity(nearest.own, nearest.text, bounds)
+        } catch (_: Exception) {
+            return null
+        } finally {
+            for (a in ancestors) {
+                try { a.recycle() } catch (_: Exception) { }
+            }
+            try { src?.recycle() } catch (_: Exception) { }
+        }
+    }
+
     private fun dmDensity(): Float = try {
         resources.displayMetrics.density
     } catch (_: Exception) { 2f }
 
-    private fun dp(v: Int): Int = (v * dmDensity()).toInt()
+    private fun eventSourceBounds(e: AccessibilityEvent): Rect? {
+        var src: AccessibilityNodeInfo? = null
+        return try {
+            src = e.source
+            if (src == null) null else {
+                val b = nodeBounds(src)
+                if (b.width() > 0 && b.height() > 0) b else null
+            }
+        } catch (_: Exception) {
+            null
+        } finally {
+            try { src?.recycle() } catch (_: Exception) { }
+        }
+    }
+
+    /** Build 258: same-icon bounds match for a remembered
+     *  identity - centres close (icon node vs label node vs
+     *  whole cell of the SAME item), a neighbouring icon's
+     *  centre is a full cell pitch away and never matches. */
+    private fun iconBoundsMatch(a: Rect?, b: Rect?): Boolean {
+        if (a == null || b == null) return false
+        if (a.width() <= 0 || a.height() <= 0 ||
+            b.width() <= 0 || b.height() <= 0) return false
+        val dx = kotlin.math.abs(a.centerX() - b.centerX())
+        val dy = kotlin.math.abs(a.centerY() - b.centerY())
+        val gate = maxOf(
+            (56 * dmDensity()).toInt(),
+            maxOf(a.width(), b.width()) * 3 / 5)
+        return dx <= gate && dy <= gate
+    }
+
+    private fun rememberLauncherIcon(id: IconIdentity, pkg: String) {
+        lastLauncherIconOwn = id.own
+        lastLauncherIconLabel = id.label
+        lastLauncherIconAt = SystemClock.uptimeMillis()
+        lastLauncherIconPkg = pkg
+        lastLauncherIconBounds = Rect(id.bounds)
+    }
+
+    private fun clearLauncherIcon() {
+        lastLauncherIconOwn = null
+        lastLauncherIconLabel = ""
+        lastLauncherIconAt = 0L
+        lastLauncherIconPkg = ""
+        lastLauncherIconBounds = null
+    }
 
     /** Build 257: a node in [root] whose whole text or content
      *  description is exactly [label]. Targeted search only;
@@ -3338,6 +3649,54 @@ class PowerBlockService : AccessibilityService() {
      *  a full question), plus a real exact Uninstall/OK/Yes button.
      *  The title node is length-capped so a long article/chat text
      *  naming both cannot count. */
+    /** Build 245: an exact clickable Uninstall item/button in
+     *  [root], targeted search only (fast path). */
+    private fun hasExactUninstallButton(root: AccessibilityNodeInfo): Boolean {
+        for (word in listOf("Uninstall", "আনইনস্টল", "अनइंस्टॉल", "إلغاء", "حذف")) {
+            val nodes = try {
+                root.findAccessibilityNodeInfosByText(word)
+            } catch (_: Exception) { continue }
+            for (n in nodes) {
+                try {
+                    val texts = ArrayList<String>()
+                    n.text?.toString()?.trim()?.let { texts.add(it) }
+                    n.contentDescription?.toString()?.trim()?.let { texts.add(it) }
+                    if (texts.any { isUninstallExactText(it) } &&
+                        nodeClickableLike(n)) return true
+                } catch (_: Exception) {
+                } finally {
+                    try { n.recycle() } catch (_: Exception) { }
+                }
+            }
+        }
+        return false
+    }
+
+    /** Build 246: an exact clickable "App info" menu item in
+     *  [root], targeted search only (fast path, same shape as
+     *  hasExactUninstallButton). */
+    private fun hasExactAppInfoItem(root: AccessibilityNodeInfo): Boolean {
+        for (word in listOf("App info", "অ্যাপের তথ্য", "ऐप जानकारी",
+            "معلومات التطبيق")) {
+            val nodes = try {
+                root.findAccessibilityNodeInfosByText(word)
+            } catch (_: Exception) { continue }
+            for (n in nodes) {
+                try {
+                    val texts = ArrayList<String>()
+                    n.text?.toString()?.trim()?.let { texts.add(it) }
+                    n.contentDescription?.toString()?.trim()?.let { texts.add(it) }
+                    if (texts.any { isAppInfoExactText(it) } &&
+                        nodeClickableLike(n)) return true
+                } catch (_: Exception) {
+                } finally {
+                    try { n.recycle() } catch (_: Exception) { }
+                }
+            }
+        }
+        return false
+    }
+
     private fun findUninstallTarget(root: AccessibilityNodeInfo, labels: Map<String, String>): String? {
         var buttonFound = false
         var hitPkg: String? = null
@@ -3454,24 +3813,196 @@ class PowerBlockService : AccessibilityService() {
         force: Boolean = false
     ): Boolean {
         val type = e.eventType
-        // Build 264: no long-press / focus / click identity any
-        // more - the icon is hidden while protecting, so there is
-        // no own-icon menu to guess at. Only window events reach
-        // the confirm scan below; every other app's menu, App info
-        // and uninstall stay fully normal, and our own final
-        // uninstall confirm still blocks during a lock.
+        // Build 258: opening any ordinary app (own included)
+        // ends the own-icon stamp and the remembered launcher
+        // identity - neither may leak into a later menu. The
+        // menu flow itself (launcher / Settings / installer /
+        // Store / SystemUI transients) keeps them. Synthetic
+        // rescan events (rootOverride) never clear.
+        if (rootOverride == null &&
+            type == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED
+        ) {
+            val fgPkg = e.packageName?.toString()
+            if (fgPkg != null &&
+                !resolveHomePkgs().contains(fgPkg) &&
+                !fgPkg.contains("settings") &&
+                !fgPkg.contains("packageinstaller") &&
+                !fgPkg.contains("installer") &&
+                !fgPkg.contains("systemui") &&
+                fgPkg != "com.android.vending"
+            ) {
+                lastOwnIconLongPressAt = 0L
+                clearLauncherIcon()
+            }
+        }
+        // Build 258: a launcher icon that gains focus / selection
+        // / accessibility focus right before its menu may carry
+        // the label the long-press event itself hides. Remember
+        // the bounded identity (own or other) with bounds+time;
+        // it is only ever used for a menu/long-press that follows
+        // within seconds on the same icon. Menu items carry no
+        // label identity, so focusing one clears nothing.
+        if (type == AccessibilityEvent.TYPE_VIEW_FOCUSED ||
+            type == AccessibilityEvent.TYPE_VIEW_SELECTED ||
+            type == AccessibilityEvent.TYPE_VIEW_ACCESSIBILITY_FOCUSED
+        ) {
+            val fPkg = e.packageName?.toString() ?: return false
+            if (fPkg == packageName || !isLauncherPkg(fPkg)) return false
+            iconIdentityFromEvent(e)?.let {
+                rememberLauncherIcon(it, fPkg)
+                if (!it.own) lastOwnIconLongPressAt = 0L
+            }
+            return false
+        }
+        // Build 258: long-press identity must be POSITIVE and
+        // OWN-ONLY, but read from the whole bounded item: event
+        // text/description, source node, its descendants, and
+        // same-item-container siblings (the label beside the
+        // icon on OriginOS), nearest label to the pressed bounds
+        // deciding - never the whole home screen (Build 256
+        // blocked every app that way; Build 257 read only the
+        // source+children exactly, so the own icon read unknown
+        // and its menu opened). Other label = that app's menu
+        // opens normally. Unknown = menu opens too, unless the
+        // remembered identity from seconds ago matches this
+        // icon's bounds; the own uninstall confirm and Device
+        // Admin still guard either way.
+        if (type == AccessibilityEvent.TYPE_VIEW_LONG_CLICKED) {
+            val lpPkg = e.packageName?.toString() ?: return false
+            if (lpPkg == packageName) return false
+            val fromLauncher = resolveHomePkgs().contains(lpPkg)
+            val iconContext = fromLauncher ||
+                lpPkg.contains("settings") ||
+                lpPkg.contains("packageinstaller") ||
+                lpPkg.contains("installer")
+            if (!iconContext) return false
+            val identity = iconIdentityFromEvent(e)
+            // Diagnostic detail (in-memory card only, no block
+            // counter): what identity the launcher gave, so a
+            // failed phone test shows own/other/unknown.
+            try {
+                debugLog.add(
+                    "icon long-press: " + when {
+                        identity == null -> "unknown"
+                        identity.own -> "own"
+                        else -> "other"
+                    } + " label=" +
+                        (identity?.label ?: "-") + " pkg=" + lpPkg)
+                while (debugLog.size > 60) debugLog.removeAt(0)
+            } catch (_: Exception) { }
+            if (identity == null) {
+                // Unknown long-press: only a fresh remembered
+                // identity on the SAME icon (bounds match, same
+                // launcher, seconds old) may name it.
+                val nowLp = SystemClock.uptimeMillis()
+                val rememberedFresh = lastLauncherIconOwn != null &&
+                    lastLauncherIconAt > 0L &&
+                    nowLp - lastLauncherIconAt < 6000 &&
+                    lastLauncherIconPkg == lpPkg &&
+                    iconBoundsMatch(
+                        lastLauncherIconBounds, eventSourceBounds(e))
+                if (rememberedFresh && lastLauncherIconOwn == true) {
+                    lastOwnIconLongPressAt = nowLp
+                    if (guardOn && protectingOrArmed() && fromLauncher) {
+                        return showUninstallBlock(
+                            packageName, lpPkg, guardWindowId(e, null), -1,
+                            mapOf(packageName to "PowerLock 2"))
+                    }
+                    return false
+                }
+                // Other/unknown icon: no early block, and no stale
+                // own stamp or remembered identity may leak into
+                // this app's menu.
+                lastOwnIconLongPressAt = 0L
+                clearLauncherIcon()
+                return false
+            }
+            if (!identity.own) {
+                // Another app's icon, positively identified: its
+                // menu/App info/uninstall stay fully normal.
+                if (fromLauncher) rememberLauncherIcon(identity, lpPkg)
+                lastOwnIconLongPressAt = 0L
+                return false
+            }
+            // Own icon, positively identified.
+            if (fromLauncher) rememberLauncherIcon(identity, lpPkg)
+            lastOwnIconLongPressAt = SystemClock.uptimeMillis()
+            // Build 247: early block only while the "Protect app
+            // settings" toggle is ON and a lock is protecting/
+            // armed, and only from the launcher icon. Toggle OFF:
+            // menu opens, App info reachable; during the lock the
+            // own uninstall confirm still blocks below (Build
+            // 259: with no lock protecting/armed it does not).
+            if (guardOn && protectingOrArmed() && fromLauncher) {
+                return showUninstallBlock(
+                    packageName, lpPkg, guardWindowId(e, null), -1,
+                    mapOf(packageName to "PowerLock 2"))
+            }
+            return false
+        }
+        // Build 257/258: tap on an exact Uninstall / App info
+        // item blocks ONLY after a positively identified own-icon
+        // long-press stamp (not cleared by another icon since).
+        // No stamp, other app, or unknown identity: the tap works
+        // normally. Lock/armed and app-settings toggle ON only.
+        // A tap on a launcher icon itself only remembers that
+        // icon's bounded identity (it may precede a menu); opening
+        // the app then clears it on the window switch above.
+        if (type == AccessibilityEvent.TYPE_VIEW_CLICKED) {
+            val cPkg = e.packageName?.toString() ?: return false
+            if (cPkg == packageName) return false
+            val parts = ArrayList<String>()
+            for (t in e.text) parts.add(t.toString().trim())
+            e.contentDescription?.let { parts.add(it.toString().trim()) }
+            try {
+                e.source?.let { src ->
+                    src.text?.toString()?.trim()?.let { parts.add(it) }
+                    src.contentDescription?.toString()?.trim()
+                        ?.let { parts.add(it) }
+                    src.recycle()
+                }
+            } catch (_: Exception) { }
+            val uninstallTap = parts.any { isUninstallExactText(it) }
+            val appInfoTap = parts.any { isAppInfoExactText(it) }
+            if (!uninstallTap && !appInfoTap) {
+                if (isLauncherPkg(cPkg)) {
+                    iconIdentityFromEvent(e)?.let {
+                        rememberLauncherIcon(it, cPkg)
+                        if (!it.own) lastOwnIconLongPressAt = 0L
+                    }
+                }
+                return false
+            }
+            if (!guardOn || !protectingOrArmed()) return false
+            val clickNow = SystemClock.uptimeMillis()
+            if (lastOwnIconLongPressAt <= 0L ||
+                clickNow - lastOwnIconLongPressAt >= 30000) return false
+            val fromLauncher = resolveHomePkgs().contains(cPkg)
+            if (appInfoTap && !uninstallTap && !fromLauncher)
+                return false
+            if (!fromLauncher &&
+                !cPkg.contains("packageinstaller") &&
+                !cPkg.contains("installer") &&
+                !cPkg.contains("settings")) return false
+            return showUninstallBlock(
+                packageName, cPkg, guardWindowId(e, null), -1,
+                uninstallProtectLabels())
+        }
         if (type != AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED &&
             type != AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED
         ) return false
         // Build 259 gate: the window scan below is every confirm
-        // entry point (Play Store page and generic confirm,
-        // installer/Settings/launcher generic confirm,
-        // OEM/manager confirm, synthetic rescan/recheck). None of
-        // it blocks with no lock protecting/armed, and
-        // showUninstallBlock re-checks this gate centrally. The
-        // remembered Store page is dropped so a page seen
-        // lock-off can never stamp a later confirm for a
-        // different app.
+        // entry point (launcher menu/drag, Play Store page and
+        // generic confirm, installer/Settings title-named and
+        // generic confirm, OEM/manager confirm, synthetic
+        // rescan/recheck). None of it blocks with no lock
+        // protecting/armed. The long-press/menu-tap paths above
+        // already required guardOn + protectingOrArmed, and
+        // showUninstallBlock re-checks this gate centrally.
+        // Identity remembering/logging above stays, so lock-on
+        // behaviour is unchanged; the remembered Store page is
+        // dropped so a page seen lock-off can never stamp a
+        // later confirm for a different app.
         if (!protectingOrArmed()) {
             lastPlayStoreProtectedPkg = null
             lastPlayStoreProtectedAt = 0L
@@ -3523,10 +4054,71 @@ class PowerBlockService : AccessibilityService() {
             lastPlayStoreProtectedPkg = null
         }
         var hitPkg: String? = null
-        // Build 264: no launcher-menu identity block. The branches
-        // below are the final-confirm guards only (Store page /
-        // generic confirm, installer/Settings/launcher confirm,
-        // OEM/manager confirm), unchanged.
+        // Build 257: a foreground switch to an ordinary app ends
+        // any own-icon stamp - it must not leak into a later
+        // menu. Launcher/Settings/installer/Store/SystemUI
+        // transients keep it (the menu/dialog flow itself).
+        if (rootOverride == null &&
+            type == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED &&
+            !resolveHomePkgs().contains(pkg) &&
+            !pkg.contains("settings") &&
+            !pkg.contains("packageinstaller") &&
+            !pkg.contains("installer") &&
+            !pkg.contains("systemui") &&
+            pkg != "com.android.vending"
+        ) {
+            lastOwnIconLongPressAt = 0L
+            clearLauncherIcon()
+        }
+        // Build 257 early menu block: POSITIVE own identity is
+        // the exact own-icon long-press stamp ONLY. The old
+        // name-in-window path is removed - the launcher window
+        // behind ANY app's menu still shows the PowerLock 2
+        // icon, so "powerlock" in the collected window text
+        // blocked every app's long-press menu. Unknown menu
+        // identity = menu opens; own confirm/Device Admin guard.
+        // Toggle OFF: menu/App info open, confirm still blocks
+        // during the lock (Build 259: never with no lock).
+        // Build 258 fallback: the long-press event itself was
+        // missed/unknown, but the own icon was positively
+        // identified on a focus/selected/click event seconds
+        // ago on this same launcher and nothing else (another
+        // icon, an unknown long-press, an app opening) has
+        // replaced or cleared it since - a menu with exact
+        // Uninstall/App info items now is that icon's menu.
+        val menuNow = SystemClock.uptimeMillis()
+        val recentOwnLongPress = lastOwnIconLongPressAt > 0L &&
+            menuNow - lastOwnIconLongPressAt < 30000
+        val rememberedOwnMenu = lastLauncherIconOwn == true &&
+            lastLauncherIconAt > 0L &&
+            menuNow - lastLauncherIconAt < 4000 &&
+            lastLauncherIconPkg == pkg &&
+            resolveHomePkgs().contains(pkg)
+        if (guardOn && protectingOrArmed() &&
+            (recentOwnLongPress || rememberedOwnMenu) &&
+            (resolveHomePkgs().contains(pkg) ||
+                pkg.contains("packageinstaller") ||
+                pkg.contains("installer") ||
+                pkg.contains("settings"))
+        ) {
+            if (hasExactUninstallButton(root) ||
+                (resolveHomePkgs().contains(pkg) &&
+                    hasExactAppInfoItem(root))
+            ) {
+                hitPkg = packageName
+                // Build 258: stamp the fallback hit so the App
+                // info tap / confirm that follows stays guarded.
+                lastOwnIconLongPressAt = menuNow
+            } else if (resolveHomePkgs().contains(pkg)) {
+                // Drag-to-uninstall drop zone: a bare Uninstall
+                // label, not a button, while our icon is dragged.
+                val dragSb = StringBuilder()
+                collectVisibleText(root, dragSb)
+                if (containsUninstallTerm(dragSb.toString())) {
+                    hitPkg = packageName
+                }
+            }
+        }
         if (hitPkg == null && pkg == "com.android.vending") {
             // User's trick (build 92): on a protected app's Store page the
             // screen reads "Uninstall" + "Open"; on the confirm dialog it
@@ -3723,19 +4315,21 @@ class PowerBlockService : AccessibilityService() {
     }
 
     /** Build 245: the uninstall block action itself (overlay at
-     *  once + Back at once + repeat) for the confirm scan. */
+     *  once + Back at once + repeat), shared by the window scan
+     *  and the launcher-menu click fast path. */
     private fun showUninstallBlock(
         target: String, pkg: String, wid: Int, dialogWindowId: Int,
         labels: Map<String, String>
     ): Boolean {
-        // Build 259 central gate: EVERY uninstall block (own or
-        // user-listed confirm from any dialog scan) requires a
-        // lock protecting or an armed location session. Lock OFF
-        // + not armed = no block, whatever the app-settings
-        // toggle says. Build 264: the toggle now only decides
-        // the App-info page block; the final confirm blocks
-        // during a lock with the toggle ON or OFF, and the icon
-        // is hidden while protecting either way.
+        // Build 259 central gate: EVERY uninstall block (own
+        // long-press/menu tap/drag, own or user-listed confirm
+        // from any dialog scan) requires a lock protecting or
+        // an armed location session. Lock OFF + not armed = no
+        // block, whatever the app-settings toggle says. The
+        // toggle still only decides the EARLY menu/App-info
+        // block: lock ON + toggle OFF reaches here from the
+        // confirm scan and blocks; lock ON + toggle ON blocks
+        // early exactly as before.
         if (!protectingOrArmed()) return false
         val now = SystemClock.uptimeMillis()
         // 200 ms dedup (was 1000 ms): a fast re-tap must be blocked too.
@@ -3748,8 +4342,8 @@ class PowerBlockService : AccessibilityService() {
             return true
         }
         lastUninstallBlock = now
-        // Build 251: OWN uninstall (confirm dialog -
-        // protection ON or OFF, lock protecting/armed
+        // Build 251: OWN uninstall (menu, App info tap, confirm
+        // dialog - protection ON or OFF, lock protecting/armed
         // per Build 259) gets the calm screen:
         // 30 s countdown, touch blocked, then one Home. No Back,
         // no repeat. Other protected apps keep the fast path.

@@ -2686,7 +2686,7 @@ class SettingsScreen(private val a: MainActivity) {
         strictCard.addView(
             glowOption(
                 L.t("Protect app settings", "অ্যাপ সেটিংস সুরক্ষা"),
-                L.t("While a lock runs: App info and Accessibility pages blocked, and the PowerLock icon stays hidden until the lock ends (open the app from the lock notification). Off: App info stays open for permissions (uninstall still blocks).", "লক চলাকালীন App info ও Accessibility পাতা ব্লক, আর লক শেষ না হওয়া পর্যন্ত PowerLock icon লুকানো থাকবে (লকের notification থেকে অ্যাপ খুলুন)। বন্ধ থাকলে permission দেওয়ার জন্য App info খোলা থাকবে (uninstall তবু ব্লক হবে)।"),
+                L.t("While a lock runs: App info and Accessibility pages blocked, and long-pressing the PowerLock icon blocks at the menu. Off: App info stays open for permissions (uninstall still blocks).", "লক চলাকালীন App info ও Accessibility পাতা ব্লক, PowerLock icon-এ লম্বা চাপ দিলে menu-তেই ব্লক। বন্ধ থাকলে permission দেওয়ার জন্য App info খোলা থাকবে (uninstall তবু ব্লক হবে)।"),
                 prefs.getBoolean("guard", true),
                 locked
             ) { v ->

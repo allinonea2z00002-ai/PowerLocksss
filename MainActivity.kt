@@ -100,10 +100,6 @@ class MainActivity : Activity() {
         } catch (_: Exception) { }
         L.load(this)
         C.load(this)
-        // Build 264: app open is an icon restore point; also drop
-        // the removed learned-cell data once.
-        IconHide.clearLearnedCell(this)
-        IconHide.sync(this)
         tab = savedInstanceState?.getInt("tab") ?: 0
 
         // Build 215 (audit C): ask once automatically; after that only
@@ -416,7 +412,6 @@ class MainActivity : Activity() {
     override fun onResume() {
         super.onResume()
         pdfResumed = true
-        IconHide.sync(this) // Build 264: icon follows the real lock state
         Dnd.restoreIfPending(this) // back from system Settings: DND access may have just been re-granted
         handler.post(ticker)
         // Build 203 (audit B): returning from system Settings used to

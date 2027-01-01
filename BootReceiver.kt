@@ -27,10 +27,5 @@ class BootReceiver : BroadcastReceiver() {
         }
         step("dnd") { Dnd.restoreIfPending(context) }
         step("widget") { LockWidget.refresh(context) }
-        // Build 264: icon follows the real lock state after boot /
-        // app update / time change - a lock that ended while the
-        // process was dead must not leave the icon hidden, and a
-        // lock still protecting keeps it hidden.
-        step("icon") { IconHide.sync(context) }
     }
 }

@@ -96,7 +96,7 @@ object Extra {
 
     /** Build number, bumped on every push — shown in Settings so the user can
      * confirm which build is installed. A String because L.num takes a String. */
-    const val BUILD_ID = "264"
+    const val BUILD_ID = "265"
 
     // ---------- extend time (never reduce) ----------
 
@@ -3876,9 +3876,6 @@ fun MainActivity.diagnosticCard(): View {
         // the dialog shows the plain summary; copying includes the full
         // technical log too, so the details are available when sent for analysis
         val summary = PowerBlockService.debugSummary
-        // Build 264: the long-press diagnostic card is removed with
-        // the whole long-press identity system; the reels summary
-        // and the rest of Diagnostics stay.
         val text = if (summary.isEmpty()) L.t("No log yet — open a reels app during a lock first.", "এখনো লগ নেই — আগে লক চলাকালীন রিলস অ্যাপ খুলুন।") else summary.joinToString("\n")
         val detail = PowerBlockService.debugLog.joinToString("\n")
         val copyText = if (detail.isEmpty()) text else text + "\n\n--- " + L.t("Details", "বিস্তারিত") + " ---\n" + detail
@@ -4978,8 +4975,6 @@ fun MainActivity.showDiagDialog() {
     val inner = LinearLayout(this)
     inner.orientation = LinearLayout.VERTICAL
     inner.setPadding(dp(20), dp(4), dp(20), dp(4))
-    // Build 264: long-press diagnostic sequences removed with the
-    // whole long-press identity system; block/unbind log stays.
     if (list.isEmpty()) {
         inner.addView(tv(L.t("No blocks yet.", "এখনো কোনো ব্লক হয়নি।"), 14f, C.muted))
     } else {
@@ -4988,7 +4983,7 @@ fun MainActivity.showDiagDialog() {
         }
     }
     sv.addView(inner)
-    body.addView(sv, lp(MATCH, dp(560)))
+    body.addView(sv, lp(MATCH, dp(420)))
     dlg()
         .setTitle(L.t("Diagnostics", "ডায়াগনস্টিক"))
         .setView(body)

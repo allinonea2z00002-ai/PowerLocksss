@@ -50,7 +50,6 @@ class KeepAliveService : Service() {
             // it mid-lock (sync is a no-op when it should not run)
             SiteBlockService.sync(this)
             Dnd.restoreIfPending(this) // DND access re-granted while no lock runs: unstick the stored mode
-            IconHide.sync(this) // Build 264: heartbeat icon restore (lock ended while asleep/dead)
             LockWidget.refresh(this) // keep the widget countdown fresh while the app is closed
         } catch (e: Exception) {
         }
@@ -324,7 +323,6 @@ class KeepAliveService : Service() {
     private fun refresh() {
         handler.removeCallbacks(finishTask)
         Store.finalizeIfExpired(this)
-        IconHide.sync(this) // Build 264: service start/refresh restores the icon state
         SiteBlockService.sync(this) // keep the site-block VPN in step with the lock
         val p = Store.lock(this)
         // Build 113: `active` and every timer/display must use the REAL
