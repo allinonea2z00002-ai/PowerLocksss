@@ -31,8 +31,8 @@ android {
         applicationId = "com.powerlock.app"
         minSdk = 26
         targetSdk = 36
-        versionCode = 180
-        versionName = "Build 259" // keep in sync with Extra.BUILD_ID
+        versionCode = 181
+        versionName = "Build 260" // keep in sync with Extra.BUILD_ID
     }
 
     signingConfigs {

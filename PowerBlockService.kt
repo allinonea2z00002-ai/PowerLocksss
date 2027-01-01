@@ -305,6 +305,28 @@ class PowerBlockService : AccessibilityService() {
     private var lastLauncherIconAt = 0L
     private var lastLauncherIconPkg = ""
     private var lastLauncherIconBounds: Rect? = null
+    // Build 260: last launcher LONG-PRESS record, whatever its
+    // classification (own / other / unknown), with bounds, time
+    // and the signal that named it. Phone evidence on Build 259:
+    // lock ON + app-settings protection ON, long-press on the own
+    // icon still opened the menu and only the uninstall confirm
+    // blocked - the bounded item identity (Build 258) did not
+    // name the pressed icon, or the long-click event never
+    // arrived. The menu scan now uses this record inside a short
+    // window: own blocks, other explicitly lets the menu open
+    // (no fallback may override it), unknown falls through to
+    // the menu-anchor check against the launcher window behind
+    // the menu. Cleared when any ordinary app opens.
+    private var lastLongPressOwn: Boolean? = null
+    private var lastLongPressAt = 0L
+    private var lastLongPressPkg = ""
+    private var lastLongPressBounds: Rect? = null
+    private var lastLongPressReason = ""
+    // Build 260: throttle for menu-identity diagnostic lines, so
+    // repeated content events on one menu do not flood the ring.
+    private var lastMenuIdentityLogAt = 0L
+    private var lastMenuIdentityLogKey = ""
+    private var lastMenuAnchorTryAt = 0L
     // Build 257: the early menu/App-info block is OWN-ONLY and
     // needs POSITIVE own identity (exact "PowerLock 2" label or
     // com.powerlock.app in the long-press event/source). The old
@@ -3176,7 +3198,12 @@ class PowerBlockService : AccessibilityService() {
     /** Build 258: the positively identified icon an event came
      *  from - own, or another app's exact label. */
     private data class IconIdentity(
-        val own: Boolean, val label: String, val bounds: Rect
+        val own: Boolean, val label: String, val bounds: Rect,
+        // Build 260: which signal named this icon (bounded /
+        // spatial-label / menu-anchor / remembered-focus).
+        // Logged as a reason only; other apps' label names are
+        // never written to Diagnostics.
+        val reason: String = "bounded"
     )
 
     private fun nodeBounds(n: AccessibilityNodeInfo): Rect {
@@ -3291,7 +3318,7 @@ class PowerBlockService : AccessibilityService() {
      *  label can never name this icon. Other label = other app;
      *  no label = unknown. */
     private fun iconIdentityFromEvent(
-        e: AccessibilityEvent
+        e: AccessibilityEvent, launcherPkg: String? = null
     ): IconIdentity? {
         val cands = ArrayList<IconCand>()
         var src: AccessibilityNodeInfo? = null
@@ -3355,7 +3382,16 @@ class PowerBlockService : AccessibilityService() {
                         intArrayOf(64), cands)
                 }
             }
-            if (cands.isEmpty()) return null
+            if (cands.isEmpty()) {
+                // Build 260 layer 2: no bounded label at all -
+                // the spatial label bound to the pressed bounds
+                // in the launcher window may still name it.
+                if (launcherPkg != null && srcValid) {
+                    return spatialIdentityForPressed(
+                        srcBounds, launcherPkg)
+                }
+                return null
+            }
             // Dedupe by normalised label, keeping the nearest.
             val best = LinkedHashMap<String, IconCand>()
             for (c in cands) {
@@ -3373,10 +3409,30 @@ class PowerBlockService : AccessibilityService() {
                 val gate = maxOf(
                     srcBounds.width(), srcBounds.height(),
                     (64 * dmDensity()).toInt())
-                if (nearest.dist > gate) return null
+                if (nearest.dist > gate) {
+                    if (launcherPkg != null) {
+                        return spatialIdentityForPressed(
+                            srcBounds, launcherPkg)
+                    }
+                    return null
+                }
             }
             val bounds = if (srcValid) srcBounds else nearest.bounds
-            return IconIdentity(nearest.own, nearest.text, bounds)
+            val bounded = IconIdentity(
+                nearest.own, nearest.text, bounds, "bounded")
+            // Build 260 layer 2: bounded identity said OTHER (or
+            // the nearest container label was a neighbour's) -
+            // a label spatially bound to the pressed item itself
+            // (inside it or directly below it, horizontally
+            // aligned with its centre) is the pressed icon's own
+            // label and wins. An aligned OTHER label confirms
+            // other. Own label elsewhere on the home screen is
+            // never aligned with this press, so it cannot match.
+            if (!bounded.own && launcherPkg != null && srcValid) {
+                spatialIdentityForPressed(srcBounds, launcherPkg)
+                    ?.let { return it }
+            }
+            return bounded
         } catch (_: Exception) {
             return null
         } finally {
@@ -3436,6 +3492,369 @@ class PowerBlockService : AccessibilityService() {
         lastLauncherIconAt = 0L
         lastLauncherIconPkg = ""
         lastLauncherIconBounds = null
+    }
+
+    // ---------- Build 260: layered positive icon identity ----------
+    // Layer 1 (Build 258): bounded item identity above.
+    // Layer 2: SPATIAL label - in the launcher window, the label
+    //   node inside the pressed item or directly below it,
+    //   horizontally aligned with the pressed centre. Exact own
+    //   label "PowerLock 2" (or own package exposed on the node)
+    //   there = own; an aligned other label = other; the own
+    //   label anywhere else on the home screen never matches.
+    // Layer 3: remembered last launcher long-press record
+    //   (own/other/unknown + bounds + time) used by the menu.
+    // Layer 4: menu with no usable long-press record - the
+    //   launcher window behind the menu (getWindows, enabled by
+    //   flagRetrieveInteractiveWindows in service_config) plus
+    //   the menu item anchor bounds name the icon only when one
+    //   label is uniquely aligned with the anchor; anything
+    //   ambiguous is unknown and the menu opens.
+    // Layer 5: focus/selected/accessibility-focus/click events
+    //   before the menu record the icon identity (Build 258,
+    //   now with the spatial layer too).
+    // service_config already carries every event type these
+    // layers need (long-clicked, clicked, focused, selected,
+    // accessibility-focused, window state/content/windows
+    // changed) and flagRetrieveInteractiveWindows +
+    // flagIncludeNotImportantViews + flagReportViewIds, so the
+    // config file is unchanged in Build 260.
+
+    private fun dp(v: Int): Int = (v * dmDensity()).toInt()
+
+    /** Build 260: diagnostic line for an identity decision -
+     *  classification and signal reason only, never another
+     *  app's label name. */
+    private fun logIdentity(
+        kind: String, own: Boolean?, reason: String, pkg: String
+    ) {
+        try {
+            debugLog.add(
+                kind + " identity: " + when (own) {
+                    true -> "own"
+                    false -> "other"
+                    null -> "unknown"
+                } + " reason=" + reason + " pkg=" + pkg)
+            while (debugLog.size > 60) debugLog.removeAt(0)
+        } catch (_: Exception) { }
+    }
+
+    private fun recordLongPress(
+        own: Boolean?, pkg: String, bounds: Rect?, reason: String
+    ) {
+        lastLongPressOwn = own
+        lastLongPressAt = SystemClock.uptimeMillis()
+        lastLongPressPkg = pkg
+        lastLongPressBounds = bounds?.let { Rect(it) }
+        lastLongPressReason = reason
+    }
+
+    private fun clearLongPressRecord() {
+        lastLongPressOwn = null
+        lastLongPressAt = 0L
+        lastLongPressPkg = ""
+        lastLongPressBounds = null
+        lastLongPressReason = ""
+    }
+
+    /** Build 260: collect label candidates from one window tree
+     *  (bounded walk). A candidate is an exact own label/package
+     *  node, or another label-like text; menu words, numbers
+     *  and long texts are excluded by labelLikePart. Bounds are
+     *  kept so callers can bind a label to a pressed item or a
+     *  menu anchor - position decides, never mere presence. */
+    private fun collectWindowLabels(
+        node: AccessibilityNodeInfo, depth: Int,
+        budget: IntArray, out: ArrayList<IconCand>
+    ) {
+        if (budget[0] <= 0 || depth > 14) return
+        budget[0]--
+        try {
+            val b = nodeBounds(node)
+            if (b.width() > 0 && b.height() > 0 &&
+                b.height() <= dp(170) &&
+                b.width() <= resources.displayMetrics.widthPixels * 3 / 5
+            ) {
+                val nodePkg = try {
+                    node.packageName?.toString()
+                } catch (_: Exception) { null }
+                if (nodePkg == packageName) {
+                    out.add(IconCand("PowerLock 2", b, 0, true))
+                }
+                val parts = listOfNotNull(
+                    try { node.text?.toString() }
+                    catch (_: Exception) { null },
+                    try { node.contentDescription?.toString() }
+                    catch (_: Exception) { null })
+                val seen = HashSet<String>()
+                for (part in parts) {
+                    val t = part.trim()
+                    if (t.isEmpty() || !seen.add(t)) continue
+                    if (ownIdentityInPart(t)) {
+                        out.add(IconCand(t, b, 0, true))
+                    } else if (labelLikePart(t)) {
+                        out.add(IconCand(t, b, 0, false))
+                    }
+                }
+            }
+            var ci = 0
+            val count = try { node.childCount }
+                catch (_: Exception) { 0 }
+            while (ci < count && ci < 40 && budget[0] > 0) {
+                var child: AccessibilityNodeInfo? = null
+                try {
+                    child = node.getChild(ci)
+                    if (child != null) {
+                        collectWindowLabels(
+                            child, depth + 1, budget, out)
+                    }
+                } catch (_: Exception) {
+                } finally {
+                    try { child?.recycle() } catch (_: Exception) { }
+                }
+                ci++
+            }
+        } catch (_: Exception) { }
+    }
+
+    /** Build 260: label candidates from every launcher window
+     *  currently on screen (the home window behind a menu
+     *  included). Roots are recycled here; candidates carry
+     *  only text + bounds out. */
+    private fun launcherWindowLabels(): ArrayList<IconCand> {
+        val out = ArrayList<IconCand>()
+        val seenWindows = HashSet<Int>()
+        try {
+            for (w in windows ?: emptyList()) {
+                var root: AccessibilityNodeInfo? = null
+                try {
+                    root = w.root ?: continue
+                    val rp = try {
+                        root.packageName?.toString()
+                    } catch (_: Exception) { null }
+                    if (!isLauncherPkg(rp)) continue
+                    val wid = try { root.windowId }
+                        catch (_: Exception) { -1 }
+                    if (wid >= 0 && !seenWindows.add(wid)) continue
+                    collectWindowLabels(
+                        root, 0, intArrayOf(900), out)
+                } catch (_: Exception) {
+                } finally {
+                    try { root?.recycle() } catch (_: Exception) { }
+                    try { w.recycle() } catch (_: Exception) { }
+                }
+            }
+        } catch (_: Exception) { }
+        if (out.isEmpty()) {
+            var active: AccessibilityNodeInfo? = null
+            try {
+                active = rootInActiveWindow
+                val rp = try {
+                    active?.packageName?.toString()
+                } catch (_: Exception) { null }
+                if (active != null && isLauncherPkg(rp)) {
+                    collectWindowLabels(
+                        active, 0, intArrayOf(900), out)
+                }
+            } catch (_: Exception) {
+            } finally {
+                try { active?.recycle() } catch (_: Exception) { }
+            }
+        }
+        // Dedupe identical text at (nearly) identical bounds -
+        // text + contentDescription of one node, or the same
+        // window listed twice, must not look like two labels.
+        val deduped = ArrayList<IconCand>()
+        for (c in out) {
+            val dup = deduped.any {
+                it.own == c.own &&
+                    normaliseName(it.text) == normaliseName(c.text) &&
+                    kotlin.math.abs(it.bounds.centerX() -
+                        c.bounds.centerX()) <= dp(8) &&
+                    kotlin.math.abs(it.bounds.centerY() -
+                        c.bounds.centerY()) <= dp(8)
+            }
+            if (!dup) deduped.add(c)
+        }
+        return deduped
+    }
+
+    /** Build 260 layer 2: the label bound to the pressed item.
+     *  Aligned means: label centre horizontally within a
+     *  bounded tolerance of the pressed centre, and the label
+     *  inside the pressed bounds, on the cell containing it, or
+     *  directly below it. The best aligned label decides; a
+     *  near-tie between an own and an other label is ambiguous
+     *  and returns null (unknown - menu opens, confirm and
+     *  Device Admin still guard). */
+    private fun spatialIdentityForPressed(
+        pressed: Rect, launcherPkg: String
+    ): IconIdentity? {
+        if (pressed.width() <= 0 || pressed.height() <= 0) {
+            return null
+        }
+        if (!isLauncherPkg(launcherPkg)) return null
+        val tolX = maxOf(dp(28), pressed.width() * 45 / 100)
+        val scored = ArrayList<Pair<IconCand, Int>>()
+        for (c in launcherWindowLabels()) {
+            val b = c.bounds
+            if (b.width() > maxOf(pressed.width() * 12 / 5, dp(170))) {
+                continue
+            }
+            val dx = kotlin.math.abs(
+                b.centerX() - pressed.centerX())
+            if (dx > tolX) continue
+            val inside = b.top >= pressed.top - dp(8) &&
+                b.bottom <= pressed.bottom + dp(8)
+            val cellOf = b.top <= pressed.top + dp(8) &&
+                b.bottom >= pressed.bottom - dp(8) &&
+                b.height() <= pressed.height() * 11 / 5 + dp(48)
+            val belowGap = b.top - pressed.bottom
+            val below = b.top >= pressed.top &&
+                belowGap <= maxOf(dp(56), pressed.height() * 9 / 10) &&
+                b.bottom <= pressed.bottom +
+                    maxOf(dp(100), pressed.height() * 7 / 5)
+            if (!inside && !cellOf && !below) continue
+            val vGap = if (inside || cellOf) 0
+                else maxOf(0, belowGap)
+            scored.add(c to (dx + vGap))
+        }
+        if (scored.isEmpty()) return null
+        scored.sortBy { it.second }
+        val best = scored[0]
+        val rival = scored.firstOrNull {
+            it.first.own != best.first.own
+        }
+        if (rival != null && rival.second - best.second <= dp(12)) {
+            return null
+        }
+        return IconIdentity(
+            best.first.own,
+            if (best.first.own) "PowerLock 2" else best.first.text,
+            Rect(pressed), "spatial-label")
+    }
+
+    /** Build 260 layer 4 anchor: union bounds of the exact
+     *  Uninstall / App info items in the menu root, or null
+     *  when there is no such item or the "menu" is really a
+     *  full page/sheet (its bounds name no icon). */
+    private fun menuAnchorBounds(
+        root: AccessibilityNodeInfo
+    ): Rect? {
+        val items = ArrayList<Rect>()
+        fun walk(
+            node: AccessibilityNodeInfo, depth: Int,
+            budget: IntArray
+        ) {
+            if (budget[0] <= 0 || depth > 12) return
+            budget[0]--
+            try {
+                val parts = listOfNotNull(
+                    try { node.text?.toString()?.trim() }
+                    catch (_: Exception) { null },
+                    try {
+                        node.contentDescription?.toString()?.trim()
+                    } catch (_: Exception) { null })
+                if (parts.any {
+                        isUninstallExactText(it) ||
+                            isAppInfoExactText(it)
+                    } && nodeClickableLike(node)
+                ) {
+                    val b = nodeBounds(node)
+                    if (b.width() > 0 && b.height() > 0) {
+                        items.add(b)
+                    }
+                }
+                var ci = 0
+                val count = try { node.childCount }
+                    catch (_: Exception) { 0 }
+                while (ci < count && ci < 40 && budget[0] > 0) {
+                    var child: AccessibilityNodeInfo? = null
+                    try {
+                        child = node.getChild(ci)
+                        if (child != null) {
+                            walk(child, depth + 1, budget)
+                        }
+                    } catch (_: Exception) {
+                    } finally {
+                        try { child?.recycle() }
+                        catch (_: Exception) { }
+                    }
+                    ci++
+                }
+            } catch (_: Exception) { }
+        }
+        walk(root, 0, intArrayOf(500))
+        if (items.isEmpty()) return null
+        val anchor = Rect(items[0])
+        for (r in items) anchor.union(r)
+        val dm = resources.displayMetrics
+        if (anchor.width() > dm.widthPixels * 17 / 20 ||
+            anchor.height() > dm.heightPixels * 13 / 20
+        ) return null
+        return anchor
+    }
+
+    /** Build 260 layer 4: name the icon behind a launcher menu
+     *  from the menu anchor alone (the long-click event never
+     *  arrived, or carried no identity). Only a label in the
+     *  launcher window that is UNIQUELY aligned with the anchor
+     *  - centre close to the anchor centre, vertically near the
+     *  menu, and clearly ahead of every rival label - counts.
+     *  A full-screen page, no launcher window, no aligned
+     *  label, or a near-tie is unknown: the menu opens and the
+     *  uninstall confirm / Device Admin remain the guard. */
+    private fun menuAnchorIdentity(
+        menuRoot: AccessibilityNodeInfo?, anchorOverride: Rect?
+    ): IconIdentity? {
+        val anchor = anchorOverride
+            ?: menuRoot?.let { menuAnchorBounds(it) }
+            ?: return null
+        if (anchor.width() <= 0 || anchor.height() <= 0) {
+            return null
+        }
+        val dm = resources.displayMetrics
+        if (anchor.width() > dm.widthPixels * 17 / 20) return null
+        val tolX = maxOf(dp(56), anchor.width() * 38 / 100)
+        val scored = ArrayList<Pair<IconCand, Int>>()
+        for (c in launcherWindowLabels()) {
+            val b = c.bounds
+            // A non-own label INSIDE the menu itself is a menu
+            // shortcut/header word, not the icon behind the
+            // menu - it must not name (or rival) the icon. An
+            // exact own label inside the menu (app-name header)
+            // still counts as positive own identity.
+            if (!c.own &&
+                b.centerX() >= anchor.left - dp(12) &&
+                b.centerX() <= anchor.right + dp(12) &&
+                b.centerY() >= anchor.top - dp(12) &&
+                b.centerY() <= anchor.bottom + dp(12)
+            ) continue
+            val dx = kotlin.math.abs(
+                b.centerX() - anchor.centerX())
+            if (dx > tolX) continue
+            val vGap = when {
+                b.bottom < anchor.top -> anchor.top - b.bottom
+                b.top > anchor.bottom -> b.top - anchor.bottom
+                else -> 0
+            }
+            if (vGap > dp(190)) continue
+            scored.add(c to (dx * 2 + vGap))
+        }
+        if (scored.isEmpty()) return null
+        scored.sortBy { it.second }
+        val best = scored[0]
+        // Uniqueness: the winner must beat every rival label
+        // (own or other) by a clear margin, so a neighbouring
+        // column's icon can never be named by mistake.
+        val rival = scored.getOrNull(1)
+        if (rival != null &&
+            rival.second - best.second <= dp(28)
+        ) return null
+        return IconIdentity(
+            best.first.own,
+            if (best.first.own) "PowerLock 2" else best.first.text,
+            Rect(anchor), "menu-anchor")
     }
 
     /** Build 257: a node in [root] whose whole text or content
@@ -3833,6 +4252,7 @@ class PowerBlockService : AccessibilityService() {
             ) {
                 lastOwnIconLongPressAt = 0L
                 clearLauncherIcon()
+                clearLongPressRecord()
             }
         }
         // Build 258: a launcher icon that gains focus / selection
@@ -3848,9 +4268,13 @@ class PowerBlockService : AccessibilityService() {
         ) {
             val fPkg = e.packageName?.toString() ?: return false
             if (fPkg == packageName || !isLauncherPkg(fPkg)) return false
-            iconIdentityFromEvent(e)?.let {
+            // Build 260 layer 5: bounded identity, with the
+            // spatial label bound to the focused item when the
+            // bounded read cannot name it own.
+            iconIdentityFromEvent(e, fPkg)?.let {
                 rememberLauncherIcon(it, fPkg)
                 if (!it.own) lastOwnIconLongPressAt = 0L
+                if (it.own) logIdentity("icon focus", true, it.reason, fPkg)
             }
             return false
         }
@@ -3876,20 +4300,19 @@ class PowerBlockService : AccessibilityService() {
                 lpPkg.contains("packageinstaller") ||
                 lpPkg.contains("installer")
             if (!iconContext) return false
-            val identity = iconIdentityFromEvent(e)
+            // Build 260 layers 1+2: bounded item identity, then
+            // the spatial label bound to the pressed bounds in
+            // the launcher window (own label elsewhere on the
+            // home screen can never match this press).
+            val identity = iconIdentityFromEvent(
+                e, if (fromLauncher) lpPkg else null)
             // Diagnostic detail (in-memory card only, no block
-            // counter): what identity the launcher gave, so a
-            // failed phone test shows own/other/unknown.
-            try {
-                debugLog.add(
-                    "icon long-press: " + when {
-                        identity == null -> "unknown"
-                        identity.own -> "own"
-                        else -> "other"
-                    } + " label=" +
-                        (identity?.label ?: "-") + " pkg=" + lpPkg)
-                while (debugLog.size > 60) debugLog.removeAt(0)
-            } catch (_: Exception) { }
+            // counter): classification + signal reason only,
+            // never another app's label name, so a failed phone
+            // test shows own/other/unknown and which layer spoke.
+            logIdentity(
+                "icon long-press", identity?.own,
+                identity?.reason ?: "none", lpPkg)
             if (identity == null) {
                 // Unknown long-press: only a fresh remembered
                 // identity on the SAME icon (bounds match, same
@@ -3902,6 +4325,16 @@ class PowerBlockService : AccessibilityService() {
                     iconBoundsMatch(
                         lastLauncherIconBounds, eventSourceBounds(e))
                 if (rememberedFresh && lastLauncherIconOwn == true) {
+                    // Build 260 layer 3/5: remembered own identity
+                    // on this same icon names the long-press.
+                    if (fromLauncher) {
+                        recordLongPress(
+                            true, lpPkg, eventSourceBounds(e),
+                            "remembered-focus")
+                    }
+                    logIdentity(
+                        "icon long-press", true,
+                        "remembered-focus", lpPkg)
                     lastOwnIconLongPressAt = nowLp
                     if (guardOn && protectingOrArmed() && fromLauncher) {
                         return showUninstallBlock(
@@ -3910,9 +4343,20 @@ class PowerBlockService : AccessibilityService() {
                     }
                     return false
                 }
-                // Other/unknown icon: no early block, and no stale
-                // own stamp or remembered identity may leak into
-                // this app's menu.
+                // Build 260 layer 3: record this long-press as
+                // other (remembered other on the same icon) or
+                // unknown, with bounds+time. Other explicitly
+                // lets its menu open - no menu fallback may
+                // override it. Unknown lets the menu scan try
+                // the menu-anchor layer. No stale own stamp or
+                // remembered identity may leak into this menu.
+                if (fromLauncher) {
+                    recordLongPress(
+                        if (rememberedFresh) false else null,
+                        lpPkg, eventSourceBounds(e),
+                        if (rememberedFresh) "remembered-focus"
+                        else "none")
+                }
                 lastOwnIconLongPressAt = 0L
                 clearLauncherIcon()
                 return false
@@ -3920,12 +4364,21 @@ class PowerBlockService : AccessibilityService() {
             if (!identity.own) {
                 // Another app's icon, positively identified: its
                 // menu/App info/uninstall stay fully normal.
-                if (fromLauncher) rememberLauncherIcon(identity, lpPkg)
+                if (fromLauncher) {
+                    rememberLauncherIcon(identity, lpPkg)
+                    recordLongPress(
+                        false, lpPkg, identity.bounds,
+                        identity.reason)
+                }
                 lastOwnIconLongPressAt = 0L
                 return false
             }
             // Own icon, positively identified.
-            if (fromLauncher) rememberLauncherIcon(identity, lpPkg)
+            if (fromLauncher) {
+                rememberLauncherIcon(identity, lpPkg)
+                recordLongPress(
+                    true, lpPkg, identity.bounds, identity.reason)
+            }
             lastOwnIconLongPressAt = SystemClock.uptimeMillis()
             // Build 247: early block only while the "Protect app
             // settings" toggle is ON and a lock is protecting/
@@ -3966,9 +4419,11 @@ class PowerBlockService : AccessibilityService() {
             val appInfoTap = parts.any { isAppInfoExactText(it) }
             if (!uninstallTap && !appInfoTap) {
                 if (isLauncherPkg(cPkg)) {
-                    iconIdentityFromEvent(e)?.let {
+                    iconIdentityFromEvent(e, cPkg)?.let {
                         rememberLauncherIcon(it, cPkg)
                         if (!it.own) lastOwnIconLongPressAt = 0L
+                        if (it.own) logIdentity(
+                            "icon click", true, it.reason, cPkg)
                     }
                 }
                 return false
@@ -3976,7 +4431,30 @@ class PowerBlockService : AccessibilityService() {
             if (!guardOn || !protectingOrArmed()) return false
             val clickNow = SystemClock.uptimeMillis()
             if (lastOwnIconLongPressAt <= 0L ||
-                clickNow - lastOwnIconLongPressAt >= 30000) return false
+                clickNow - lastOwnIconLongPressAt >= 30000) {
+                // Build 260 layer 4 at the tap itself: no own
+                // stamp (long-click event missed / unknown), but
+                // the tapped menu item's bounds anchor the menu
+                // over the launcher window behind it. Only a
+                // uniquely aligned own label blocks; a fresh
+                // OTHER long-press record, an aligned other
+                // label, or ambiguity lets the tap work normally.
+                val lpOtherFresh = lastLongPressAt > 0L &&
+                    clickNow - lastLongPressAt < 15000 &&
+                    lastLongPressOwn == false
+                if (lpOtherFresh) return false
+                if (!resolveHomePkgs().contains(cPkg) &&
+                    !isLauncherPkg(cPkg)) return false
+                val anchorId = menuAnchorIdentity(
+                    null, eventSourceBounds(e))
+                logIdentity(
+                    "menu tap", anchorId?.own,
+                    anchorId?.reason ?: "none", cPkg)
+                if (anchorId?.own != true) return false
+                recordLongPress(
+                    true, cPkg, anchorId.bounds, anchorId.reason)
+                lastOwnIconLongPressAt = clickNow
+            }
             val fromLauncher = resolveHomePkgs().contains(cPkg)
             if (appInfoTap && !uninstallTap && !fromLauncher)
                 return false
@@ -4069,6 +4547,7 @@ class PowerBlockService : AccessibilityService() {
         ) {
             lastOwnIconLongPressAt = 0L
             clearLauncherIcon()
+            clearLongPressRecord()
         }
         // Build 257 early menu block: POSITIVE own identity is
         // the exact own-icon long-press stamp ONLY. The old
@@ -4089,27 +4568,95 @@ class PowerBlockService : AccessibilityService() {
         val menuNow = SystemClock.uptimeMillis()
         val recentOwnLongPress = lastOwnIconLongPressAt > 0L &&
             menuNow - lastOwnIconLongPressAt < 30000
-        val rememberedOwnMenu = lastLauncherIconOwn == true &&
+        // Build 260 layer 3: the last launcher long-press record
+        // inside a short window decides this menu - own blocks,
+        // other explicitly opens (no fallback overrides it),
+        // unknown / no record falls through to layer 4 below.
+        val lpRecordFresh = lastLongPressAt > 0L &&
+            menuNow - lastLongPressAt < 15000 &&
+            (lastLongPressPkg == pkg ||
+                resolveHomePkgs().contains(pkg))
+        val lpOwn = lpRecordFresh && lastLongPressOwn == true
+        val lpOther = lpRecordFresh && lastLongPressOwn == false
+        val rememberedOwnMenu = !lpOther &&
+            lastLauncherIconOwn == true &&
             lastLauncherIconAt > 0L &&
             menuNow - lastLauncherIconAt < 4000 &&
             lastLauncherIconPkg == pkg &&
             resolveHomePkgs().contains(pkg)
-        if (guardOn && protectingOrArmed() &&
-            (recentOwnLongPress || rememberedOwnMenu) &&
-            (resolveHomePkgs().contains(pkg) ||
-                pkg.contains("packageinstaller") ||
-                pkg.contains("installer") ||
-                pkg.contains("settings"))
-        ) {
-            if (hasExactUninstallButton(root) ||
+        val menuContext = resolveHomePkgs().contains(pkg) ||
+            pkg.contains("packageinstaller") ||
+            pkg.contains("installer") ||
+            pkg.contains("settings")
+        if (guardOn && protectingOrArmed() && menuContext) {
+            val menuItems = hasExactUninstallButton(root) ||
                 (resolveHomePkgs().contains(pkg) &&
                     hasExactAppInfoItem(root))
+            if (menuItems &&
+                (recentOwnLongPress || lpOwn || rememberedOwnMenu)
             ) {
                 hitPkg = packageName
                 // Build 258: stamp the fallback hit so the App
                 // info tap / confirm that follows stays guarded.
                 lastOwnIconLongPressAt = menuNow
-            } else if (resolveHomePkgs().contains(pkg)) {
+                val reason = when {
+                    lpOwn -> lastLongPressReason
+                    rememberedOwnMenu -> "remembered-focus"
+                    else -> "bounded"
+                }
+                val logKey = "own|$reason|$pkg"
+                if (logKey != lastMenuIdentityLogKey ||
+                    menuNow - lastMenuIdentityLogAt >= 5000
+                ) {
+                    lastMenuIdentityLogKey = logKey
+                    lastMenuIdentityLogAt = menuNow
+                    logIdentity("menu", true, reason, pkg)
+                }
+            } else if (menuItems && !lpOther &&
+                (resolveHomePkgs().contains(pkg) ||
+                    isLauncherPkg(pkg))
+            ) {
+                // Build 260 layer 4: no usable long-press record
+                // (event never arrived, or unknown) - name the
+                // icon from the menu anchor over the launcher
+                // window behind the menu. Only a uniquely
+                // aligned exact own label blocks; aligned other
+                // or ambiguity = unknown/other, menu opens, and
+                // the uninstall confirm / Device Admin guard.
+                // Launcher menus only: a Settings/App-info page
+                // is a full page, never an anchor over Home.
+                // Bounded retry rate while a menu animates in;
+                // the rescan/recheck paths revisit a static menu.
+                if (menuNow - lastMenuAnchorTryAt < 200) {
+                    // fall through to the confirm scans below
+                } else {
+                lastMenuAnchorTryAt = menuNow
+                val anchorId = menuAnchorIdentity(root, null)
+                val logKey = (anchorId?.own?.toString() ?: "null") +
+                    "|" + (anchorId?.reason ?: "none") + "|" + pkg
+                if (logKey != lastMenuIdentityLogKey ||
+                    menuNow - lastMenuIdentityLogAt >= 5000
+                ) {
+                    lastMenuIdentityLogKey = logKey
+                    lastMenuIdentityLogAt = menuNow
+                    logIdentity(
+                        "menu", anchorId?.own,
+                        anchorId?.reason ?: "none", pkg)
+                }
+                if (anchorId != null) {
+                    recordLongPress(
+                        anchorId.own, pkg, anchorId.bounds,
+                        anchorId.reason)
+                    if (anchorId.own) {
+                        hitPkg = packageName
+                        lastOwnIconLongPressAt = menuNow
+                    }
+                }
+                }
+            } else if (!menuItems &&
+                (recentOwnLongPress || lpOwn || rememberedOwnMenu) &&
+                resolveHomePkgs().contains(pkg)
+            ) {
                 // Drag-to-uninstall drop zone: a bare Uninstall
                 // label, not a button, while our icon is dragged.
                 val dragSb = StringBuilder()
