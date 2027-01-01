@@ -32,6 +32,10 @@ class WatchdogWorker(ctx: Context, params: WorkerParameters) : Worker(ctx, param
             try { Scheduler.armSessionEnd(c) } catch (e: Exception) { }
             try { Dnd.restoreIfPending(c) } catch (e: Exception) { }
             LockWidget.refresh(c) // keep the widget countdown fresh (at least every 15 min)
+            // Build 264: 15-minute icon restore - even if every other
+            // restore point was missed, a hidden icon with no lock
+            // comes back here, and a protecting lock keeps it hidden.
+            try { IconHide.sync(c) } catch (e: Exception) { }
             if (Store.isActive(c) || Store.isLocProtecting(c)) {
                 // startForegroundService from a background worker throws on Android 12+,
                 // so ask for an alarm-clock restart instead: it needs no permission and

@@ -53,15 +53,33 @@
         android:label="PowerLock 2"
         android:theme="@android:style/Theme.DeviceDefault.NoActionBar">
 
+        <!-- Build 264: MainActivity itself is NOT the launcher
+             entry and is never disabled, so the lock notification,
+             the widget and internal intents always open the app.
+             The launcher icon is the alias below; IconHide disables
+             only the alias while a lock is protecting. -->
         <activity
             android:name=".MainActivity"
             android:exported="true"
             android:configChanges="orientation|screenSize|keyboardHidden">
             <intent-filter>
                 <action android:name="android.intent.action.MAIN" />
-                <category android:name="android.intent.category.LAUNCHER" />
             </intent-filter>
         </activity>
+
+        <activity-alias
+            android:name=".LauncherAlias"
+            android:targetActivity=".MainActivity"
+            android:exported="true"
+            android:enabled="true"
+            android:label="PowerLock 2"
+            android:icon="@mipmap/powerlock2_icon"
+            android:roundIcon="@mipmap/powerlock2_icon">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity-alias>
 
         <activity
             android:name=".MapActivity"

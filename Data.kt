@@ -1630,6 +1630,9 @@ object Store {
         // and ended inside the window). Manual stop sets "suppress", so
         // stopping a schedule lock by code does not restart it.
         try { Scheduler.onAlarm(ctx) } catch (e: Exception) { }
+        // Build 264: lock expired (a schedule catch-up lock may have
+        // just started above) - icon follows the final state.
+        IconHide.sync(ctx)
     }
 
     /** The running session's unlock destination, or null for a time-only session. */
@@ -1813,6 +1816,9 @@ object Store {
             e.putLong("u_locked_since", 0)
         }
         e.apply()
+        // Build 264: engaging hides the icon; releasing shows it.
+        // (An armed session never hid it.)
+        IconHide.sync(ctx)
     }
 
     /**
@@ -1845,6 +1851,7 @@ object Store {
         kickService(ctx) // refresh the notification: the lock is off now
         // Build 171: schedule catch-up, same as finalizeIfExpired
         try { Scheduler.onAlarm(ctx) } catch (e: Exception) { }
+        IconHide.sync(ctx) // Build 264: location lock ended - icon back (unless a new lock started)
         return claimed
     }
 
@@ -1998,6 +2005,9 @@ object Store {
         }
         LockWidget.refresh(ctx)
         kickService(ctx)
+        // Build 264: a protecting lock hides the icon now; an armed
+        // location session leaves it visible until it engages.
+        IconHide.sync(ctx)
         return true
     }
 
@@ -2043,6 +2053,7 @@ object Store {
         if (on && !was) e.putLong("loc_since", System.currentTimeMillis())
         if (!on) e.remove("loc_since")
         if (!e.commit()) { if (!p.edit().commit()) p.edit().commit() }
+        IconHide.sync(ctx) // Build 264: location protection hides/shows the icon
     }
 
     fun isLocProtecting(ctx: Context): Boolean = safeBool(lock(ctx), "loc_protecting", false)
@@ -2124,6 +2135,7 @@ object Store {
         PlaceWatcher.sync(ctx) // no session left: stop watching unless the location lock needs it
         PlaceWatcher.checkNow(ctx) // build 157: location lock takes over at once if at a place
         kickService(ctx)
+        IconHide.sync(ctx) // Build 264: lock stopped - icon back (unless location protection took over)
         return claimed
     }
 
